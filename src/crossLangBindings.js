@@ -207,7 +207,7 @@ function resolveUniqueCppTargetDef(targetExpr, bindingFile, enclosingNs, defsByQ
 
   const lookupGlobalNonAnon = (qual) =>
     (defsByQualBase.get(qual) || []).filter(
-      (d) => !d.isDeclaration && d.kind !== "class" && !d.inAnonymousNamespace
+      (d) => !d.isDeclaration && d.kind !== "class" && !d.inAnonymousNamespace && !d.isTuPrivate
     );
 
   // 1. If registration is inside named namespace(s) and expression is relative without ::,
@@ -224,12 +224,11 @@ function resolveUniqueCppTargetDef(targetExpr, bindingFile, enclosingNs, defsByQ
     }
   }
 
-  // 2. Narrow same-TU lookup (includes anonymous/unnamed namespace definitions in `bindingFile` ONLY)
+  // 2. Narrow same-TU lookup (includes anonymous/unnamed namespace & static TU-private definitions in `bindingFile` ONLY)
   const tuMatches = lookupInSameTu(clean);
   if (tuMatches.length === 1) {
     const candidate = tuMatches[0];
-    if (candidate.inAnonymousNamespace) {
-      // Anonymous namespace symbol has internal TU linkage; ensure no global non-anon conflict in same TU
+    if (candidate.inAnonymousNamespace || candidate.isTuPrivate) {
       return candidate;
     }
     // Non-anonymous def in same TU: still verify no duplicate global non-anon definitions across other TUs
@@ -254,6 +253,101 @@ function recordSymbolTarget(symbolTargets, pySym, targetDef) {
   } else {
     symbolTargets.set(pySym, targetDef || null);
   }
+}
+
+const NON_TARGET_IDENTIFIERS = new Set(["nullptr", "NULL", "true", "false"]);
+
+function extractBalancedCallSpan(codeOnly, openParenIdx) {
+  let depth = 0;
+  for (let i = openParenIdx; i < codeOnly.length; i += 1) {
+    const ch = codeOnly[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return { start: openParenIdx + 1, end: i };
+    }
+  }
+  return null;
+}
+
+function splitTopLevelCallArgs(code, codeOnly, startIdx, endIdx) {
+  const args = [];
+  let argStart = startIdx;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let angle = 0;
+  for (let i = startIdx; i < endIdx; i += 1) {
+    const ch = codeOnly[i];
+    if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+    else if (ch === "{") brace += 1;
+    else if (ch === "}" && brace > 0) brace -= 1;
+    else if (ch === "<" && paren === 0 && bracket === 0 && brace === 0) {
+      if (codeOnly[i + 1] !== "<") angle += 1;
+      else i += 1;
+    } else if (ch === ">" && angle > 0 && paren === 0 && bracket === 0 && brace === 0) {
+      if (codeOnly[i - 1] !== "-") angle -= 1;
+    } else if (ch === "," && paren === 0 && bracket === 0 && brace === 0 && angle === 0) {
+      args.push({ raw: code.slice(argStart, i), codeOnly: codeOnly.slice(argStart, i) });
+      argStart = i + 1;
+    }
+  }
+  if (argStart < endIdx) {
+    args.push({ raw: code.slice(argStart, endIdx), codeOnly: codeOnly.slice(argStart, endIdx) });
+  }
+  return args;
+}
+
+function parseExplicitCppFnPtrArg(argCodeOnly) {
+  const trimmed = String(argCodeOnly || "").trim();
+  if (!trimmed) return null;
+  let m = trimmed.match(/^(?:\(\s*)?&\s*([A-Za-z_][A-Za-z0-9_:]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*\)?$/);
+  if (m) return m[1].replace(/\s+/g, "");
+  m = trimmed.match(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*::)?overload_cast|static_cast|reinterpret_cast)\s*<[\s\S]+>\s*\(\s*&?\s*([A-Za-z_][A-Za-z0-9_:]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*\)$/);
+  if (m) return m[1].replace(/\s+/g, "");
+  m = trimmed.match(/^([A-Za-z_][A-Za-z0-9_:]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)$/);
+  if (m) {
+    const clean = m[1].replace(/\s+/g, "");
+    if (!NON_TARGET_IDENTIFIERS.has(clean)) return clean;
+  }
+  return null;
+}
+
+function extractPybindDefCalls(body, bodyCodeOnly, modVar) {
+  const calls = [];
+  const startRe = new RegExp(`\\b${modVar}\\s*\\.\\s*def\\s*\\(`, "g");
+  const seenOpenParens = new Set();
+
+  const parseDefAt = (openParenIdx) => {
+    if (seenOpenParens.has(openParenIdx)) return -1;
+    seenOpenParens.add(openParenIdx);
+    const argSpan = extractBalancedCallSpan(bodyCodeOnly, openParenIdx);
+    if (!argSpan) return -1;
+    const args = splitTopLevelCallArgs(body, bodyCodeOnly, argSpan.start, argSpan.end);
+    if (args.length >= 2) {
+      const symMatch = args[0].raw.trim().match(/^"([A-Za-z_][A-Za-z0-9_]*)"$/);
+      if (symMatch && !args[0].codeOnly.trim()) {
+        const cppExpr = parseExplicitCppFnPtrArg(args[1].codeOnly);
+        calls.push({ pySym: symMatch[1], cppExpr });
+      }
+    }
+    return argSpan.end;
+  };
+
+  let m;
+  while ((m = startRe.exec(bodyCodeOnly)) !== null) {
+    let endParen = parseDefAt(m.index + m[0].length - 1);
+    while (endParen !== -1) {
+      const rest = bodyCodeOnly.slice(endParen + 1);
+      const chainMatch = rest.match(/^\s*\.\s*def\s*\(/);
+      if (!chainMatch) break;
+      endParen = parseDefAt(endParen + 1 + chainMatch[0].length - 1);
+    }
+  }
+  return calls;
 }
 
 /**
@@ -320,21 +414,10 @@ function extractCppPythonBindings(workspaceRoot, cppFiles, cppDefs) {
       if (ambiguousModules.has(modName)) continue;
 
       const symbolTargets = new Map();
-      // Match <modVar>.def("py_sym", &cpp_fn), overload_cast<...>(&cpp_fn), or direct function pointer fn
-      const defRe = new RegExp(
-        `\\b${modVar}\\s*\\.\\s*def\\s*\\(\\s*"([A-Za-z_][A-Za-z0-9_]*)"\\s*,[^;]{0,160}?(?:&\\s*|[(,]\\s*)([A-Za-z_][A-Za-z0-9_:]*(?:\\s*::\\s*[A-Za-z_][A-Za-z0-9_]*)*)\\s*(?:\\)|,)`,
-        "g"
-      );
-      let dm;
-      while ((dm = defRe.exec(body)) !== null) {
-        const cppExpr = dm[2].replace(/\s+/g, "");
-        const exprCodeOnly = bodyCodeOnly.slice(dm.index, dm.index + dm[0].length);
-        // Verify `.def(` and target identifier are outside string/char literals and not a lambda/call
-        if (!new RegExp(`^\\s*${modVar}\\s*\\.\\s*def\\s*\\(`).test(exprCodeOnly)) continue;
-        if (!exprCodeOnly.includes(cppExpr)) continue;
-
-        const pySym = dm[1];
-        const targetDef = resolveUniqueCppTargetDef(cppExpr, rel, enclosingNs, defsByQualBase, defsByFile);
+      for (const { pySym, cppExpr } of extractPybindDefCalls(body, bodyCodeOnly, modVar)) {
+        const targetDef = cppExpr
+          ? resolveUniqueCppTargetDef(cppExpr, rel, enclosingNs, defsByQualBase, defsByFile)
+          : null;
         recordSymbolTarget(symbolTargets, pySym, targetDef);
       }
 
@@ -681,9 +764,13 @@ function linkExplicitCrossLanguageBindings(pyGraph, cppGraph, workspaceRoot) {
           if (parts.length === 1 && entry.sym) {
             resolvedDef = entry.modBinding.symbols.get(entry.sym) || null;
             boundSymName = entry.sym;
-          } else if (parts.length >= 2 && !entry.sym) {
-            resolvedDef = entry.modBinding.symbols.get(parts[1]) || null;
-            boundSymName = parts[1];
+          } else if (
+            !entry.sym &&
+            (parts.length === 2 || (parts.length > 2 && parts.slice(0, -1).join(".") === entry.inp.module))
+          ) {
+            const symKey = parts[parts.length - 1];
+            resolvedDef = entry.modBinding.symbols.get(symKey) || null;
+            boundSymName = symKey;
           }
         }
       }

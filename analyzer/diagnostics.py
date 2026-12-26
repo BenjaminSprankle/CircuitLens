@@ -2065,31 +2065,37 @@ class _FileReferenceAnalyzer:
                 continue
 
             if isinstance(stmt, ast.Assign):
+                self._handle_expr(stmt.value, in_try_name_attr, in_type_checking)
                 for t in stmt.targets:
                     if isinstance(t, ast.Name):
                         if _is_foreign_loader_expr(stmt.value):
                             cur.foreign_handles.add(t.id)
                             cur.var_types.pop(t.id, None)
+                            cur.bindings.pop(t.id, None)
                         elif isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name):
                             callee_id = stmt.value.func.id
                             lk, _ = self._lookup_name(callee_id)
                             if lk == "local_fn" and callee_id in self.fn_return_bindings:
                                 cur.bindings[t.id] = self.fn_return_bindings[callee_id]
                                 cur.local_names.add(t.id)
-                            elif cur.kind != "module":
-                                cur.var_types[t.id] = callee_id
-                self._handle_expr(stmt.value, in_try_name_attr, in_type_checking)
-                for t in stmt.targets:
-                    if not isinstance(t, ast.Name):
+                            else:
+                                cur.bindings.pop(t.id, None)
+                                if cur.kind != "module":
+                                    cur.var_types[t.id] = callee_id
+                        else:
+                            cur.bindings.pop(t.id, None)
+                    else:
                         self._handle_expr(t, in_try_name_attr, in_type_checking)
                 continue
 
             if isinstance(stmt, ast.AnnAssign):
-                if isinstance(stmt.target, ast.Name) and _is_foreign_loader_expr(stmt.value):
-                    cur.foreign_handles.add(stmt.target.id)
-                    cur.var_types.pop(stmt.target.id, None)
                 if stmt.value is not None:
                     self._handle_expr(stmt.value, in_try_name_attr, in_type_checking)
+                if isinstance(stmt.target, ast.Name):
+                    cur.bindings.pop(stmt.target.id, None)
+                    if _is_foreign_loader_expr(stmt.value):
+                        cur.foreign_handles.add(stmt.target.id)
+                        cur.var_types.pop(stmt.target.id, None)
                 continue
 
             for child in ast.iter_child_nodes(stmt):

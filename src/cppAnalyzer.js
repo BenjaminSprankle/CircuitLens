@@ -214,6 +214,20 @@ function convertFlatSymbols(flatSyms, SK) {
   return roots;
 }
 
+function isStaticTuPrivateFunction(lines, startLine, selLine, fileId, ownerClass) {
+  if (ownerClass || isHeaderFile(fileId) || !Array.isArray(lines)) return false;
+  const fromIdx = Math.max(0, (startLine || 1) - 3);
+  const toIdx = Math.min(lines.length, Math.max(startLine || 1, selLine || startLine || 1));
+  const snippet = lines.slice(fromIdx, toIdx).join("\n");
+  const { codeOnly } = stripCppLex(snippet);
+  // Keep only the declaration prefix after any earlier statement boundary (`;` or `}`) and before `(`
+  const parenIdx = codeOnly.indexOf("(");
+  let prefix = parenIdx !== -1 ? codeOnly.slice(0, parenIdx) : codeOnly;
+  const lastSep = Math.max(prefix.lastIndexOf(";"), prefix.lastIndexOf("}"), prefix.lastIndexOf("{"));
+  if (lastSep !== -1) prefix = prefix.slice(lastSep + 1);
+  return /\bstatic\b/.test(prefix);
+}
+
 function extractSymbolsFromProvider(rawSyms, fileId, lines, vscode) {
   if (!Array.isArray(rawSyms) || rawSyms.length === 0) return [];
   const SK = symbolKindMap(vscode);
@@ -288,13 +302,14 @@ function extractSymbolsFromProvider(rawSyms, fileId, lines, vscode) {
           : segs.length >= 2 && rawBase.includes("::") ? segs.slice(0, -1).join("::") : null;
         const isMain = !isAnon && qualBase === "main" && effClassChain.length === 0 && nsChain.length === 0;
         const kind = isMain ? "entrypoint" : ownerClass || sym.kind === SK.Method || sym.kind === SK.Constructor ? "method" : "function";
+        const isTuPrivate = kind === "function" && isStaticTuPrivateFunction(lines, startLine, selLine, fileId, ownerClass);
         records.push({
           id: `${isMain ? "entry" : "fn"}:${fileId}:${qualWithSig}@L${startLine}`,
           file: fileId, kind, name: `${shortName}${params}`, shortName, qualname: qualWithSig,
           qualBase, paramsKey: params, signature: qualWithSig, line: startLine, endLine,
           selectionLine: selLine, selectionColumn: selCol, isDeclaration: isDeclarationInSource(fileId, sym.range, lines),
           ownerClass, parentId: parentClassId || null, entryKind: isMain ? "cpp_main" : undefined,
-          inAnonymousNamespace: isAnon,
+          inAnonymousNamespace: isAnon, isTuPrivate,
         });
       }
       if (Array.isArray(sym.children) && sym.children.length > 0) walk(sym.children, nsChain, classChain, parentClassId, inAnonNs);
@@ -950,6 +965,7 @@ async function analyzeCppWorkspace(workspaceRoot, cppFiles, options = {}) {
         id: d.id, file: d.file, kind: d.kind, name: d.name, qualname: d.qualname, qualBase: d.qualBase, line: d.line, endLine: d.endLine,
         selectionColumn: d.selectionColumn, ownerClass: d.ownerClass || undefined, parentId: d.parentId || undefined,
         entryKind: d.entryKind, isDeclaration: d.isDeclaration || undefined, inAnonymousNamespace: d.inAnonymousNamespace || undefined,
+        isTuPrivate: d.isTuPrivate || undefined,
         definitionTarget: d.definitionTarget || undefined,
         declarationTarget: d.declarationTarget || undefined, steps,
       });
