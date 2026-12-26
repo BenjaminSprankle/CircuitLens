@@ -1472,9 +1472,17 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
   if (propagationCappedFiles.length > 0) {
     partialReasons.push(`CSS propagation limit (${maxReachableCssPerPage}) reached on ${propagationCappedFiles.length} page(s) (${formatFilePreview(propagationCappedFiles)})`);
   }
-  const cycleFiles = [...htmlInfos.values(), ...cssInfos.values()].filter((x) => (x.importCycles || []).length > 0);
-  if (cycleFiles.length > 0) {
-    partialReasons.push(`CSS @import cycle detected (${cycleFiles.length} file(s); cycle stopped safely)`);
+  const cssCycleFiles = [...cssInfos.values()].filter((x) => (x.importCycles || []).length > 0);
+  const affectedHtmlPages = [...htmlInfos.values()].filter((x) => (x.importCycles || []).length > 0);
+  if (cssCycleFiles.length > 0 || affectedHtmlPages.length > 0) {
+    const cssPart = cssCycleFiles.length > 0
+      ? `${cssCycleFiles.length} stylesheet${cssCycleFiles.length === 1 ? "" : "s"} in cycle`
+      : "";
+    const htmlPart = affectedHtmlPages.length > 0
+      ? `${affectedHtmlPages.length} affected HTML page${affectedHtmlPages.length === 1 ? "" : "s"}`
+      : "";
+    const detailParts = [cssPart, htmlPart].filter(Boolean).join(", ");
+    partialReasons.push(`CSS @import cycle detected (${detailParts}; cycle stopped safely)`);
   }
   if (partialReasons.length > 0) {
     providerNotices.push({

@@ -1,6 +1,6 @@
 const { spawn } = require("child_process");
 const path = require("path");
-const { discoverWorkspaceFiles, detectFileLanguage, CANONICAL_LANGUAGES } = require("./languageRouter");
+const { discoverWorkspaceFiles, detectFileLanguage, isSafeWorkspaceRegularFile, CANONICAL_LANGUAGES } = require("./languageRouter");
 const { analyzeCppWorkspace } = require("./cppAnalyzer");
 const { analyzeWebWorkspace, inspectSingleWebFile } = require("./webAnalyzer");
 const { linkExplicitCrossLanguageBindings, linkPythonWebResourceRefs } = require("./crossLangBindings");
@@ -240,7 +240,76 @@ function tagGraphLanguage(graph, lang) {
   return graph;
 }
 
-function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFiles) {
+function applySingleDiscoveryMetadata(graph, discovery, maxFiles, options = {}) {
+  if (!graph || !discovery) return graph;
+  const partialFailure = Boolean(options.partialFailure);
+  const isScalableSingle = Boolean(graph.analysisProfile === "scalable-summary");
+  const filesLen = (graph.files || []).length;
+  graph.unsupportedFilesCount = discovery.unsupportedCount ?? graph.unsupportedFilesCount ?? 0;
+
+  if (partialFailure) {
+    const langSet = new Set(graph.languages || []);
+    if (graph.truncated && (!Array.isArray(graph.omittedFiles) || graph.omittedFiles.length === 0) && Array.isArray(discovery.omittedFiles)) {
+      graph.omittedFiles = discovery.omittedFiles.filter((o) => langSet.has(o.language));
+    }
+    return graph;
+  }
+
+  const totalDiscoveredFiles = isScalableSingle
+    ? graph.totalDiscoveredFiles || graph.summary?.totalDiscoveredFiles || filesLen
+    : discovery.totalDiscoveredFiles || graph.totalDiscoveredFiles || filesLen;
+  const truncated = Boolean(graph.truncated || discovery.truncated);
+  const omittedFilesSample = isScalableSingle
+    ? Array.isArray(graph.omittedFiles)
+      ? graph.omittedFiles
+      : []
+    : Array.isArray(discovery.omittedFiles) && discovery.omittedFiles.length > 0
+    ? discovery.omittedFiles
+    : Array.isArray(graph.omittedFiles)
+    ? graph.omittedFiles
+    : [];
+  const omittedFileCount = Math.max(0, totalDiscoveredFiles - filesLen);
+  const omittedByLanguage = isScalableSingle
+    ? graph.caps?.omittedByLanguage || null
+    : discovery.omittedByLanguage || graph.caps?.omittedByLanguage || null;
+
+  graph.maxFiles = maxFiles;
+  graph.truncated = truncated;
+  graph.totalDiscoveredFiles = totalDiscoveredFiles;
+  graph.omittedFiles = omittedFilesSample;
+  if (graph.summary) {
+    graph.summary.totalDiscoveredFiles = totalDiscoveredFiles;
+  }
+  graph.caps = {
+    ...(graph.caps || {}),
+    filesTruncated: truncated,
+    maxFiles,
+    totalDiscoveredFiles,
+    omittedFileCount,
+    omittedFilesSample,
+    omittedByLanguage,
+  };
+
+  if (truncated) {
+    graph.providerNotices = Array.isArray(graph.providerNotices) ? graph.providerNotices : [];
+    if (!graph.providerNotices.some((n) => n && n.message && n.message.includes("file cap"))) {
+      const langs = Array.isArray(graph.languages) ? graph.languages : [];
+      const langLabels = langs.map((l) => (l === "python" ? "Python" : l === "cpp" ? "C++" : l.toUpperCase())).join(" + ");
+      const preview = omittedFilesSample.slice(0, 3).map((o) => o.path).join(", ");
+      const omittedHint = preview ? ` Omitted include: ${preview}${omittedFileCount > 3 ? ` (+${omittedFileCount - 3} more)` : ""}.` : "";
+      graph.providerNotices.push({
+        level: "info",
+        language: langs.length === 1 ? langs[0] : "mixed",
+        state: "partial",
+        message: `Partial scan: showing ${filesLen} of ${totalDiscoveredFiles} ${langLabels} files (limit ${maxFiles}).${omittedHint}`,
+        canRetry: false,
+      });
+    }
+  }
+  return graph;
+}
+
+function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFiles, options = {}) {
   const pyGraph = graphsBySlot.python ? tagGraphLanguage(graphsBySlot.python, "python") : null;
   const cppGraph = graphsBySlot.cpp ? tagGraphLanguage(graphsBySlot.cpp, "cpp") : null;
   const webGraph = graphsBySlot.web || null;
@@ -257,7 +326,9 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
 
   const activeGraphs = [pyGraph, cppGraph, webGraph].filter(Boolean);
   if (activeGraphs.length === 1) {
-    return activeGraphs[0];
+    return applySingleDiscoveryMetadata(activeGraphs[0], discovery, maxFiles, {
+      partialFailure: Boolean(options.partialFailure),
+    });
   }
 
   const mergedLangSet = new Set();
@@ -499,7 +570,9 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       throw firstError || new Error("All workspace analyzers failed.");
     }
 
-    const merged = mergeMultiLanguageGraphs(fulfilled, workspaceRoot, discovery, maxFiles);
+    const merged = mergeMultiLanguageGraphs(fulfilled, workspaceRoot, discovery, maxFiles, {
+      partialFailure: failedNotices.length > 0,
+    });
     if (failedNotices.length > 0) {
       merged.providerNotices = [...(merged.providerNotices || []), ...failedNotices];
     }
@@ -508,6 +581,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
 
   if (discovery.mode === "python") {
     const pyGraph = tagGraphLanguage(await runPythonWorkspaceAnalyzer(workspaceRoot, options), "python");
+    pyGraph.unsupportedFilesCount = discovery.unsupportedCount || 0;
     if (discovery.bothLanguagesPresent) {
       pyGraph.otherLanguageAvailable = "cpp";
       pyGraph.providerNotices = [
@@ -624,25 +698,33 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
  * @returns {Promise<object>}
  */
 async function inspectWorkspaceFile(workspaceRoot, relPath, options = {}) {
-  const lang = detectFileLanguage(relPath, { hasCppContext: true });
+  const root = path.resolve(workspaceRoot);
+  const normRel = String(relPath || "").replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!isSafeWorkspaceRegularFile(root, normRel)) {
+    return { error: `Refused to inspect unsafe or missing file: ${relPath}` };
+  }
+  const lang = detectFileLanguage(normRel, { hasCppContext: true });
   if (lang === "html" || lang === "css") {
     if (options.expanded || options.forOmitted || options.maxHtmlElements || options.maxCssRules) {
-      return inspectSingleWebFile(workspaceRoot, relPath, options);
+      return inspectSingleWebFile(root, normRel, options);
     }
-    return { fileId: relPath, detailLoaded: true };
+    return { fileId: normRel, detailLoaded: true };
   }
   if (lang === "cpp") {
     if (options.forOmitted) {
       return {
-        fileId: relPath,
-        path: relPath,
-        name: path.posix.basename(String(relPath).replace(/\\/g, "/")),
+        fileId: normRel,
+        path: normRel,
+        name: path.posix.basename(normRel),
         language: "cpp",
         detailLoaded: true,
         providerOnly: true,
       };
     }
-    return { fileId: relPath, detailLoaded: true };
+    return { fileId: normRel, detailLoaded: true };
+  }
+  if (lang !== "python") {
+    return { error: `Unsupported file type for inspection: ${relPath}` };
   }
   const extensionRoot = options.extensionRoot || path.resolve(__dirname, "..");
   const scriptPath = path.join(extensionRoot, "analyzer", "analyze_python.py");

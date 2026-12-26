@@ -2572,7 +2572,7 @@ body {
 }
 
 .hierarchy-detail {
-  width: 340px;
+  width: clamp(260px, 34vw, 340px);
   flex-shrink: 0;
   border-left: 1px solid var(--border);
   background: var(--bg-chrome);
@@ -2588,7 +2588,33 @@ body {
 .hierarchy-detail-body {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 12px;
+}
+
+.hierarchy-detail .inspector-tour-row,
+.inspector .inspector-tour-row {
+  flex-wrap: wrap;
+}
+
+.hierarchy-detail .inspector-tour-row .btn,
+.inspector .inspector-tour-row .btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.hierarchy-detail-body .method-row,
+.inspector-body .method-row {
+  flex-wrap: wrap;
+}
+
+.hierarchy-detail-body .method-row-label,
+.inspector-body .method-row-label {
+  flex: 1 1 140px;
 }
 
 @media (max-width: 820px) {

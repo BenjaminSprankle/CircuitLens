@@ -4,7 +4,7 @@ const os = require("os");
 const path = require("path");
 const { analyzeWorkspace, inspectWorkspaceFile } = require("./src/analyzerRunner");
 const { applyPythonFileResourceOutputs } = require("./src/crossLangBindings");
-const { detectFileLanguage } = require("./src/languageRouter");
+const { detectFileLanguage, isSafeWorkspaceRegularFile } = require("./src/languageRouter");
 const { LiveDiagnosticsManager } = require("./src/liveDiagnostics");
 const { NavigationState } = require("./src/navigationState");
 const { buildWebviewHtml } = require("./src/webviewHtml");
@@ -184,6 +184,84 @@ async function ensureActiveFileContext(context, fileId, scanIdAtAction) {
 
 function resolveFileDfIndex(file) {
   return file && file.localDataFlow ? buildDataFlowIndex(file.localDataFlow) : currentDfIndex;
+}
+
+function updateCapsAfterWebExpand(graph, fileId, updatedFile) {
+  if (!graph) return;
+  const caps = graph.caps || (graph.caps = {});
+  const wm = updatedFile?.webMeta || {};
+
+  if (Array.isArray(caps.htmlElementsCappedFiles)) {
+    caps.htmlElementsCappedFiles = caps.htmlElementsCappedFiles.filter((e) => e.file !== fileId);
+    if (wm.elementsCapped) {
+      caps.htmlElementsCappedFiles.push({
+        file: fileId,
+        parsed: wm.totalParsed,
+        seen: wm.totalSeen,
+        limit: wm.parseCapLimit,
+        truncatedAtLine: wm.truncatedAtLine,
+      });
+    }
+  }
+  if (Array.isArray(caps.cssRulesCappedFiles)) {
+    caps.cssRulesCappedFiles = caps.cssRulesCappedFiles.filter((e) => e.file !== fileId);
+    if (wm.rulesCapped) {
+      caps.cssRulesCappedFiles.push({
+        file: fileId,
+        parsed: wm.totalParsed,
+        seen: wm.totalSeen,
+        limit: wm.parseCapLimit,
+        truncatedAtLine: wm.truncatedAtLine,
+      });
+    }
+  }
+  if (Array.isArray(caps.webEdgesCappedFiles)) {
+    caps.webEdgesCappedFiles = caps.webEdgesCappedFiles.filter((e) => e.file !== fileId);
+    if (wm.edgesCapped) {
+      caps.webEdgesCappedFiles.push({ file: fileId, limit: 1500 });
+    }
+  }
+  const stillWebCapped = Boolean(wm.elementsCapped || wm.rulesCapped);
+  if (Array.isArray(caps.defsTruncatedFiles)) {
+    const hadItems = caps.defsTruncatedFiles.length > 0;
+    if (!stillWebCapped) {
+      caps.defsTruncatedFiles = caps.defsTruncatedFiles.filter((f) => f !== fileId);
+    }
+    if (hadItems && caps.defsTruncatedFiles.length === 0) {
+      caps.defsTruncated = false;
+      if (graph.hierarchy) graph.hierarchy.defsTruncated = false;
+    }
+  }
+
+  if (Array.isArray(graph.providerNotices)) {
+    const htmlCapCount = Array.isArray(caps.htmlElementsCappedFiles) ? caps.htmlElementsCappedFiles.length : 0;
+    const cssCapCount = Array.isArray(caps.cssRulesCappedFiles) ? caps.cssRulesCappedFiles.length : 0;
+    const fmtPreview = (arr) => {
+      const names = arr.slice(0, 3).map((x) => x.file);
+      return arr.length > 3 ? `${names.join(", ")} (+${arr.length - 3} more)` : names.join(", ");
+    };
+    graph.providerNotices = graph.providerNotices
+      .map((n) => {
+        if (!n || typeof n.message !== "string" || !n.message.startsWith("Web static analysis notice:")) return n;
+        const body = n.message.replace(/^Web static analysis notice:\s*/, "").replace(/\.$/, "");
+        const parts = body
+          .split(/;\s*(?=(?:file cap|oversized|HTML element parse cap|CSS rule parse cap|internal style wire cap|CSS propagation limit|CSS @import cycle))/)
+          .filter(Boolean)
+          .map((part) => {
+            if (part.startsWith("HTML element parse cap")) {
+              return htmlCapCount > 0 ? `HTML element parse cap reached on ${htmlCapCount} file(s) (${fmtPreview(caps.htmlElementsCappedFiles)})` : "";
+            }
+            if (part.startsWith("CSS rule parse cap")) {
+              return cssCapCount > 0 ? `CSS rule parse cap reached on ${cssCapCount} file(s) (${fmtPreview(caps.cssRulesCappedFiles)})` : "";
+            }
+            return part;
+          })
+          .filter(Boolean);
+        if (parts.length === 0) return null;
+        return { ...n, message: `Web static analysis notice: ${parts.join("; ")}.` };
+      })
+      .filter(Boolean);
+  }
 }
 
 function serializeFileDetail(file) {
@@ -657,13 +735,23 @@ function openPanel(context, initialFileRel = null) {
         case "requestExpandedFileDetail":
           if (currentNav && currentGraph && panelRoot && typeof msg.fileId === "string") {
             const scanIdAtReq = scanSequence;
-            const targetFile = currentNav.fileIndex.get(msg.fileId);
-            if (!targetFile) break;
+            const normId = msg.fileId.replace(/\\/g, "/").replace(/^\.\//, "");
+            const locCheck = currentNav.resolveSourceLocation(normId, 1, 1);
+            const targetFile = currentNav.fileIndex.get(msg.fileId) || currentNav.fileIndex.get(normId);
+            if (!locCheck.ok || !isSafeWorkspaceRegularFile(panelRoot, normId) || !targetFile) {
+              panel.webview.postMessage({
+                type: "expandedFileDetailData",
+                fileId: msg.fileId,
+                requestId: msg.requestId,
+                error: locCheck.ok ? `Refused or missing file: ${msg.fileId}` : locCheck.error,
+              });
+              break;
+            }
             try {
               const linkedCssFiles = Array.isArray(targetFile.webMeta?.reachableCss)
                 ? targetFile.webMeta.reachableCss
                 : [];
-              const expanded = await inspectWorkspaceFile(panelRoot, msg.fileId, {
+              const expanded = await inspectWorkspaceFile(panelRoot, normId, {
                 extensionRoot: context.extensionPath,
                 expanded: true,
                 maxHtmlElements: 12000,
@@ -672,35 +760,64 @@ function openPanel(context, initialFileRel = null) {
                 shouldCancel: () => panel !== currentPanel || scanIdAtReq !== scanSequence,
               });
               if (panel !== currentPanel || scanIdAtReq !== scanSequence || !currentGraph) break;
-              if (expanded && expanded.file) {
+              if (expanded && !expanded.error && expanded.file) {
                 const updated = expanded.file;
                 targetFile.internal = updated.internal;
                 targetFile.callables = updated.callables;
                 targetFile.metrics = { ...(targetFile.metrics || {}), ...(updated.metrics || {}) };
                 targetFile.webMeta = { ...(targetFile.webMeta || {}), ...(updated.webMeta || {}), expandedOnDemand: true };
                 if (Array.isArray(expanded.definitions) && currentGraph.hierarchy && Array.isArray(currentGraph.hierarchy.definitions)) {
-                  const kept = currentGraph.hierarchy.definitions.filter((d) => d.file !== msg.fileId);
+                  const kept = currentGraph.hierarchy.definitions.filter((d) => d.file !== targetFile.id);
                   currentGraph.hierarchy.definitions = kept.concat(expanded.definitions);
                 }
+                updateCapsAfterWebExpand(currentGraph, targetFile.id, targetFile);
+                panel.webview.postMessage({
+                  type: "expandedFileDetailData",
+                  fileId: targetFile.id,
+                  requestId: msg.requestId,
+                  file: targetFile,
+                  definitions: expanded.definitions || [],
+                  caps: currentGraph.caps,
+                  providerNotices: currentGraph.providerNotices,
+                });
+              } else {
                 panel.webview.postMessage({
                   type: "expandedFileDetailData",
                   fileId: msg.fileId,
-                  file: targetFile,
-                  definitions: expanded.definitions || [],
+                  requestId: msg.requestId,
+                  error: expanded?.error || `Could not load expanded detail for ${msg.fileId}.`,
                 });
               }
-            } catch (_) {}
+            } catch (err) {
+              if (panel === currentPanel && scanIdAtReq === scanSequence && err?.message !== "Scan cancelled") {
+                panel.webview.postMessage({
+                  type: "expandedFileDetailData",
+                  fileId: msg.fileId,
+                  requestId: msg.requestId,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
           }
           break;
         case "inspectOmittedFile":
           if (currentNav && panelRoot && typeof msg.filePath === "string") {
             const scanIdAtReq = scanSequence;
-            const locCheck = currentNav.resolveSourceLocation(msg.filePath, 1, 1);
-            if (!locCheck.ok) break;
+            const normPath = msg.filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+            const locCheck = currentNav.resolveSourceLocation(normPath, 1, 1);
+            if (!locCheck.ok || !isSafeWorkspaceRegularFile(panelRoot, normPath)) {
+              panel.webview.postMessage({
+                type: "omittedFileDetailData",
+                filePath: msg.filePath,
+                requestId: msg.requestId,
+                error: locCheck.ok ? `Refused to inspect unsafe or missing file: ${msg.filePath}` : locCheck.error,
+              });
+              break;
+            }
             try {
               const config = vscode.workspace.getConfiguration("circuitlens");
               const pythonPath = config.get("pythonPath", "");
-              const detail = await inspectWorkspaceFile(panelRoot, msg.filePath, {
+              const detail = await inspectWorkspaceFile(panelRoot, normPath, {
                 extensionRoot: context.extensionPath,
                 pythonPath,
                 forOmitted: true,
@@ -708,14 +825,32 @@ function openPanel(context, initialFileRel = null) {
                 maxCssRules: 3000,
                 shouldCancel: () => panel !== currentPanel || scanIdAtReq !== scanSequence,
               });
-              if (panel === currentPanel && scanIdAtReq === scanSequence && detail && !detail.error) {
+              if (panel !== currentPanel || scanIdAtReq !== scanSequence) break;
+              if (detail && !detail.error) {
                 panel.webview.postMessage({
                   type: "omittedFileDetailData",
                   filePath: msg.filePath,
+                  requestId: msg.requestId,
                   detail,
                 });
+              } else {
+                panel.webview.postMessage({
+                  type: "omittedFileDetailData",
+                  filePath: msg.filePath,
+                  requestId: msg.requestId,
+                  error: detail?.error || `Could not inspect ${msg.filePath}.`,
+                });
               }
-            } catch (_) {}
+            } catch (err) {
+              if (panel === currentPanel && scanIdAtReq === scanSequence && err?.message !== "Scan cancelled") {
+                panel.webview.postMessage({
+                  type: "omittedFileDetailData",
+                  filePath: msg.filePath,
+                  requestId: msg.requestId,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
           }
           break;
         case "openSource":
