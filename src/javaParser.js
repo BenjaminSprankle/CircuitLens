@@ -1,0 +1,1767 @@
+const fs = require("fs");
+const path = require("path");
+
+const MAX_JAVA_READ_BYTES = 2 * 1024 * 1024;
+const MAX_BUILD_FILE_BYTES = 512 * 1024;
+const MAX_JAVA_TOKENS = 40000;
+const MAX_JAVA_DEFS = 200;
+const MAX_JAVA_STEPS_PER_DEF = 64;
+const MAX_JAVA_UNKNOWN_CALLS = 100;
+
+const JAVA_KEYWORDS = new Set([
+  "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const",
+  "continue", "default", "do", "double", "else", "enum", "extends", "final", "finally", "float",
+  "for", "goto", "if", "implements", "import", "instanceof", "int", "interface", "long", "native",
+  "new", "package", "private", "protected", "public", "return", "short", "static", "strictfp",
+  "super", "switch", "synchronized", "this", "throw", "throws", "transient", "try", "void",
+  "volatile", "while", "record", "sealed", "non-sealed", "permits", "yield", "var", "true", "false", "null",
+]);
+
+const JAVA_PRIMITIVE_TYPES = new Set([
+  "boolean", "byte", "short", "int", "long", "float", "double", "char", "void",
+]);
+
+const JAVA_STDLIB_PREFIXES = [
+  "java.", "javax.", "jdk.", "sun.", "com.sun.", "org.w3c.", "org.xml.", "org.ietf.",
+];
+
+const JAVA_STDLIB_CLASSES = new Set([
+  "System", "Math", "StrictMath", "String", "StringBuilder", "StringBuffer", "CharSequence",
+  "Object", "Class", "ClassLoader", "Thread", "Runnable", "Throwable", "Exception",
+  "RuntimeException", "Error", "IllegalArgumentException", "IllegalStateException",
+  "NullPointerException", "IndexOutOfBoundsException", "UnsupportedOperationException",
+  "ArithmeticException", "NumberFormatException", "IOException", "UncheckedIOException",
+  "Integer", "Long", "Double", "Float", "Boolean", "Character", "Byte", "Short", "Number",
+  "Objects", "Optional", "OptionalInt", "OptionalLong", "OptionalDouble",
+  "Arrays", "Collections", "List", "ArrayList", "LinkedList", "Set", "HashSet", "TreeSet",
+  "LinkedHashSet", "Map", "HashMap", "TreeMap", "LinkedHashMap", "ConcurrentHashMap",
+  "Queue", "Deque", "ArrayDeque", "Stream", "IntStream", "LongStream", "DoubleStream",
+  "Collectors", "Comparator", "Function", "Predicate", "Consumer", "Supplier", "BiFunction",
+  "BiConsumer", "BiPredicate", "UnaryOperator", "BinaryOperator", "CompletableFuture",
+  "Future", "ExecutorService", "Executors", "Duration", "Instant", "LocalDate",
+  "LocalDateTime", "ZonedDateTime", "Pattern", "Matcher", "Path", "Paths", "Files",
+  "UUID", "Random", "SplittableRandom", "BigInteger", "BigDecimal", "Enum", "Record",
+]);
+
+const JAVA_STDLIB_METHODS = new Set([
+  "equals", "hashCode", "toString", "getClass", "notify", "notifyAll", "wait", "clone",
+  "println", "print", "printf", "format", "valueOf", "parseInt", "parseLong", "parseDouble",
+  "stream", "parallelStream", "filter", "map", "flatMap", "mapToInt", "mapToLong", "mapToDouble",
+  "forEach", "forEachOrdered", "collect", "toList", "toSet", "toArray", "reduce", "count",
+  "findFirst", "findAny", "anyMatch", "allMatch", "noneMatch", "sorted", "distinct", "limit",
+  "skip", "peek", "orElse", "orElseGet", "orElseThrow", "ifPresent", "isPresent", "isEmpty",
+  "size", "length", "get", "set", "add", "addAll", "remove", "contains", "containsKey",
+  "put", "putIfAbsent", "getOrDefault", "entrySet", "keySet", "values", "of", "copyOf",
+  "requireNonNull", "comparing", "joining", "groupingBy", "summingInt", "averagingDouble",
+  "getMessage", "getCause", "printStackTrace", "currentTimeMillis", "nanoTime",
+]);
+
+const CONTROL_CALL_BLACKLIST = new Set([
+  "if", "for", "while", "switch", "catch", "synchronized", "return", "throw", "assert", "super", "this",
+]);
+
+function readTextBounded(absPath, maxBytes) {
+  try {
+    const st = fs.lstatSync(absPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes) return null;
+    return fs.readFileSync(absPath, "utf8");
+  } catch (_) {
+    return null;
+  }
+}
+
+function stripXmlComments(xml) {
+  return String(xml || "").replace(/<!--[\s\S]*?-->/g, " ");
+}
+
+function stripGradleComments(text) {
+  return String(text || "")
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/\/\/.*$/gm, "");
+}
+
+function extractPomMetadata(xmlText) {
+  const clean = stripXmlComments(xmlText);
+  const artifactMatch = clean.match(/<artifactId>\s*([^<\s]+)\s*<\/artifactId>/);
+  const modules = [];
+  for (const m of clean.matchAll(/<module>\s*([^<]+?)\s*<\/module>/g)) {
+    const mod = m[1].trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    if (mod) modules.push(mod);
+  }
+  const depArtifacts = [];
+  for (const m of clean.matchAll(/<dependency>[\s\S]*?<artifactId>\s*([^<\s]+)\s*<\/artifactId>[\s\S]*?<\/dependency>/g)) {
+    const a = m[1].trim();
+    if (a) depArtifacts.push(a);
+  }
+  return {
+    artifactId: artifactMatch ? artifactMatch[1].trim() : null,
+    modules,
+    depArtifacts,
+  };
+}
+
+function extractGradleMetadata(gradleText) {
+  const clean = stripGradleComments(gradleText);
+  const includes = [];
+  for (const m of clean.matchAll(/\binclude\s*\(?\s*([^)\n;]+)/g)) {
+    for (const q of m[1].matchAll(/['"]([^'"]+)['"]/g)) {
+      const seg = q[1].trim().replace(/^:/, "").replace(/:/g, "/");
+      if (seg) includes.push(seg);
+    }
+  }
+  const projectDeps = [];
+  for (const m of clean.matchAll(/\bproject\s*\(\s*['"]:?([^'"]+)['"]\s*\)/g)) {
+    const dep = m[1].trim().replace(/^:/, "").replace(/:/g, "/");
+    if (dep) projectDeps.push(dep);
+  }
+  return { includes, projectDeps };
+}
+
+/**
+ * Discover Maven / Gradle project boundaries without ever executing Maven/Gradle builds.
+ */
+function discoverJavaProjects(workspaceRoot, javaFiles) {
+  const root = path.resolve(workspaceRoot);
+  const projectMap = new Map(); // relDir ("" for root) -> project meta
+
+  const ensureProject = (relDir) => {
+    const key = relDir === "." ? "" : relDir;
+    if (!projectMap.has(key)) {
+      projectMap.set(key, {
+        rootRel: key,
+        kind: "plain",
+        artifactId: key ? path.posix.basename(key) : path.posix.basename(root.replace(/\\/g, "/")),
+        modules: new Set(),
+        depRefs: new Set(),
+      });
+    }
+    return projectMap.get(key);
+  };
+
+  // Inspect candidate directories from javaFiles + root
+  const dirsToCheck = new Set([""]);
+  for (const rel of javaFiles || []) {
+    const parts = String(rel).split("/");
+    let cur = "";
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      cur = cur ? `${cur}/${parts[i]}` : parts[i];
+      dirsToCheck.add(cur);
+    }
+  }
+
+  for (const relDir of dirsToCheck) {
+    const absDir = relDir ? path.join(root, relDir) : root;
+    const pomText = readTextBounded(path.join(absDir, "pom.xml"), MAX_BUILD_FILE_BYTES);
+    if (pomText !== null) {
+      const proj = ensureProject(relDir);
+      proj.kind = "maven";
+      const meta = extractPomMetadata(pomText);
+      if (meta.artifactId) proj.artifactId = meta.artifactId;
+      for (const m of meta.modules) {
+        const subRel = relDir ? path.posix.normalize(`${relDir}/${m}`) : path.posix.normalize(m);
+        proj.modules.add(subRel);
+      }
+      for (const d of meta.depArtifacts) proj.depRefs.add(d);
+    }
+    for (const gFile of ["build.gradle", "build.gradle.kts"]) {
+      const gText = readTextBounded(path.join(absDir, gFile), MAX_BUILD_FILE_BYTES);
+      if (gText !== null) {
+        const proj = ensureProject(relDir);
+        proj.kind = "gradle";
+        const meta = extractGradleMetadata(gText);
+        for (const d of meta.projectDeps) proj.depRefs.add(d);
+      }
+    }
+    for (const sFile of ["settings.gradle", "settings.gradle.kts"]) {
+      const sText = readTextBounded(path.join(absDir, sFile), MAX_BUILD_FILE_BYTES);
+      if (sText !== null) {
+        const proj = ensureProject(relDir);
+        if (proj.kind === "plain") proj.kind = "gradle";
+        const meta = extractGradleMetadata(sText);
+        for (const inc of meta.includes) {
+          const subRel = relDir ? path.posix.normalize(`${relDir}/${inc}`) : path.posix.normalize(inc);
+          proj.modules.add(subRel);
+        }
+      }
+    }
+  }
+
+  const projectRoots = Array.from(projectMap.keys()).sort((a, b) => b.length - a.length);
+  const byArtifact = new Map();
+  for (const [key, proj] of projectMap.entries()) {
+    if (proj.artifactId && !byArtifact.has(proj.artifactId)) {
+      byArtifact.set(proj.artifactId, key);
+    }
+  }
+
+  const fileBoundaries = new Map();
+  for (const rel of javaFiles || []) {
+    const cleanRel = String(rel).replace(/\\/g, "/");
+    let ownerRoot = "";
+    let matchedExplicit = false;
+    for (const pr of projectRoots) {
+      if (!pr || cleanRel.startsWith(`${pr}/`)) {
+        ownerRoot = pr;
+        matchedExplicit = true;
+        break;
+      }
+    }
+    if (!matchedExplicit && projectMap.size === 0) {
+      ownerRoot = "";
+    }
+
+    const insideProjectRel = ownerRoot ? cleanRel.slice(ownerRoot.length + 1) : cleanRel;
+    let sourceScope = "main";
+    let sourceRoot = ownerRoot;
+    const stdMatch = insideProjectRel.match(/^(src\/(main|test|[a-zA-Z0-9_-]+)\/java)\//);
+    if (stdMatch) {
+      sourceRoot = ownerRoot ? `${ownerRoot}/${stdMatch[1]}` : stdMatch[1];
+      sourceScope = stdMatch[2] === "test" ? "test" : "main";
+    } else if (/^src\//.test(insideProjectRel)) {
+      sourceRoot = ownerRoot ? `${ownerRoot}/src` : "src";
+      sourceScope = /^test\//i.test(insideProjectRel) ? "test" : "main";
+    } else if (/^test\//.test(insideProjectRel)) {
+      sourceScope = "test";
+      sourceRoot = ownerRoot ? `${ownerRoot}/test` : "test";
+    }
+
+    const ownerProj = projectMap.get(ownerRoot) || null;
+    const allowedDeps = new Set([ownerRoot]);
+    if (ownerProj) {
+      for (const dep of ownerProj.depRefs) {
+        if (projectMap.has(dep)) allowedDeps.add(dep);
+        else if (byArtifact.has(dep)) allowedDeps.add(byArtifact.get(dep));
+        else {
+          const candidate = ownerRoot ? path.posix.normalize(`${ownerRoot}/${dep}`) : dep;
+          if (projectMap.has(candidate)) allowedDeps.add(candidate);
+        }
+      }
+    }
+
+    fileBoundaries.set(cleanRel, {
+      projectRoot: ownerRoot,
+      projectKind: ownerProj ? ownerProj.kind : "plain",
+      sourceRoot,
+      sourceScope,
+      allowedProjectRoots: allowedDeps,
+    });
+  }
+
+  return { projects: projectMap, fileBoundaries };
+}
+
+function canResolveAcrossJavaBoundary(fromBoundary, toBoundary) {
+  if (!fromBoundary || !toBoundary) return true;
+  if (fromBoundary.projectRoot === toBoundary.projectRoot) {
+    if (toBoundary.sourceScope === "test" && fromBoundary.sourceScope !== "test") return false;
+    return true;
+  }
+  if (!fromBoundary.allowedProjectRoots.has(toBoundary.projectRoot)) return false;
+  if (toBoundary.sourceScope === "test") return false;
+  return true;
+}
+
+/**
+ * Bounded Java tokenizer preserving 1-based line & column numbers and handling
+ * Java 15+ text blocks, comments, strings, char literals, annotations, and operators.
+ */
+function tokenizeJava(source, maxTokens = MAX_JAVA_TOKENS) {
+  const s = String(source || "");
+  const n = s.length;
+  const tokens = [];
+  let line = 1;
+  let col = 1;
+  let i = 0;
+  let tokensCapped = false;
+
+  const advance = (count = 1) => {
+    for (let k = 0; k < count && i < n; k += 1) {
+      if (s[i] === "\n") {
+        line += 1;
+        col = 1;
+      } else {
+        col += 1;
+      }
+      i += 1;
+    }
+  };
+
+  const pushTok = (type, value, startLine, startCol, endLine, endCol) => {
+    if (tokens.length >= maxTokens) {
+      tokensCapped = true;
+      return false;
+    }
+    tokens.push({ type, value, line: startLine, column: startCol, endLine, endColumn: endCol });
+    return true;
+  };
+
+  while (i < n) {
+    if (tokens.length >= maxTokens) {
+      tokensCapped = true;
+      break;
+    }
+    const ch = s[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f") {
+      advance(1);
+      continue;
+    }
+
+    const nxt = i + 1 < n ? s[i + 1] : "";
+    if (ch === "/" && nxt === "/") {
+      while (i < n && s[i] !== "\n") advance(1);
+      continue;
+    }
+    if (ch === "/" && nxt === "*") {
+      advance(2);
+      while (i < n && !(s[i] === "*" && s[i + 1] === "/")) advance(1);
+      if (i < n) advance(2);
+      continue;
+    }
+
+    const startLine = line;
+    const startCol = col;
+
+    // Text block """..."""
+    if (ch === '"' && nxt === '"' && s[i + 2] === '"') {
+      advance(3);
+      const startIdx = i;
+      while (i < n) {
+        if (s[i] === "\\") {
+          advance(2);
+          continue;
+        }
+        if (s[i] === '"' && s[i + 1] === '"' && s[i + 2] === '"') {
+          const val = s.slice(startIdx, i);
+          advance(3);
+          pushTok("STRING", val, startLine, startCol, line, col);
+          break;
+        }
+        advance(1);
+      }
+      if (i >= n && s.slice(-3) !== '"""') {
+        pushTok("STRING", s.slice(startIdx), startLine, startCol, line, col);
+      }
+      continue;
+    }
+
+    // String or char literal
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      advance(1);
+      const startIdx = i;
+      while (i < n) {
+        if (s[i] === "\\") {
+          advance(2);
+          continue;
+        }
+        if (s[i] === quote || s[i] === "\n") {
+          const val = s.slice(startIdx, i);
+          if (s[i] === quote) advance(1);
+          pushTok(quote === '"' ? "STRING" : "CHAR", val, startLine, startCol, line, col);
+          break;
+        }
+        advance(1);
+      }
+      continue;
+    }
+
+    // Numbers
+    if ((ch >= "0" && ch <= "9") || (ch === "." && nxt >= "0" && nxt <= "9")) {
+      const startIdx = i;
+      while (i < n && /[0-9a-fA-FxXbBpPeE_.lLfFdD]/.test(s[i])) {
+        if ((s[i] === "e" || s[i] === "E" || s[i] === "p" || s[i] === "P") && (s[i + 1] === "+" || s[i + 1] === "-")) {
+          advance(2);
+          continue;
+        }
+        advance(1);
+      }
+      pushTok("NUMBER", s.slice(startIdx, i), startLine, startCol, line, col);
+      continue;
+    }
+
+    // Identifiers & keywords (including non-sealed)
+    if (/[A-Za-z_$]/.test(ch)) {
+      const startIdx = i;
+      while (i < n && /[A-Za-z0-9_$]/.test(s[i])) advance(1);
+      let word = s.slice(startIdx, i);
+      if (word === "non" && s[i] === "-" && s.slice(i + 1, i + 7) === "sealed" && !/[A-Za-z0-9_$]/.test(s[i + 7] || "")) {
+        advance(7);
+        word = "non-sealed";
+      }
+      pushTok(JAVA_KEYWORDS.has(word) ? "KW" : "IDENT", word, startLine, startCol, line, col);
+      continue;
+    }
+
+    // Multi-char operators
+    const three = s.slice(i, i + 3);
+    if (three === "..." || three === ">>=" || three === "<<=" || three === ">>>") {
+      advance(3);
+      pushTok("OP", three, startLine, startCol, line, col);
+      continue;
+    }
+    const two = s.slice(i, i + 2);
+    if (
+      two === "->" || two === "::" || two === "==" || two === "!=" || two === "<=" || two === ">=" ||
+      two === "&&" || two === "||" || two === "++" || two === "--" || two === "+=" || two === "-=" ||
+      two === "*=" || two === "/=" || two === "%=" || two === "&=" || two === "|=" || two === "^=" ||
+      two === "<<" || two === ">>"
+    ) {
+      advance(2);
+      pushTok("OP", two, startLine, startCol, line, col);
+      continue;
+    }
+
+    // Single-char punctuation / op
+    advance(1);
+    pushTok("PUNCT", ch, startLine, startCol, line, col);
+  }
+
+  return { tokens, lineCount: line, tokensCapped };
+}
+
+function isJavaStdlibType(typeName) {
+  const clean = String(typeName || "").replace(/<.*>$/, "").replace(/\[\]$/, "").trim();
+  if (!clean) return false;
+  if (JAVA_PRIMITIVE_TYPES.has(clean)) return true;
+  if (JAVA_STDLIB_PREFIXES.some((p) => clean.startsWith(p))) return true;
+  return JAVA_STDLIB_CLASSES.has(clean);
+}
+
+function stripGenericsFromType(text) {
+  let out = "";
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (c === "<") depth += 1;
+    else if (c === ">" && depth > 0) depth -= 1;
+    else if (depth === 0) out += c;
+  }
+  return out.replace(/\[\]/g, "").trim();
+}
+
+function baseTypeName(typeStr) {
+  const stripped = stripGenericsFromType(String(typeStr || ""));
+  const noVarargs = stripped.replace(/\.\.\.$/, "").trim();
+  const parts = noVarargs.split(".").filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : noVarargs;
+}
+
+function skipBalancedParens(tokens, idx) {
+  if (idx >= tokens.length || tokens[idx].value !== "(") return idx;
+  let depth = 0;
+  let i = idx;
+  while (i < tokens.length) {
+    if (tokens[i].value === "(") depth += 1;
+    else if (tokens[i].value === ")") {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+    i += 1;
+  }
+  return tokens.length;
+}
+
+function skipBalancedBraces(tokens, idx) {
+  if (idx >= tokens.length || tokens[idx].value !== "{") return idx;
+  let depth = 0;
+  let i = idx;
+  while (i < tokens.length) {
+    if (tokens[i].value === "{") depth += 1;
+    else if (tokens[i].value === "}") {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+    i += 1;
+  }
+  return tokens.length;
+}
+
+function skipBalancedAngles(tokens, idx) {
+  if (idx >= tokens.length || tokens[idx].value !== "<") return idx;
+  let depth = 0;
+  let i = idx;
+  while (i < tokens.length && i < idx + 200) {
+    const v = tokens[i].value;
+    if (v === "<") depth += 1;
+    else if (v === ">") {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    } else if (v === ">>") {
+      depth -= 2;
+      if (depth <= 0) return i + 1;
+    } else if (v === ">>>") {
+      depth -= 3;
+      if (depth <= 0) return i + 1;
+    } else if (v === ";" || v === "{" || v === "}") {
+      return idx; // Not a generic type list
+    }
+    i += 1;
+  }
+  return idx;
+}
+
+function readAnnotationsAndModifiers(tokens, startIdx) {
+  const annotations = [];
+  const modifiers = [];
+  let i = startIdx;
+  const modSet = new Set([
+    "public", "protected", "private", "abstract", "static", "final",
+    "synchronized", "native", "strictfp", "transient", "volatile",
+    "default", "sealed", "non-sealed",
+  ]);
+
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (t.value === "@") {
+      // Check for @interface annotation type declaration!
+      if (tokens[i + 1]?.value === "interface") break;
+      let j = i + 1;
+      const parts = [];
+      while (j < tokens.length && (tokens[j].type === "IDENT" || tokens[j].value === ".")) {
+        if (tokens[j].type === "IDENT") parts.push(tokens[j].value);
+        j += 1;
+      }
+      if (tokens[j]?.value === "(") {
+        j = skipBalancedParens(tokens, j);
+      }
+      if (parts.length > 0) annotations.push(parts.join("."));
+      i = j;
+      continue;
+    }
+    if (t.type === "KW" && modSet.has(t.value)) {
+      modifiers.push(t.value);
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return { annotations, modifiers, nextIdx: i };
+}
+
+function readQualifiedIdent(tokens, idx) {
+  const parts = [];
+  let i = idx;
+  while (i < tokens.length && (tokens[i].type === "IDENT" || tokens[i].type === "KW")) {
+    parts.push(tokens[i].value);
+    i += 1;
+    if (tokens[i]?.value === ".") i += 1;
+    else break;
+  }
+  return { text: parts.join("."), nextIdx: i };
+}
+
+function readTypeRef(tokens, idx) {
+  // Skip inline type annotations like @NotNull List<String>
+  let i = idx;
+  while (i < tokens.length && tokens[i].value === "@") {
+    i += 1;
+    while (i < tokens.length && (tokens[i].type === "IDENT" || tokens[i].value === ".")) i += 1;
+    if (tokens[i]?.value === "(") i = skipBalancedParens(tokens, i);
+  }
+  const { text, nextIdx } = readQualifiedIdent(tokens, i);
+  if (!text) return { typeStr: "", baseName: "", nextIdx: idx };
+  let j = nextIdx;
+  if (tokens[j]?.value === "<") {
+    const afterAngles = skipBalancedAngles(tokens, j);
+    if (afterAngles > j) j = afterAngles;
+  }
+  let arrSuffix = "";
+  while (tokens[j]?.value === "[" && tokens[j + 1]?.value === "]") {
+    arrSuffix += "[]";
+    j += 2;
+  }
+  if (tokens[j]?.value === "...") {
+    arrSuffix += "...";
+    j += 1;
+  }
+  const full = tokens.slice(i, j).map((t) => t.value).join("").trim() || `${text}${arrSuffix}`;
+  return { typeStr: full, baseName: baseTypeName(text), nextIdx: j };
+}
+
+function parseParamList(tokens, openParenIdx) {
+  const closeIdx = skipBalancedParens(tokens, openParenIdx) - 1;
+  const params = [];
+  if (closeIdx <= openParenIdx) return { params, nextIdx: openParenIdx + 1 };
+
+  let i = openParenIdx + 1;
+  while (i < closeIdx) {
+    // Skip annotations & final
+    while (i < closeIdx && (tokens[i].value === "@" || tokens[i].value === "final")) {
+      if (tokens[i].value === "@") {
+        i += 1;
+        while (i < closeIdx && (tokens[i].type === "IDENT" || tokens[i].value === ".")) i += 1;
+        if (tokens[i]?.value === "(") i = skipBalancedParens(tokens, i);
+      } else {
+        i += 1;
+      }
+    }
+    const { typeStr, baseName, nextIdx } = readTypeRef(tokens, i);
+    if (!typeStr) {
+      while (i < closeIdx && tokens[i].value !== ",") i += 1;
+      if (tokens[i]?.value === ",") i += 1;
+      continue;
+    }
+    i = nextIdx;
+    // Handle `this` receiver parameter in Java 8+
+    const nameTok = tokens[i];
+    let paramName = "";
+    if (nameTok && (nameTok.type === "IDENT" || nameTok.value === "this") && i < closeIdx) {
+      paramName = nameTok.value;
+      i += 1;
+      while (tokens[i]?.value === "[" && tokens[i + 1]?.value === "]") i += 2;
+    }
+    if (paramName && paramName !== "this") {
+      params.push({ name: paramName, annotation: typeStr, baseType: baseName });
+    }
+    while (i < closeIdx && tokens[i].value !== ",") i += 1;
+    if (tokens[i]?.value === ",") i += 1;
+  }
+  return { params, nextIdx: closeIdx + 1 };
+}
+
+function splitTopLevelTypeList(tokens, startIdx, stopSet) {
+  const types = [];
+  let i = startIdx;
+  let angleDepth = 0;
+  let start = i;
+  while (i < tokens.length) {
+    const v = tokens[i].value;
+    if (angleDepth === 0 && stopSet.has(v)) break;
+    if (v === "<") angleDepth += 1;
+    else if (v === ">" && angleDepth > 0) angleDepth -= 1;
+    else if (v === ">>" && angleDepth > 0) angleDepth = Math.max(0, angleDepth - 2);
+    else if (v === "," && angleDepth === 0) {
+      const ref = readTypeRef(tokens, start);
+      if (ref.baseName) types.push(ref.baseName);
+      start = i + 1;
+    }
+    i += 1;
+  }
+  if (start < i) {
+    const ref = readTypeRef(tokens, start);
+    if (ref.baseName) types.push(ref.baseName);
+  }
+  return { types, nextIdx: i };
+}
+
+function countCallArgs(tokens, openParenIdx, resolveVarType = null) {
+  const closeIdx = skipBalancedParens(tokens, openParenIdx) - 1;
+  if (closeIdx <= openParenIdx + 1) return { arity: 0, argTypes: [], endIdx: closeIdx + 1 };
+  const argSpans = [];
+  let argStart = openParenIdx + 1;
+  let p = 0;
+  let b = 0;
+  let c = 0;
+  let a = 0;
+  for (let i = openParenIdx + 1; i < closeIdx; i += 1) {
+    const v = tokens[i].value;
+    if (v === "(") p += 1;
+    else if (v === ")" && p > 0) p -= 1;
+    else if (v === "[") b += 1;
+    else if (v === "]" && b > 0) b -= 1;
+    else if (v === "{") c += 1;
+    else if (v === "}" && c > 0) c -= 1;
+    else if (v === "<" && p === 0 && b === 0 && c === 0) a += 1;
+    else if (v === ">" && a > 0 && p === 0 && b === 0 && c === 0) a -= 1;
+    else if (v === "," && p === 0 && b === 0 && c === 0 && a === 0) {
+      argSpans.push([argStart, i]);
+      argStart = i + 1;
+    }
+  }
+  argSpans.push([argStart, closeIdx]);
+
+  const argTypes = argSpans.map(([s, e]) => {
+    if (e <= s) return null;
+    if (e === s + 1) {
+      const t = tokens[s];
+      if (t.type === "STRING") return "String";
+      if (t.type === "CHAR") return "char";
+      if (t.type === "NUMBER") {
+        if (/[lL]$/.test(t.value)) return "long";
+        if (/[fF]$/.test(t.value)) return "float";
+        if (/[.dDeE]/.test(t.value)) return "double";
+        return "int";
+      }
+      if (t.value === "true" || t.value === "false") return "boolean";
+      if (t.type === "IDENT" && resolveVarType) return resolveVarType(t.value);
+    }
+    if (tokens[s]?.value === "new") {
+      const tr = readTypeRef(tokens, s + 1);
+      if (tr.baseName) return tr.baseName;
+    }
+    return null;
+  });
+
+  return { arity: argSpans.length, argTypes, endIdx: closeIdx + 1 };
+}
+
+/**
+ * Extract calls, method references, lambdas, local types, field reads/writes, returns, and control flow
+ * from a method/constructor/initializer token slice.
+ */
+function analyzeJavaBody(tokens, bodyStartIdx, bodyEndIdx, ctx) {
+  const steps = [];
+  const rawCalls = [];
+  const returnsList = [];
+  const readsFields = new Set();
+  const writesFields = new Set();
+  const throwsFound = new Set();
+  const localVarTypes = new Map(ctx.initialLocalTypes || []);
+  let hasLoops = false;
+  let stepsTruncated = false;
+
+  const pushStep = (targetList, step) => {
+    if (targetList.length >= MAX_JAVA_STEPS_PER_DEF) {
+      stepsTruncated = true;
+      return;
+    }
+    targetList.push(step);
+  };
+
+  const resolveVarType = (ident) => {
+    if (!ident) return null;
+    if (ident === "this") return ctx.ownerClass || null;
+    if (ident === "super") return ctx.superClass || null;
+    if (localVarTypes.has(ident)) return localVarTypes.get(ident);
+    if (ctx.fieldTypes && ctx.fieldTypes.has(ident)) return ctx.fieldTypes.get(ident);
+    if (/^[A-Z][A-Za-z0-9_$]*$/.test(ident)) return ident; // Static class receiver heuristic ONLY for uppercase type names present in scope/stdlib
+    return null;
+  };
+
+  const scanExpressionCalls = (start, end, targetSteps, inBranch, inLambda) => {
+    let i = start;
+    while (i < end) {
+      const tok = tokens[i];
+      if (!tok) break;
+
+      // Nested lambda: (a, b) -> { ... } or x -> expr
+      if (tok.value === "->") {
+        let bodyStart = i + 1;
+        if (tokens[bodyStart]?.value === "{") {
+          const afterBrace = skipBalancedBraces(tokens, bodyStart);
+          const cbSteps = [];
+          scanBlock(bodyStart + 1, Math.min(end, afterBrace - 1), cbSteps, true, true);
+          if (cbSteps.length > 0) {
+            pushStep(targetSteps, {
+              kind: "callback",
+              line: tok.line,
+              endLine: tokens[Math.min(end - 1, afterBrace - 1)]?.line || tok.line,
+              label: "lambda",
+              isDeferred: true,
+              steps: cbSteps,
+            });
+          }
+          i = afterBrace;
+          continue;
+        }
+        // Expression lambda: scan until top-level `,` or `)` or `;`
+        let p = 0;
+        let b = 0;
+        let c = 0;
+        let j = bodyStart;
+        while (j < end) {
+          const v = tokens[j].value;
+          if (v === "(") p += 1;
+          else if (v === ")") {
+            if (p === 0) break;
+            p -= 1;
+          } else if (v === "[") b += 1;
+          else if (v === "]" && b > 0) b -= 1;
+          else if (v === "{") c += 1;
+          else if (v === "}" && c > 0) c -= 1;
+          else if ((v === "," || v === ";") && p === 0 && b === 0 && c === 0) break;
+          j += 1;
+        }
+        const cbSteps = [];
+        scanExpressionCalls(bodyStart, j, cbSteps, true, true);
+        if (cbSteps.length > 0) {
+          pushStep(targetSteps, {
+            kind: "callback",
+            line: tok.line,
+            endLine: tokens[Math.max(bodyStart, j - 1)]?.line || tok.line,
+            label: "lambda",
+            isDeferred: true,
+            steps: cbSteps,
+          });
+        }
+        i = j;
+        continue;
+      }
+
+      // Method reference: Type::method, this::method, var::method, Type::new
+      if (tok.value === "::" && i > start && i + 1 < end) {
+        const leftTok = tokens[i - 1];
+        const rightTok = tokens[i + 1];
+        if (leftTok && rightTok && (rightTok.type === "IDENT" || rightTok.value === "new")) {
+          const receiver = leftTok.value;
+          const methodName = rightTok.value === "new" ? "<init>" : rightTok.value;
+          const receiverType = resolveVarType(receiver);
+          const rec = {
+            kind: "method_ref",
+            line: rightTok.line,
+            column: rightTok.column,
+            receiver,
+            receiverType,
+            methodName,
+            arity: null,
+            isConstructor: rightTok.value === "new",
+            isMethodRef: true,
+            isDeferred: true,
+            inBranch,
+            inLambda,
+            expression: `${receiver}::${rightTok.value}`,
+          };
+          rawCalls.push(rec);
+          pushStep(targetSteps, {
+            kind: "call",
+            line: rec.line,
+            column: rec.column,
+            expr: rec.expression,
+            call: rec,
+          });
+          i += 2;
+          continue;
+        }
+      }
+
+      // `new ClassName<...>(args)`
+      if (tok.value === "new" && i + 1 < end) {
+        const typeRef = readTypeRef(tokens, i + 1);
+        let j = typeRef.nextIdx;
+        if (typeRef.baseName && tokens[j]?.value === "(") {
+          const { arity, argTypes, endIdx } = countCallArgs(tokens, j, resolveVarType);
+          const rec = {
+            kind: "new",
+            line: tok.line,
+            column: tokens[i + 1].column,
+            receiver: null,
+            receiverType: typeRef.baseName,
+            methodName: typeRef.baseName,
+            arity,
+            argTypes,
+            isConstructor: true,
+            isDeferred: inLambda,
+            inBranch,
+            inLambda,
+            expression: `new ${typeRef.baseName}(...)`,
+          };
+          rawCalls.push(rec);
+          pushStep(targetSteps, {
+            kind: "call",
+            line: rec.line,
+            column: rec.column,
+            expr: rec.expression,
+            call: rec,
+          });
+          // Also scan constructor arguments for nested calls/lambdas
+          scanExpressionCalls(j + 1, endIdx - 1, targetSteps, inBranch, inLambda);
+          // Skip anonymous class body if present, scanning its methods' calls boundedly
+          if (tokens[endIdx]?.value === "{") {
+            const afterAnon = skipBalancedBraces(tokens, endIdx);
+            scanBlock(endIdx + 1, Math.min(end, afterAnon - 1), targetSteps, true, true);
+            i = afterAnon;
+          } else {
+            i = endIdx;
+          }
+          continue;
+        }
+      }
+
+      // Explicit constructor chaining `this(...)` or `super(...)`
+      if ((tok.value === "this" || tok.value === "super") && tokens[i + 1]?.value === "(") {
+        const { arity, argTypes, endIdx } = countCallArgs(tokens, i + 1, resolveVarType);
+        const targetClass = tok.value === "this" ? ctx.ownerClass : ctx.superClass;
+        const rec = {
+          kind: tok.value === "this" ? "this_ctor" : "super_ctor",
+          line: tok.line,
+          column: tok.column,
+          receiver: tok.value,
+          receiverType: targetClass || null,
+          methodName: targetClass || tok.value,
+          arity,
+          argTypes,
+          isConstructor: true,
+          isThis: tok.value === "this",
+          isSuper: tok.value === "super",
+          isDeferred: inLambda,
+          inBranch,
+          inLambda,
+          expression: `${tok.value}(...)`,
+        };
+        rawCalls.push(rec);
+        pushStep(targetSteps, { kind: "call", line: rec.line, column: rec.column, expr: rec.expression, call: rec });
+        scanExpressionCalls(i + 2, endIdx - 1, targetSteps, inBranch, inLambda);
+        i = endIdx;
+        continue;
+      }
+
+      // Method / function call: ident(...) or receiver.ident(...)
+      if (tok.type === "IDENT" && !CONTROL_CALL_BLACKLIST.has(tok.value) && tokens[i + 1]?.value === "(") {
+        let receiver = null;
+        let receiverType = null;
+        let exprPrefix = "";
+        if (i >= start + 2 && tokens[i - 1]?.value === ".") {
+          const prev = tokens[i - 2];
+          if (prev && (prev.type === "IDENT" || prev.value === "this" || prev.value === "super")) {
+            // Check multi-segment like System.out.println or pkg.Class.call
+            if (i >= start + 4 && tokens[i - 3]?.value === "." && tokens[i - 4]?.type === "IDENT") {
+              receiver = `${tokens[i - 4].value}.${prev.value}`;
+              receiverType = prev.value === "out" && tokens[i - 4].value === "System" ? "PrintStream" : null;
+            } else {
+              receiver = prev.value;
+              receiverType = resolveVarType(prev.value);
+            }
+            exprPrefix = `${receiver}.`;
+          } else if (prev?.value === ")") {
+            receiver = "<chain>";
+            exprPrefix = "<chain>.";
+          }
+        }
+        const { arity, argTypes, endIdx } = countCallArgs(tokens, i + 1, resolveVarType);
+        const rec = {
+          kind: "call",
+          line: tok.line,
+          column: tok.column,
+          receiver,
+          receiverType,
+          methodName: tok.value,
+          arity,
+          argTypes,
+          isConstructor: false,
+          isSuper: receiver === "super",
+          isThis: receiver === "this" || receiver === null,
+          isDeferred: inLambda,
+          inBranch,
+          inLambda,
+          expression: `${exprPrefix}${tok.value}(...)`,
+        };
+        rawCalls.push(rec);
+        pushStep(targetSteps, { kind: "call", line: rec.line, column: rec.column, expr: rec.expression, call: rec });
+        scanExpressionCalls(i + 2, endIdx - 1, targetSteps, inBranch, inLambda);
+        i = endIdx;
+        continue;
+      }
+
+      // Field reads/writes tracking (`this.field` or known class field)
+      if (tok.value === "this" && tokens[i + 1]?.value === "." && tokens[i + 2]?.type === "IDENT" && tokens[i + 3]?.value !== "(") {
+        const fName = tokens[i + 2].value;
+        if (ctx.fieldTypes?.has(fName)) {
+          if (tokens[i + 3]?.value === "=" || tokens[i + 3]?.value === "+=" || tokens[i + 3]?.value === "-=") {
+            writesFields.add(fName);
+          } else {
+            readsFields.add(fName);
+          }
+        }
+      }
+
+      i += 1;
+    }
+  };
+
+  const scanStatement = (stmtStart, stmtEnd, targetSteps, inBranch, inLambda) => {
+    if (stmtStart >= stmtEnd) return;
+    const first = tokens[stmtStart];
+    if (!first) return;
+
+    // return expr;
+    if (first.value === "return") {
+      const exprSlice = tokens.slice(stmtStart + 1, stmtEnd).map((t) => t.value).join(" ").trim();
+      returnsList.push({ line: first.line, expr: exprSlice || "void", inBranch });
+      scanExpressionCalls(stmtStart + 1, stmtEnd, targetSteps, inBranch, inLambda);
+      pushStep(targetSteps, { kind: "return", line: first.line, expr: exprSlice || "void" });
+      return;
+    }
+
+    // throw expr;
+    if (first.value === "throw") {
+      if (tokens[stmtStart + 1]?.value === "new") {
+        const ref = readTypeRef(tokens, stmtStart + 2);
+        if (ref.baseName) throwsFound.add(ref.baseName);
+      }
+      scanExpressionCalls(stmtStart + 1, stmtEnd, targetSteps, inBranch, inLambda);
+      return;
+    }
+
+    // Local variable declaration: `Type name = expr;` or `var name = new Type(...);`
+    let declIdx = stmtStart;
+    if (tokens[declIdx]?.value === "final") declIdx += 1;
+    if (tokens[declIdx]?.value === "var" && tokens[declIdx + 1]?.type === "IDENT" && tokens[declIdx + 2]?.value === "=") {
+      const varName = tokens[declIdx + 1].value;
+      if (tokens[declIdx + 3]?.value === "new") {
+        const tr = readTypeRef(tokens, declIdx + 4);
+        if (tr.baseName) localVarTypes.set(varName, tr.baseName);
+      }
+    } else if (tokens[declIdx]?.type === "IDENT" || (tokens[declIdx]?.type === "KW" && JAVA_PRIMITIVE_TYPES.has(tokens[declIdx].value))) {
+      const tr = readTypeRef(tokens, declIdx);
+      if (tr.baseName && tokens[tr.nextIdx]?.type === "IDENT") {
+        const afterIdent = tokens[tr.nextIdx + 1]?.value;
+        if (afterIdent === "=" || afterIdent === ";" || afterIdent === ":") {
+          localVarTypes.set(tokens[tr.nextIdx].value, tr.baseName);
+        }
+      }
+    }
+
+    scanExpressionCalls(stmtStart, stmtEnd, targetSteps, inBranch, inLambda);
+  };
+
+  const scanBlock = (start, end, targetSteps, inBranch, inLambda) => {
+    let i = start;
+    while (i < end) {
+      const tok = tokens[i];
+      if (!tok) break;
+      if (tok.value === ";" || tok.value === "}") {
+        i += 1;
+        continue;
+      }
+
+      // Nested block `{ ... }`
+      if (tok.value === "{") {
+        const after = skipBalancedBraces(tokens, i);
+        scanBlock(i + 1, Math.min(end, after - 1), targetSteps, inBranch, inLambda);
+        i = after;
+        continue;
+      }
+
+      // if (...) { ... } else ...
+      if (tok.value === "if" && tokens[i + 1]?.value === "(") {
+        const afterCond = skipBalancedParens(tokens, i + 1);
+        const condText = tokens.slice(i + 2, afterCond - 1).map((t) => t.value).join(" ");
+        scanExpressionCalls(i + 2, afterCond - 1, targetSteps, inBranch, inLambda);
+        const branches = [];
+        const thenSteps = [];
+        let j = afterCond;
+        if (tokens[j]?.value === "{") {
+          const afterThen = skipBalancedBraces(tokens, j);
+          scanBlock(j + 1, Math.min(end, afterThen - 1), thenSteps, true, inLambda);
+          j = afterThen;
+        } else {
+          let sEnd = j;
+          while (sEnd < end && tokens[sEnd].value !== ";") sEnd += 1;
+          scanStatement(j, sEnd, thenSteps, true, inLambda);
+          j = Math.min(end, sEnd + 1);
+        }
+        branches.push({ label: "then", steps: thenSteps });
+        let hasElse = false;
+        if (tokens[j]?.value === "else") {
+          hasElse = true;
+          const elseSteps = [];
+          j += 1;
+          if (tokens[j]?.value === "{") {
+            const afterElse = skipBalancedBraces(tokens, j);
+            scanBlock(j + 1, Math.min(end, afterElse - 1), elseSteps, true, inLambda);
+            j = afterElse;
+          } else {
+            let sEnd = j;
+            let p = 0;
+            let b = 0;
+            while (sEnd < end) {
+              if (tokens[sEnd].value === "(") p += 1;
+              else if (tokens[sEnd].value === ")" && p > 0) p -= 1;
+              else if (tokens[sEnd].value === "{") b += 1;
+              else if (tokens[sEnd].value === "}" && b > 0) {
+                b -= 1;
+                if (b === 0) { sEnd += 1; break; }
+              } else if (tokens[sEnd].value === ";" && p === 0 && b === 0) {
+                sEnd += 1;
+                break;
+              }
+              sEnd += 1;
+            }
+            scanBlock(j, Math.min(end, sEnd), elseSteps, true, inLambda);
+            j = sEnd;
+          }
+          branches.push({ label: "else", steps: elseSteps });
+        }
+        pushStep(targetSteps, {
+          kind: "branch",
+          branchKind: "if",
+          line: tok.line,
+          condition: condText,
+          hasElse,
+          label: `if (${condText})`,
+          branches,
+        });
+        i = j;
+        continue;
+      }
+
+      // try { ... } catch (...) { ... } finally { ... }
+      if (tok.value === "try") {
+        let j = i + 1;
+        if (tokens[j]?.value === "(") {
+          const afterRes = skipBalancedParens(tokens, j);
+          scanExpressionCalls(j + 1, afterRes - 1, targetSteps, true, inLambda);
+          j = afterRes;
+        }
+        const branches = [];
+        const trySteps = [];
+        if (tokens[j]?.value === "{") {
+          const afterTry = skipBalancedBraces(tokens, j);
+          scanBlock(j + 1, Math.min(end, afterTry - 1), trySteps, true, inLambda);
+          j = afterTry;
+        }
+        branches.push({ label: "try", steps: trySteps });
+        while (j < end && tokens[j]?.value === "catch" && tokens[j + 1]?.value === "(") {
+          const afterCatchParen = skipBalancedParens(tokens, j + 1);
+          const catchLabel = tokens.slice(j + 2, afterCatchParen - 1).map((t) => t.value).join(" ");
+          const cRef = readTypeRef(tokens, j + 2);
+          if (cRef.baseName && tokens[cRef.nextIdx]?.type === "IDENT") {
+            localVarTypes.set(tokens[cRef.nextIdx].value, cRef.baseName);
+          }
+          const catchSteps = [];
+          j = afterCatchParen;
+          if (tokens[j]?.value === "{") {
+            const afterCatch = skipBalancedBraces(tokens, j);
+            scanBlock(j + 1, Math.min(end, afterCatch - 1), catchSteps, true, inLambda);
+            j = afterCatch;
+          }
+          branches.push({ label: `catch (${catchLabel})`, steps: catchSteps });
+        }
+        if (j < end && tokens[j]?.value === "finally" && tokens[j + 1]?.value === "{") {
+          const afterFin = skipBalancedBraces(tokens, j + 1);
+          const finSteps = [];
+          scanBlock(j + 2, Math.min(end, afterFin - 1), finSteps, true, inLambda);
+          branches.push({ label: "finally", steps: finSteps });
+          j = afterFin;
+        }
+        pushStep(targetSteps, {
+          kind: "branch",
+          branchKind: "try",
+          line: tok.line,
+          condition: "try/catch",
+          hasElse: branches.length > 1,
+          label: "try / catch",
+          branches,
+        });
+        i = j;
+        continue;
+      }
+
+      // switch (...) { ... }
+      if (tok.value === "switch" && tokens[i + 1]?.value === "(") {
+        const afterCond = skipBalancedParens(tokens, i + 1);
+        const condText = tokens.slice(i + 2, afterCond - 1).map((t) => t.value).join(" ");
+        scanExpressionCalls(i + 2, afterCond - 1, targetSteps, inBranch, inLambda);
+        let j = afterCond;
+        const swSteps = [];
+        if (tokens[j]?.value === "{") {
+          const afterSw = skipBalancedBraces(tokens, j);
+          scanBlock(j + 1, Math.min(end, afterSw - 1), swSteps, true, inLambda);
+          j = afterSw;
+        }
+        pushStep(targetSteps, {
+          kind: "branch",
+          branchKind: "switch",
+          line: tok.line,
+          condition: condText,
+          hasElse: true,
+          label: `switch (${condText})`,
+          branches: [{ label: "cases", steps: swSteps }],
+        });
+        i = j;
+        continue;
+      }
+
+      // for / while / do loops
+      if ((tok.value === "for" || tok.value === "while") && tokens[i + 1]?.value === "(") {
+        hasLoops = true;
+        const afterHdr = skipBalancedParens(tokens, i + 1);
+        const hdrText = tokens.slice(i + 2, afterHdr - 1).map((t) => t.value).join(" ");
+        // Enhanced for loop variable type
+        const tr = readTypeRef(tokens, i + 2);
+        if (tr.baseName && tokens[tr.nextIdx]?.type === "IDENT" && tokens[tr.nextIdx + 1]?.value === ":") {
+          localVarTypes.set(tokens[tr.nextIdx].value, tr.baseName);
+        }
+        scanExpressionCalls(i + 2, afterHdr - 1, targetSteps, true, inLambda);
+        const loopSteps = [];
+        let j = afterHdr;
+        if (tokens[j]?.value === "{") {
+          const afterLoop = skipBalancedBraces(tokens, j);
+          scanBlock(j + 1, Math.min(end, afterLoop - 1), loopSteps, true, inLambda);
+          j = afterLoop;
+        } else {
+          let sEnd = j;
+          while (sEnd < end && tokens[sEnd].value !== ";") sEnd += 1;
+          scanStatement(j, sEnd, loopSteps, true, inLambda);
+          j = Math.min(end, sEnd + 1);
+        }
+        pushStep(targetSteps, {
+          kind: "loop",
+          line: tok.line,
+          iterExpr: hdrText,
+          steps: loopSteps,
+        });
+        i = j;
+        continue;
+      }
+      if (tok.value === "do" && tokens[i + 1]?.value === "{") {
+        hasLoops = true;
+        const afterDo = skipBalancedBraces(tokens, i + 1);
+        const loopSteps = [];
+        scanBlock(i + 2, Math.min(end, afterDo - 1), loopSteps, true, inLambda);
+        let j = afterDo;
+        if (tokens[j]?.value === "while" && tokens[j + 1]?.value === "(") {
+          j = skipBalancedParens(tokens, j + 1);
+          if (tokens[j]?.value === ";") j += 1;
+        }
+        pushStep(targetSteps, { kind: "loop", line: tok.line, iterExpr: "do-while", steps: loopSteps });
+        i = j;
+        continue;
+      }
+
+      // Generic statement terminated by `;` (skipping balanced parens/braces)
+      let stmtEnd = i;
+      let p = 0;
+      let b = 0;
+      while (stmtEnd < end) {
+        const v = tokens[stmtEnd].value;
+        if (v === "(") p += 1;
+        else if (v === ")" && p > 0) p -= 1;
+        else if (v === "{") b += 1;
+        else if (v === "}") {
+          if (b > 0) b -= 1;
+          else break;
+        } else if (v === ";" && p === 0 && b === 0) {
+          break;
+        }
+        stmtEnd += 1;
+      }
+      scanStatement(i, stmtEnd, targetSteps, inBranch, inLambda);
+      i = stmtEnd < end && tokens[stmtEnd].value === ";" ? stmtEnd + 1 : stmtEnd;
+    }
+  };
+
+  scanBlock(bodyStartIdx, bodyEndIdx, steps, false, false);
+
+  return {
+    steps,
+    rawCalls,
+    returnsList,
+    readsFields: Array.from(readsFields),
+    writesFields: Array.from(writesFields),
+    throwsFound: Array.from(throwsFound),
+    limits: {
+      hasLoops,
+      stepsTruncated,
+      totalTopOps: steps.length,
+    },
+  };
+}
+
+/**
+ * Parse a single `.java` file boundedly into packages, imports, types (class/interface/enum/record/@interface),
+ * inheritance, constructors, overloaded methods, generics, annotations, lambdas, streams, exceptions, and main().
+ */
+function parseJavaFile(relPath, source, options = {}) {
+  const maxTokens = Number.isInteger(options.maxTokens) ? options.maxTokens : MAX_JAVA_TOKENS;
+  const maxDefs = Number.isInteger(options.maxDefs) ? options.maxDefs : MAX_JAVA_DEFS;
+  const { tokens, lineCount, tokensCapped } = tokenizeJava(source, maxTokens);
+
+  let packageName = "";
+  let packageLine = null;
+  const imports = [];
+  const defs = [];
+  const defsById = new Map();
+  let defsTruncated = false;
+
+  const pushDef = (def) => {
+    if (defs.length >= maxDefs) {
+      defsTruncated = true;
+      return false;
+    }
+    defs.push(def);
+    defsById.set(def.id, def);
+    return true;
+  };
+
+  let i = 0;
+  // Parse top-level package & imports
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok.value === "package") {
+      const { text, nextIdx } = readQualifiedIdent(tokens, i + 1);
+      if (text) {
+        packageName = text;
+        packageLine = tok.line;
+      }
+      while (i < tokens.length && tokens[i].value !== ";") i += 1;
+      i += 1;
+      continue;
+    }
+    if (tok.value === "import") {
+      let j = i + 1;
+      const isStatic = tokens[j]?.value === "static";
+      if (isStatic) j += 1;
+      const parts = [];
+      let isWildcard = false;
+      while (j < tokens.length && tokens[j].value !== ";") {
+        if (tokens[j].value === "*") {
+          isWildcard = true;
+        } else if (tokens[j].type === "IDENT" || tokens[j].type === "KW") {
+          parts.push(tokens[j].value);
+        }
+        j += 1;
+      }
+      if (parts.length > 0) {
+        const rawPath = isWildcard ? `${parts.join(".")}.*` : parts.join(".");
+        const isExternalStd = JAVA_STDLIB_PREFIXES.some((p) => rawPath.startsWith(p));
+        imports.push({
+          line: tok.line,
+          column: tok.column,
+          isStatic,
+          isWildcard,
+          rawPath,
+          parts,
+          isExternalStd,
+        });
+      }
+      i = j + 1;
+      continue;
+    }
+    if (tok.value === ";") {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+
+  const parseTypeMembers = (bodyStart, bodyEnd, ownerDef, outerClassChain) => {
+    const fieldTypes = ownerDef.fieldTypes;
+    const methodNameCounts = new Map();
+    const rawMembers = [];
+    let k = bodyStart;
+
+    while (k < bodyEnd) {
+      const tok = tokens[k];
+      if (!tok || tok.value === ";" || tok.value === "}") {
+        k += 1;
+        continue;
+      }
+
+      // Static or instance initializer block `{ ... }` or `static { ... }`
+      if (tok.value === "{" || (tok.value === "static" && tokens[k + 1]?.value === "{")) {
+        const braceIdx = tok.value === "{" ? k : k + 1;
+        k = skipBalancedBraces(tokens, braceIdx);
+        continue;
+      }
+
+      const { annotations, modifiers, nextIdx } = readAnnotationsAndModifiers(tokens, k);
+      k = nextIdx;
+      if (k >= bodyEnd) break;
+
+      // Enum constants section at start of enum body (before `;` or member declarations)
+      if (ownerDef.kind === "enum" && tokens[k].type === "IDENT" && (tokens[k + 1]?.value === "," || tokens[k + 1]?.value === ";" || (tokens[k + 1]?.value === "(" && tokens[skipBalancedParens(tokens, k + 1)]?.value !== "{"))) {
+        while (k < bodyEnd && tokens[k].value !== ";" && tokens[k].value !== "}") {
+          if (tokens[k].value === "(") k = skipBalancedParens(tokens, k);
+          else if (tokens[k].value === "{") k = skipBalancedBraces(tokens, k);
+          else k += 1;
+        }
+        if (tokens[k]?.value === ";") k += 1;
+        continue;
+      }
+
+      // Nested type declaration (`class`, `interface`, `enum`, `record`, `@interface`)
+      const isAnnoType = tokens[k]?.value === "@" && tokens[k + 1]?.value === "interface";
+      const curVal = tokens[k]?.value;
+      if (isAnnoType || curVal === "class" || curVal === "interface" || curVal === "enum" || curVal === "record") {
+        k = parseTypeDeclaration(k, bodyEnd, annotations, modifiers, outerClassChain, ownerDef.id);
+        continue;
+      }
+
+      // Optional method generic type params `<T extends ...>`
+      let methodTypeParams = "";
+      if (tokens[k]?.value === "<") {
+        const afterTp = skipBalancedAngles(tokens, k);
+        if (afterTp > k) {
+          methodTypeParams = tokens.slice(k, afterTp).map((t) => t.value).join("");
+          k = afterTp;
+        }
+      }
+
+      // Check constructor: `ClassName(params)`
+      const isConstructor =
+        tokens[k]?.type === "IDENT" &&
+        tokens[k].value === ownerDef.name &&
+        tokens[k + 1]?.value === "(";
+
+      if (isConstructor) {
+        const ctorTok = tokens[k];
+        const { params, nextIdx: afterParams } = parseParamList(tokens, k + 1);
+        let j = afterParams;
+        const throwsTypes = [];
+        if (tokens[j]?.value === "throws") {
+          const thr = splitTopLevelTypeList(tokens, j + 1, new Set(["{", ";"]));
+          throwsTypes.push(...thr.types);
+          j = thr.nextIdx;
+        }
+        let endLine = ctorTok.line;
+        let bodyData = { steps: [], rawCalls: [], returnsList: [], readsFields: [], writesFields: [], throwsFound: [], limits: { hasLoops: false, stepsTruncated: false, totalTopOps: 0 } };
+        if (tokens[j]?.value === "{") {
+          const afterBrace = skipBalancedBraces(tokens, j);
+          endLine = tokens[Math.min(bodyEnd - 1, afterBrace - 1)]?.line || ctorTok.line;
+          const initLocals = new Map();
+          for (const p of params) initLocals.set(p.name, p.baseType);
+          bodyData = analyzeJavaBody(tokens, j + 1, Math.min(bodyEnd, afterBrace - 1), {
+            ownerClass: ownerDef.name,
+            superClass: ownerDef.extendsTypes?.[0] || null,
+            fieldTypes,
+            initialLocalTypes: initLocals,
+          });
+          j = afterBrace;
+        } else if (tokens[j]?.value === ";") {
+          j += 1;
+        }
+
+        const paramTypes = params.map((p) => p.baseType || "Object");
+        methodNameCounts.set(ownerDef.name, (methodNameCounts.get(ownerDef.name) || 0) + 1);
+        rawMembers.push({
+          kind: "method",
+          isConstructor: true,
+          name: ownerDef.name,
+          line: ctorTok.line,
+          endLine,
+          selectionColumn: ctorTok.column,
+          modifiers,
+          annotations,
+          typeParams: methodTypeParams,
+          params,
+          paramTypes,
+          arity: params.length,
+          returnType: ownerDef.name,
+          throwsTypes: Array.from(new Set([...throwsTypes, ...bodyData.throwsFound])),
+          ...bodyData,
+        });
+        k = j;
+        continue;
+      }
+
+      // Return type / field type
+      const retRef = readTypeRef(tokens, k);
+      if (!retRef.typeStr) {
+        k += 1;
+        continue;
+      }
+      k = retRef.nextIdx;
+      const memberTok = tokens[k];
+      if (!memberTok || memberTok.type !== "IDENT") {
+        while (k < bodyEnd && tokens[k].value !== ";" && tokens[k].value !== "}") k += 1;
+        if (tokens[k]?.value === ";") k += 1;
+        continue;
+      }
+
+      // Method declaration: `ReturnType methodName(params) [throws ...] { ... } | ;`
+      if (tokens[k + 1]?.value === "(") {
+        const { params, nextIdx: afterParams } = parseParamList(tokens, k + 1);
+        let j = afterParams;
+        while (tokens[j]?.value === "[" && tokens[j + 1]?.value === "]") j += 2;
+        const throwsTypes = [];
+        if (tokens[j]?.value === "throws") {
+          const thr = splitTopLevelTypeList(tokens, j + 1, new Set(["{", ";", "default"]));
+          throwsTypes.push(...thr.types);
+          j = thr.nextIdx;
+        }
+        // Annotation default value `default ...;`
+        if (tokens[j]?.value === "default") {
+          while (j < bodyEnd && tokens[j].value !== ";") j += 1;
+        }
+
+        let endLine = memberTok.line;
+        let isDeclaration = false;
+        let bodyData = { steps: [], rawCalls: [], returnsList: [], readsFields: [], writesFields: [], throwsFound: [], limits: { hasLoops: false, stepsTruncated: false, totalTopOps: 0 } };
+        if (tokens[j]?.value === "{") {
+          const afterBrace = skipBalancedBraces(tokens, j);
+          endLine = tokens[Math.min(bodyEnd - 1, afterBrace - 1)]?.line || memberTok.line;
+          const initLocals = new Map();
+          for (const p of params) initLocals.set(p.name, p.baseType);
+          bodyData = analyzeJavaBody(tokens, j + 1, Math.min(bodyEnd, afterBrace - 1), {
+            ownerClass: ownerDef.name,
+            superClass: ownerDef.extendsTypes?.[0] || null,
+            fieldTypes,
+            initialLocalTypes: initLocals,
+          });
+          j = afterBrace;
+        } else {
+          isDeclaration = true;
+          while (j < bodyEnd && tokens[j].value !== ";") j += 1;
+          if (tokens[j]?.value === ";") j += 1;
+        }
+
+        const isMain =
+          memberTok.value === "main" &&
+          retRef.baseName === "void" &&
+          (params.length === 0 || (params.length === 1 && /String(?:\[\]|\.\.\.)/.test(params[0].annotation)));
+        const paramTypes = params.map((p) => p.baseType || "Object");
+        methodNameCounts.set(memberTok.value, (methodNameCounts.get(memberTok.value) || 0) + 1);
+        rawMembers.push({
+          kind: isMain ? "entrypoint" : "method",
+          isConstructor: false,
+          isMain,
+          isDeclaration,
+          isStatic: modifiers.includes("static"),
+          isAbstract: modifiers.includes("abstract") || ownerDef.kind === "interface",
+          name: memberTok.value,
+          line: memberTok.line,
+          endLine,
+          selectionColumn: memberTok.column,
+          modifiers,
+          annotations,
+          typeParams: methodTypeParams,
+          params,
+          paramTypes,
+          arity: params.length,
+          returnType: retRef.typeStr,
+          throwsTypes: Array.from(new Set([...throwsTypes, ...bodyData.throwsFound])),
+          ...bodyData,
+        });
+        k = j;
+        continue;
+      }
+
+      // Field declaration(s): `private final Repo repo, backup;`
+      let fk = k;
+      while (fk < bodyEnd) {
+        if (tokens[fk]?.type === "IDENT") {
+          fieldTypes.set(tokens[fk].value, retRef.baseName);
+          fk += 1;
+          while (tokens[fk]?.value === "[" && tokens[fk + 1]?.value === "]") fk += 2;
+        }
+        if (tokens[fk]?.value === "=") {
+          fk += 1;
+          let p = 0;
+          let b = 0;
+          while (fk < bodyEnd) {
+            const v = tokens[fk].value;
+            if (v === "(") p += 1;
+            else if (v === ")" && p > 0) p -= 1;
+            else if (v === "{") b += 1;
+            else if (v === "}" && b > 0) b -= 1;
+            else if ((v === "," || v === ";") && p === 0 && b === 0) break;
+            fk += 1;
+          }
+        }
+        if (tokens[fk]?.value === ",") {
+          fk += 1;
+          continue;
+        }
+        if (tokens[fk]?.value === ";") {
+          fk += 1;
+          break;
+        }
+        fk += 1;
+      }
+      k = fk;
+    }
+
+    // Materialize method/constructor definitions with overload-safe IDs
+    for (const m of rawMembers) {
+      const isOverloaded = (methodNameCounts.get(m.name) || 0) > 1;
+      const sigParams = m.paramTypes.join(", ");
+      const qualBase = `${outerClassChain.join(".")}.${m.name}`;
+      const displayQual = isOverloaded || m.isConstructor ? `${qualBase}(${sigParams})` : qualBase;
+      const defId = `java:${relPath}:${qualBase}(${m.paramTypes.join(",")})@L${m.line}`;
+      const paramSig = m.params.map((p) => `${p.annotation} ${p.name}`).join(", ");
+      const signature = m.isConstructor
+        ? `${m.name}(${paramSig})${m.throwsTypes.length ? ` throws ${m.throwsTypes.join(", ")}` : ""}`
+        : `${m.returnType} ${m.name}(${paramSig})${m.throwsTypes.length ? ` throws ${m.throwsTypes.join(", ")}` : ""}`;
+
+      pushDef({
+        id: defId,
+        file: relPath,
+        kind: m.kind,
+        isConstructor: m.isConstructor,
+        isMain: Boolean(m.isMain),
+        isDeclaration: Boolean(m.isDeclaration),
+        isStatic: Boolean(m.isStatic),
+        isAbstract: Boolean(m.isAbstract),
+        entryKind: m.isMain ? "java_main" : undefined,
+        name: m.name,
+        qualname: displayQual,
+        qualBase,
+        line: m.line,
+        endLine: m.endLine,
+        selectionColumn: m.selectionColumn,
+        ownerClass: outerClassChain.join("."),
+        parentId: ownerDef.id,
+        signature,
+        modifiers: m.modifiers,
+        annotations: m.annotations,
+        typeParams: m.typeParams,
+        params: m.params,
+        paramTypes: m.paramTypes,
+        arity: m.arity,
+        overloadCount: methodNameCounts.get(m.name) || 1,
+        returns: m.returnType,
+        throwsTypes: m.throwsTypes,
+        steps: m.steps,
+        rawCalls: m.rawCalls,
+        returnsList: m.returnsList,
+        readsFields: m.readsFields,
+        writesFields: m.writesFields,
+        limits: m.limits,
+      });
+    }
+  };
+
+  const parseTypeDeclaration = (kwIdx, limitIdx, annotations, modifiers, outerClassChain, parentId) => {
+    let k = kwIdx;
+    let typeKind = "class";
+    if (tokens[k]?.value === "@" && tokens[k + 1]?.value === "interface") {
+      typeKind = "interface";
+      k += 2;
+    } else {
+      const kw = tokens[k]?.value;
+      if (kw === "interface") typeKind = "interface";
+      else if (kw === "enum") typeKind = "enum";
+      else if (kw === "record") typeKind = "class";
+      k += 1;
+    }
+    const isRecord = tokens[kwIdx]?.value === "record";
+    const isAnnotationType = tokens[kwIdx]?.value === "@";
+
+    const nameTok = tokens[k];
+    if (!nameTok || nameTok.type !== "IDENT") return k + 1;
+    const typeName = nameTok.value;
+    k += 1;
+
+    let typeParams = "";
+    if (tokens[k]?.value === "<") {
+      const afterTp = skipBalancedAngles(tokens, k);
+      if (afterTp > k) {
+        typeParams = tokens.slice(k, afterTp).map((t) => t.value).join("");
+        k = afterTp;
+      }
+    }
+
+    const fieldTypes = new Map();
+    let recordParams = [];
+    if (isRecord && tokens[k]?.value === "(") {
+      const parsedRec = parseParamList(tokens, k);
+      recordParams = parsedRec.params;
+      for (const rp of recordParams) fieldTypes.set(rp.name, rp.baseType);
+      k = parsedRec.nextIdx;
+    }
+
+    const extendsTypes = [];
+    const implementsTypes = [];
+    const permitsTypes = [];
+    while (k < limitIdx && tokens[k]?.value !== "{") {
+      if (tokens[k].value === "extends") {
+        const res = splitTopLevelTypeList(tokens, k + 1, new Set(["implements", "permits", "{"]));
+        extendsTypes.push(...res.types);
+        k = res.nextIdx;
+      } else if (tokens[k].value === "implements") {
+        const res = splitTopLevelTypeList(tokens, k + 1, new Set(["extends", "permits", "{"]));
+        implementsTypes.push(...res.types);
+        k = res.nextIdx;
+      } else if (tokens[k].value === "permits") {
+        const res = splitTopLevelTypeList(tokens, k + 1, new Set(["extends", "implements", "{"]));
+        permitsTypes.push(...res.types);
+        k = res.nextIdx;
+      } else {
+        k += 1;
+      }
+    }
+
+    let endLine = nameTok.line;
+    let bodyStart = k;
+    let bodyEnd = k;
+    if (tokens[k]?.value === "{") {
+      const afterBrace = skipBalancedBraces(tokens, k);
+      bodyStart = k + 1;
+      bodyEnd = Math.min(limitIdx, afterBrace - 1);
+      endLine = tokens[bodyEnd]?.line || nameTok.line;
+      k = afterBrace;
+    }
+
+    const classChain = [...outerClassChain, typeName];
+    const qualname = classChain.join(".");
+    const fullQual = packageName ? `${packageName}.${qualname}` : qualname;
+    const defId = `java:${relPath}:${qualname}@L${nameTok.line}`;
+    const bases = [...extendsTypes, ...implementsTypes];
+
+    const typeDef = {
+      id: defId,
+      file: relPath,
+      kind: typeKind,
+      isRecord,
+      isAnnotationType,
+      isAbstract: modifiers.includes("abstract") || typeKind === "interface",
+      name: typeName,
+      qualname,
+      qualBase: qualname,
+      fullQual,
+      packageName,
+      line: nameTok.line,
+      endLine,
+      selectionColumn: nameTok.column,
+      parentId: parentId || null,
+      modifiers,
+      annotations,
+      typeParams,
+      bases,
+      extendsTypes,
+      implementsTypes,
+      permitsTypes,
+      fieldTypes,
+      recordParams,
+      signature: `${isAnnotationType ? "@interface" : isRecord ? "record" : typeKind} ${typeName}${typeParams}${bases.length ? ` : ${bases.join(", ")}` : ""}`,
+      steps: [],
+    };
+    pushDef(typeDef);
+
+    // Emit canonical constructor record for Java `record` if no explicit compact/canonical constructor parsed
+    if (bodyEnd > bodyStart) {
+      parseTypeMembers(bodyStart, bodyEnd, typeDef, classChain);
+    }
+    return k;
+  };
+
+  // Parse top-level type declarations
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok.value === ";") {
+      i += 1;
+      continue;
+    }
+    const { annotations, modifiers, nextIdx } = readAnnotationsAndModifiers(tokens, i);
+    i = nextIdx;
+    if (i >= tokens.length) break;
+
+    const isAnnoType = tokens[i]?.value === "@" && tokens[i + 1]?.value === "interface";
+    const curVal = tokens[i]?.value;
+    if (isAnnoType || curVal === "class" || curVal === "interface" || curVal === "enum" || curVal === "record") {
+      i = parseTypeDeclaration(i, tokens.length, annotations, modifiers, [], null);
+    } else {
+      i += 1;
+    }
+  }
+
+  return {
+    relPath,
+    lineCount,
+    packageName,
+    packageLine,
+    imports,
+    defs,
+    defsById,
+    tokensCapped,
+    defsTruncated,
+  };
+}
+
+module.exports = {
+  MAX_JAVA_READ_BYTES,
+  MAX_JAVA_TOKENS,
+  MAX_JAVA_DEFS,
+  MAX_JAVA_STEPS_PER_DEF,
+  MAX_JAVA_UNKNOWN_CALLS,
+  JAVA_STDLIB_PREFIXES,
+  JAVA_STDLIB_CLASSES,
+  JAVA_STDLIB_METHODS,
+  discoverJavaProjects,
+  canResolveAcrossJavaBoundary,
+  tokenizeJava,
+  parseJavaFile,
+  isJavaStdlibType,
+  baseTypeName,
+};

@@ -2,7 +2,10 @@ const fs = require("fs");
 const path = require("path");
 const { parseCssText, matchParsedSelectorToHtml } = require("./cssAnalyzer");
 const { parseHtmlText, hasTemplateSyntax } = require("./htmlAnalyzer");
-const { isSafeWorkspaceRegularFile } = require("./languageRouter");
+const { isSafeWorkspaceRegularFile, toPosixRel } = require("./languageRouter");
+const { ProviderRuntime, uriToFsPath } = require("./providerRuntime");
+
+const DEFAULT_WEB_PROVIDER_BUDGET = 120;
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 const HTML_PAGE_SIZE = 36;
@@ -378,6 +381,73 @@ function detectCssImportCycles(cssInfos) {
  * Supports HTML-only, CSS-only, and HTML+CSS mixed workspaces with cycle-safe @import & navigation mapping,
  * indexed reachable selector matching, cascade/specificity metadata, and bounded memory/DOM output.
  */
+function resolveLocalAssetFile(root, fromFileRel, rawTarget) {
+  const raw = String(rawTarget || "").trim();
+  if (!raw || raw.startsWith("#")) {
+    return { status: "anchor", targetFile: null, rawTarget: raw, detail: raw ? `Same-document anchor (${raw})` : "Empty target" };
+  }
+  if (hasTemplateSyntax(raw)) {
+    return { status: "dynamic", targetFile: null, rawTarget: raw, detail: `Dynamic template asset (${raw})` };
+  }
+  if (EXTERNAL_URL_RE.test(raw)) {
+    return { status: "external", targetFile: null, rawTarget: raw, detail: `External resource (${raw})` };
+  }
+  const hashIdx = raw.indexOf("#");
+  const qIdx = raw.indexOf("?");
+  const cutIdx = hashIdx === -1 ? qIdx : qIdx === -1 ? hashIdx : Math.min(hashIdx, qIdx);
+  const pathPart = (cutIdx === -1 ? raw : raw.slice(0, cutIdx)).replace(/\\/g, "/");
+  let decoded = pathPart;
+  try { decoded = decodeURIComponent(pathPart); } catch (_) {}
+  if (!decoded) {
+    return { status: "anchor", targetFile: null, rawTarget: raw, detail: `Same-document query/fragment (${raw})` };
+  }
+  let candidate;
+  if (decoded.startsWith("/")) {
+    candidate = path.posix.normalize(decoded.replace(/^\/+/, ""));
+  } else {
+    const dir = path.posix.dirname(fromFileRel);
+    candidate = path.posix.normalize(dir === "." ? decoded : path.posix.join(dir, decoded));
+  }
+  if (!candidate || candidate === "." || candidate === ".." || candidate.startsWith("../") || path.posix.isAbsolute(candidate)) {
+    return { status: "unresolved", targetFile: null, rawTarget: raw, escapedWorkspace: true, detail: `Path '${raw}' escapes workspace root — blocked` };
+  }
+  if (isSafeWorkspaceRegularFile(root, candidate)) {
+    return { status: "resolved", targetFile: candidate, rawTarget: raw, detail: `Local workspace resource ${candidate}` };
+  }
+  return { status: "unresolved", targetFile: null, rawTarget: raw, detail: `Local resource '${candidate}' not found in workspace` };
+}
+
+function countProviderSymbols(rawSyms) {
+  let total = 0;
+  const walk = (list) => {
+    for (const s of list || []) {
+      if (!s) continue;
+      total += 1;
+      if (Array.isArray(s.children) && s.children.length > 0) walk(s.children);
+    }
+  };
+  walk(rawSyms);
+  return total;
+}
+
+function collectProviderSymbolRanges(rawSyms, out = []) {
+  for (const s of rawSyms || []) {
+    if (!s) continue;
+    const range = s.range || s.location?.range;
+    if (range?.start) {
+      out.push({
+        name: String(s.name || ""),
+        line: range.start.line + 1,
+        column: (s.selectionRange?.start?.character ?? range.start.character ?? 0) + 1,
+      });
+    }
+    if (Array.isArray(s.children) && s.children.length > 0) {
+      collectProviderSymbolRanges(s.children, out);
+    }
+  }
+  return out;
+}
+
 async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [], options = {}) {
   const root = path.resolve(workspaceRoot);
   const shouldCancel = typeof options.shouldCancel === "function" ? options.shouldCancel : () => false;
@@ -420,11 +490,17 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
       id: `css:rule:${rel}:${r.line}:${r.column}:${idx}`,
       matchedElements: [],
     }));
+    const resolvedAssetUrls = (parsed.assetUrls || []).map((a) => ({
+      ...a,
+      ...resolveLocalAssetFile(root, rel, a.rawTarget),
+      providerVerified: false,
+    }));
     cssInfos.set(rel, {
       id: rel,
       lineCount: rawEntry.text ? rawEntry.text.split(/\r?\n/).length : 0,
       oversized: rawEntry.oversized,
       imports: resolvedImports,
+      assetUrls: resolvedAssetUrls,
       atRules: parsed.atRules,
       rules: rulesWithState,
       rulesCapped: parsed.rulesCapped,
@@ -433,6 +509,10 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
       truncatedAtLine: parsed.truncatedAtLine,
       linkedByHtml: new Set(),
       importCycles: [],
+      providerSymbolsCount: 0,
+      providerLinksCount: 0,
+      providerSymbolItems: [],
+      providerDocLinks: [],
     });
   }
   cssRead.map.clear();
@@ -449,18 +529,26 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
       ...lnk,
       id: `lnk:css:${rel}:${idx}:${lnk.line}`,
       ...resolveWebReference(rel, lnk.rawTarget, cssSet, cssLower),
+      providerVerified: false,
     }));
     const resolvedNavLinks = parsed.navLinks
       .map((nav, idx) => ({
         ...nav,
         id: `nav:html:${rel}:${idx}:${nav.line}`,
         ...resolveWebReference(rel, nav.rawTarget, allWebSet, allWebLower),
+        providerVerified: false,
       }))
       .filter((nav) => nav.status !== "anchor");
     const resolvedScripts = parsed.scriptRefs.map((sc, idx) => ({
       ...sc,
       id: `scr:${rel}:${idx}:${sc.line}`,
-      ...resolveWebReference(rel, sc.rawTarget, allWebSet, allWebLower),
+      ...resolveLocalAssetFile(root, rel, sc.rawTarget),
+      providerVerified: false,
+    }));
+    const resolvedResources = (parsed.resourceRefs || []).map((rr) => ({
+      ...rr,
+      ...resolveLocalAssetFile(root, rel, rr.rawTarget),
+      providerVerified: false,
     }));
 
     const elementMatchedRules = parsed.elements.map(() => []);
@@ -474,14 +562,121 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
       stylesheetLinks: resolvedStylesheets,
       navLinks: resolvedNavLinks,
       scriptRefs: resolvedScripts,
+      resourceRefs: resolvedResources,
       elementMatchedRules,
       styleBlockMatchedCounts,
       reachableCssOrder: [],
       importCycles: [],
       propagationCapped: false,
+      providerSymbolsCount: 0,
+      providerLinksCount: 0,
+      providerSymbolItems: [],
+      providerDocLinks: [],
     });
   }
   htmlRead.map.clear();
+
+  // 2b. Optional bounded VS Code HTML/CSS DocumentSymbol + DocumentLink enrichment
+  const runtime =
+    options.providerRuntime ||
+    (options.vscode?.commands?.executeCommand ? new ProviderRuntime({ vscode: options.vscode }) : null);
+  let htmlProviderSymbolsFiles = 0;
+  let htmlProviderLinksFiles = 0;
+  let cssProviderSymbolsFiles = 0;
+  let cssProviderLinksFiles = 0;
+
+  if (runtime && runtime.vscode?.commands?.executeCommand && !options.skipWebProvider) {
+    const webBudget = Number.isInteger(options.webProviderFileBudget)
+      ? options.webProviderFileBudget
+      : DEFAULT_WEB_PROVIDER_BUDGET;
+    const allWebOrder = runtime.orderFilesByActive(
+      [...Array.from(htmlInfos.keys()), ...Array.from(cssInfos.keys())],
+      options.activeFileRel
+    );
+
+    for (const rel of allWebOrder.slice(0, webBudget)) {
+      if (shouldCancel()) throw new Error("Scan cancelled");
+      const absPath = path.join(root, rel);
+      const isHtml = htmlInfos.has(rel);
+      const info = isHtml ? htmlInfos.get(rel) : cssInfos.get(rel);
+      if (!info) continue;
+
+      const symRes = await runtime.getDocumentSymbols(absPath);
+      if (symRes.ok && Array.isArray(symRes.result) && symRes.result.length > 0) {
+        info.providerSymbolsCount = countProviderSymbols(symRes.result);
+        info.providerSymbolItems = collectProviderSymbolRanges(symRes.result);
+        if (isHtml) htmlProviderSymbolsFiles += 1;
+        else cssProviderSymbolsFiles += 1;
+      }
+
+      const linkRes = await runtime.getDocumentLinks(absPath);
+      if (linkRes.ok && Array.isArray(linkRes.result) && linkRes.result.length > 0) {
+        info.providerLinksCount = linkRes.result.length;
+        if (isHtml) htmlProviderLinksFiles += 1;
+        else cssProviderLinksFiles += 1;
+
+        for (const dl of linkRes.result) {
+          if (!dl) continue;
+          const line1 = dl.range?.start ? dl.range.start.line + 1 : 1;
+          const col1 = dl.range?.start ? dl.range.start.character + 1 : 1;
+          const targetFs = uriToFsPath(dl.target);
+          const targetRel = targetFs ? toPosixRel(root, targetFs) : null;
+          if (!targetRel || !isSafeWorkspaceRegularFile(root, targetRel)) continue;
+
+          if (isHtml) {
+            const matched = [
+              ...info.stylesheetLinks,
+              ...info.navLinks,
+              ...info.scriptRefs,
+              ...info.resourceRefs,
+            ].filter((x) => Math.abs((x.line || 0) - line1) <= 1 && (x.targetFile === targetRel || x.rawTarget?.includes(path.posix.basename(targetRel))));
+            if (matched.length > 0) {
+              for (const m of matched) {
+                m.providerVerified = true;
+                if (!m.targetFile) {
+                  m.targetFile = targetRel;
+                  m.status = "resolved";
+                }
+              }
+            } else {
+              info.providerDocLinks.push({
+                kind: "provider_link",
+                rawTarget: targetRel,
+                targetFile: targetRel,
+                status: "resolved",
+                line: line1,
+                column: col1,
+                providerVerified: true,
+              });
+            }
+          } else {
+            const matched = [...info.imports, ...info.assetUrls].filter(
+              (x) => Math.abs((x.line || 0) - line1) <= 1 && (x.targetFile === targetRel || x.rawTarget?.includes(path.posix.basename(targetRel)))
+            );
+            if (matched.length > 0) {
+              for (const m of matched) {
+                m.providerVerified = true;
+                if (!m.targetFile) {
+                  m.targetFile = targetRel;
+                  m.status = "resolved";
+                }
+              }
+            } else {
+              info.providerDocLinks.push({
+                kind: "provider_link",
+                rawTarget: targetRel,
+                targetFile: targetRel,
+                status: "resolved",
+                line: line1,
+                column: col1,
+                providerVerified: true,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
 
   // 3. Compute reachable stylesheets per HTML file using iterative post-order DFS
   //    (preserves @import cascade order + cycle guard + bounded propagation without stack blowup)
@@ -1122,6 +1317,22 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
 
     const totalMatchesInFile = hInfo.elementMatchedRules.reduce((sum, list) => sum + list.length, 0);
     const unavailableStylesheets = hInfo.stylesheetLinks.filter((l) => l.status === "unresolved" || l.status === "external" || l.status === "dynamic");
+    const allHtmlResourceItems = [
+      ...hInfo.stylesheetLinks.map((l) => ({ kind: "stylesheet", rawTarget: l.rawTarget, targetFile: l.targetFile, status: l.status, line: l.line, column: l.column, providerVerified: Boolean(l.providerVerified) })),
+      ...hInfo.navLinks.map((n) => ({ kind: "navigation", rawTarget: n.rawTarget, targetFile: n.targetFile, status: n.status, line: n.line, column: n.column, providerVerified: Boolean(n.providerVerified) })),
+      ...hInfo.scriptRefs.map((s) => ({ kind: "script", rawTarget: s.rawTarget, targetFile: s.targetFile, status: s.status, line: s.line, column: s.column, providerVerified: Boolean(s.providerVerified) })),
+      ...(hInfo.resourceRefs || []).map((r) => ({ kind: r.kind, rawTarget: r.rawTarget, targetFile: r.targetFile, status: r.status, line: r.line, column: r.column, providerVerified: Boolean(r.providerVerified) })),
+      ...(hInfo.providerDocLinks || []),
+    ];
+    const htmlResourceCoverage = {
+      total: allHtmlResourceItems.length,
+      resolvedLocal: allHtmlResourceItems.filter((i) => i.status === "resolved").length,
+      missingLocal: allHtmlResourceItems.filter((i) => i.status === "unresolved").length,
+      external: allHtmlResourceItems.filter((i) => i.status === "external").length,
+      dynamic: allHtmlResourceItems.filter((i) => i.status === "dynamic").length,
+      providerLinks: hInfo.providerLinksCount || 0,
+      items: allHtmlResourceItems.slice(0, 64),
+    };
 
     filesOutput.push({
       id: htmlRel,
@@ -1149,6 +1360,8 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
         navLinks: hInfo.navLinks.length,
         matchedSelectors: totalMatchesInFile,
         templateElements: p.elements.filter((e) => e.hasTemplateAttr).length,
+        localResourcesResolved: htmlResourceCoverage.resolvedLocal,
+        localResourcesMissing: htmlResourceCoverage.missingLocal,
       },
       diagnostics: [],
       unknownCalls: [],
@@ -1173,6 +1386,9 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
         importCycles: hInfo.importCycles,
         unavailableStylesheets: unavailableStylesheets.map((u) => ({ rawTarget: u.rawTarget, status: u.status, line: u.line, detail: u.detail })),
         reachableCss: hInfo.reachableCssOrder.map((r) => r.cssFile),
+        providerSymbolsCount: hInfo.providerSymbolsCount || 0,
+        providerLinksCount: hInfo.providerLinksCount || 0,
+        resourceCoverage: htmlResourceCoverage,
       },
     });
   }
@@ -1382,6 +1598,35 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
     });
 
     const totalRuleMatches = cInfo.rules.reduce((sum, r) => sum + r.matchedElements.length, 0);
+    const matchedRulesCount = cInfo.rules.filter((r) => r.matchedElements.length > 0).length;
+    const conditionalRulesCount = cInfo.rules.filter((r) => r.conditionalContexts.length > 0).length;
+    const selectorCoverage = {
+      totalRules: cInfo.rules.length,
+      matchedRules: matchedRulesCount,
+      unmatchedRules: Math.max(0, cInfo.rules.length - matchedRulesCount),
+      conditionalRules: conditionalRulesCount,
+      linkedHtmlCount: linkedHtmlList.length,
+      coverageRatio: linkedHtmlList.length > 0 && cInfo.rules.length > 0
+        ? Number((matchedRulesCount / cInfo.rules.length).toFixed(3))
+        : null,
+      providerSymbols: cInfo.providerSymbolsCount || 0,
+      providerLinks: cInfo.providerLinksCount || 0,
+    };
+    const allCssResourceItems = [
+      ...cInfo.imports.map((i) => ({ kind: "css_import", rawTarget: i.rawTarget, targetFile: i.targetFile, status: i.status, line: i.line, column: i.column, providerVerified: Boolean(i.providerVerified) })),
+      ...(cInfo.assetUrls || []).map((a) => ({ kind: a.kind, rawTarget: a.rawTarget, targetFile: a.targetFile, status: a.status, line: a.line, column: a.column, providerVerified: Boolean(a.providerVerified) })),
+      ...(cInfo.providerDocLinks || []),
+    ];
+    const cssResourceCoverage = {
+      total: allCssResourceItems.length,
+      resolvedLocal: allCssResourceItems.filter((i) => i.status === "resolved").length,
+      missingLocal: allCssResourceItems.filter((i) => i.status === "unresolved").length,
+      external: allCssResourceItems.filter((i) => i.status === "external").length,
+      dynamic: allCssResourceItems.filter((i) => i.status === "dynamic").length,
+      providerLinks: cInfo.providerLinksCount || 0,
+      items: allCssResourceItems.slice(0, 64),
+    };
+
     filesOutput.push({
       id: cssRel,
       path: cssRel,
@@ -1405,6 +1650,9 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
         atRules: cInfo.atRules.length,
         matchedElements: totalRuleMatches,
         linkedByHtml: linkedHtmlList.length,
+        matchedRules: matchedRulesCount,
+        localResourcesResolved: cssResourceCoverage.resolvedLocal,
+        localResourcesMissing: cssResourceCoverage.missingLocal,
       },
       diagnostics: [],
       unknownCalls: [],
@@ -1424,6 +1672,10 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
         edgesCapped: cssEdgesCapped,
         importCycles: cInfo.importCycles,
         linkedByHtml: linkedHtmlList,
+        providerSymbolsCount: cInfo.providerSymbolsCount || 0,
+        providerLinksCount: cInfo.providerLinksCount || 0,
+        selectorCoverage,
+        resourceCoverage: cssResourceCoverage,
       },
     });
   }
@@ -1520,6 +1772,15 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
     analysisProfile: "full",
     executedTargetCode: false,
     languages,
+    webStatus: {
+      state: "ready",
+      htmlProviderSymbolsFiles,
+      htmlProviderLinksFiles,
+      cssProviderSymbolsFiles,
+      cssProviderLinksFiles,
+      resolvedLocalResources: filesOutput.reduce((s, f) => s + (f.metrics?.localResourcesResolved || 0), 0),
+      missingLocalResources: filesOutput.reduce((s, f) => s + (f.metrics?.localResourcesMissing || 0), 0),
+    },
     providerNotices,
     workspaceRoot: root,
     truncated: Boolean(options.truncated),

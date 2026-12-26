@@ -1,9 +1,13 @@
 const crypto = require("crypto");
+const fs = require("fs");
 const path = require("path");
+const { fileURLToPath } = require("url");
 
 const MAX_DIAGNOSTICS_PER_FILE = 200;
 const MAX_PENDING_REQUESTS_PER_SESSION = 200;
 const DEFAULT_COALESCE_MS = 35;
+const MAX_SOURCEMAP_JS_BYTES = 512 * 1024;
+const MAX_SOURCEMAP_JSON_BYTES = 2 * 1024 * 1024;
 
 const JS_DEBUG_ADAPTERS = new Set([
   "node",
@@ -18,11 +22,15 @@ const JS_DEBUG_ADAPTERS = new Set([
 ]);
 const CPP_DEBUG_ADAPTERS = new Set(["cppdbg", "cppvsdbg"]);
 const PY_DEBUG_ADAPTERS = new Set(["debugpy", "python"]);
+const JAVA_DEBUG_ADAPTERS = new Set(["jdk", "java", "java+"]);
 
 function classifyDebugAdapter(adapterType) {
   const norm = String(adapterType || "").trim().toLowerCase();
   if (CPP_DEBUG_ADAPTERS.has(norm)) {
     return { family: "cpp", source: "C++ Debugger", defaultMessage: "C++ exception" };
+  }
+  if (JAVA_DEBUG_ADAPTERS.has(norm)) {
+    return { family: "java", source: "Java Debugger", defaultMessage: "Java exception" };
   }
   if (JS_DEBUG_ADAPTERS.has(norm)) {
     return { family: "javascript", source: "JavaScript Debugger", defaultMessage: "JavaScript exception" };
@@ -55,7 +63,16 @@ function isWindowsStylePath(p) {
 
 function extractRawPath(uriOrPath) {
   if (!uriOrPath) return "";
-  if (typeof uriOrPath === "string") return uriOrPath;
+  if (typeof uriOrPath === "string") {
+    if (/^file:\/\//i.test(uriOrPath)) {
+      try {
+        return fileURLToPath(uriOrPath);
+      } catch (_) {
+        return "";
+      }
+    }
+    return uriOrPath;
+  }
   if (typeof uriOrPath === "object") {
     if (uriOrPath.scheme && uriOrPath.scheme !== "file") {
       return "";
@@ -72,6 +89,169 @@ function extractRawPath(uriOrPath) {
     }
   }
   return "";
+}
+
+const VLQ_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const VLQ_LOOKUP = (() => {
+  const map = new Map();
+  for (let i = 0; i < VLQ_CHARS.length; i += 1) map.set(VLQ_CHARS[i], i);
+  return map;
+})();
+
+function decodeVlqMappingsForLine(mappingsStr, targetLine0, targetCol0) {
+  if (typeof mappingsStr !== "string" || !mappingsStr) return null;
+  const lines = mappingsStr.split(";");
+  if (targetLine0 < 0 || targetLine0 >= lines.length) return null;
+
+  let prevSource = 0;
+  let prevOrigLine = 0;
+  let prevOrigCol = 0;
+  let best = null;
+
+  for (let l = 0; l <= targetLine0; l += 1) {
+    const lineStr = lines[l];
+    if (!lineStr) continue;
+    let genCol = 0;
+    let idx = 0;
+    const len = lineStr.length;
+
+    const readVlq = () => {
+      let result = 0;
+      let shift = 0;
+      while (idx < len) {
+        const digit = VLQ_LOOKUP.get(lineStr[idx++]);
+        if (digit === undefined) return 0;
+        const cont = (digit & 32) !== 0;
+        result += (digit & 31) << shift;
+        shift += 5;
+        if (!cont) break;
+      }
+      const neg = (result & 1) === 1;
+      const val = result >> 1;
+      return neg ? -val : val;
+    };
+
+    while (idx < len) {
+      if (lineStr[idx] === ",") {
+        idx += 1;
+        continue;
+      }
+      genCol += readVlq();
+      let segSource = prevSource;
+      let segOrigLine = prevOrigLine;
+      let segOrigCol = prevOrigCol;
+      let hasOrigin = false;
+      if (idx < len && lineStr[idx] !== ",") {
+        hasOrigin = true;
+        segSource = prevSource + readVlq();
+        prevSource = segSource;
+        segOrigLine = prevOrigLine + readVlq();
+        prevOrigLine = segOrigLine;
+        segOrigCol = prevOrigCol + readVlq();
+        prevOrigCol = segOrigCol;
+        if (idx < len && lineStr[idx] !== ",") {
+          readVlq(); // optional name index
+        }
+      }
+      while (idx < len && lineStr[idx] !== ",") idx += 1;
+
+      if (l === targetLine0 && hasOrigin) {
+        if (genCol <= targetCol0 || !best) {
+          best = { sourceIndex: segSource, origLine: segOrigLine + 1, origCol: segOrigCol + 1 };
+        }
+        if (genCol > targetCol0 && best) {
+          break;
+        }
+      }
+    }
+  }
+  return best;
+}
+
+function isSafeRegularPathInside(root, targetPath, maxBytes) {
+  try {
+    const useWin = isWindowsStylePath(root) || isWindowsStylePath(targetPath);
+    const pathMod = useWin ? path.win32 : path;
+    const normRoot = pathMod.resolve(root);
+    const normTarget = pathMod.resolve(targetPath);
+    const rel = pathMod.relative(normRoot, normTarget);
+    if (!rel || rel.startsWith("..") || pathMod.isAbsolute(rel)) return false;
+    const st = fs.lstatSync(normTarget);
+    return !st.isSymbolicLink() && st.isFile() && st.size <= maxBytes;
+  } catch (_) {
+    return false;
+  }
+}
+
+function resolveSourceMapLocation(workspaceRoot, fileIndex, fileLowerIndex, rawPath, line1, col1) {
+  if (!workspaceRoot || !rawPath || !fileIndex || fileIndex.size === 0) return null;
+  const cleanPath = extractRawPath(rawPath);
+  if (!cleanPath || !/\.(?:js|mjs|cjs)$/i.test(cleanPath)) return null;
+  if (!isSafeRegularPathInside(workspaceRoot, cleanPath, MAX_SOURCEMAP_JS_BYTES)) return null;
+
+  let text = "";
+  try {
+    text = fs.readFileSync(cleanPath, "utf8");
+  } catch (_) {
+    return null;
+  }
+
+  const tail = text.slice(Math.max(0, text.length - 4096));
+  const matches = [...tail.matchAll(/\/\/[#@]\s*sourceMappingURL=([^\s*]+)/g)];
+  let mapRef = matches.length > 0 ? matches[matches.length - 1][1].trim() : "";
+  let mapObj = null;
+  let mapBaseDir = path.dirname(cleanPath);
+
+  if (mapRef.startsWith("data:application/json") && mapRef.includes("base64,")) {
+    try {
+      const b64 = mapRef.slice(mapRef.indexOf("base64,") + 7);
+      if (b64.length <= MAX_SOURCEMAP_JSON_BYTES * 1.4) {
+        mapObj = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
+      }
+    } catch (_) {
+      return null;
+    }
+  } else {
+    const candidateMap = mapRef
+      ? path.resolve(mapBaseDir, decodeURIComponent(mapRef))
+      : `${cleanPath}.map`;
+    if (!isSafeRegularPathInside(workspaceRoot, candidateMap, MAX_SOURCEMAP_JSON_BYTES)) {
+      return null;
+    }
+    try {
+      mapObj = JSON.parse(fs.readFileSync(candidateMap, "utf8"));
+      mapBaseDir = path.dirname(candidateMap);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  if (!mapObj || !Array.isArray(mapObj.sources) || typeof mapObj.mappings !== "string") {
+    return null;
+  }
+
+  const targetLine0 = Math.max(0, (Number.isInteger(line1) ? line1 : 1) - 1);
+  const targetCol0 = Math.max(0, (Number.isInteger(col1) ? col1 : 1) - 1);
+  const hit = decodeVlqMappingsForLine(mapObj.mappings, targetLine0, targetCol0);
+  if (!hit || hit.sourceIndex < 0 || hit.sourceIndex >= mapObj.sources.length) {
+    return null;
+  }
+
+  const srcEntry = mapObj.sources[hit.sourceIndex];
+  if (!srcEntry || typeof srcEntry !== "string") return null;
+  const sourceRoot = typeof mapObj.sourceRoot === "string" && mapObj.sourceRoot && !/^[a-z]+:\/\//i.test(mapObj.sourceRoot)
+    ? mapObj.sourceRoot
+    : "";
+  const resolvedSource = path.resolve(mapBaseDir, sourceRoot, srcEntry);
+  const mappedId = resolveMappedFileId(workspaceRoot, fileIndex, fileLowerIndex, resolvedSource);
+  if (!mappedId) return null;
+
+  return {
+    fileId: mappedId,
+    rawPath: resolvedSource,
+    line: hit.origLine,
+    column: hit.origCol,
+  };
 }
 
 /**
@@ -427,6 +607,41 @@ class LiveDiagnosticsManager {
 
     // Ephemeral in-memory DAP session state (never written to disk/storage/logs)
     this.debugSessions = new Map();
+    this.disabledLanguages = new Set();
+  }
+
+  setDisabledLanguages(disabledList) {
+    this.disabledLanguages = new Set(
+      Array.isArray(disabledList)
+        ? disabledList.map((d) => (typeof d === "string" ? d : d && d.language)).filter(Boolean)
+        : []
+    );
+  }
+
+  _isFileDisabled(file) {
+    return Boolean(file && file.language && this.disabledLanguages.has(file.language));
+  }
+
+  _isDebugAdapterDisabled(adapterType) {
+    const info = classifyDebugAdapter(adapterType);
+    if (info.family === "unknown") return false;
+    if (info.family === "javascript") {
+      const jsDisabled = this.disabledLanguages.has("javascript");
+      const tsDisabled = this.disabledLanguages.has("typescript");
+      if (jsDisabled && tsDisabled) return true;
+      if (!jsDisabled && !tsDisabled) return false;
+      // Check which JS/TS languages actually have active files in the current graph
+      let hasJs = false;
+      let hasTs = false;
+      for (const f of this.fileIndex.values()) {
+        if (f && f.language === "javascript") hasJs = true;
+        else if (f && f.language === "typescript") hasTs = true;
+      }
+      if (hasJs && !jsDisabled) return false;
+      if (hasTs && !tsDisabled) return false;
+      return (jsDisabled && !hasTs) || (tsDisabled && !hasJs);
+    }
+    return this.disabledLanguages.has(info.family);
   }
 
   setPanelInactive() {
@@ -493,6 +708,7 @@ class LiveDiagnosticsManager {
 
     this.panelActive = true;
     this.activeScanId = scanId;
+    this.setDisabledLanguages(graph && graph.disabledLanguages);
     this.workspaceRoot = graph && graph.workspaceRoot ? graph.workspaceRoot : null;
     this.fileIndex = nav && nav.fileIndex ? nav.fileIndex : new Map();
     this.fileLowerIndex = new Map();
@@ -533,6 +749,7 @@ class LiveDiagnosticsManager {
       }
       for (const [fileId, rawList] of groupedRaw.entries()) {
         const file = this.fileIndex.get(fileId);
+        if (this._isFileDisabled(file)) continue;
         const norm = normalizeVsCodeDiagnostics(file, rawList, MAX_DIAGNOSTICS_PER_FILE, {
           staleScope: this._isFileScopeStale(fileId, file),
           hierarchyDefs: this.defsByFile.get(fileId),
@@ -544,6 +761,15 @@ class LiveDiagnosticsManager {
     }
 
     this._remapDebugExceptions();
+    for (const sessionState of this.debugSessions.values()) {
+      if (this._isDebugAdapterDisabled(sessionState.sessionType)) continue;
+      if (classifyDebugAdapter(sessionState.sessionType).family !== "java") continue;
+      for (const cand of sessionState.stopCandidatesByThread.values()) {
+        if (cand.fileId && !cand.probedVars) {
+          this._probeJavaStopException(sessionState, cand);
+        }
+      }
+    }
     const merged = this._buildAllMergedDiagnostics();
     for (const fileId of this.fileIndex.keys()) {
       const list = merged.byFile.get(fileId) || [];
@@ -555,7 +781,11 @@ class LiveDiagnosticsManager {
 
   _remapDebugExceptions() {
     for (const sessionState of this.debugSessions.values()) {
-      for (const exc of sessionState.exceptionsByThread.values()) {
+      const targets = [
+        ...sessionState.exceptionsByThread.values(),
+        ...(sessionState.stopCandidatesByThread ? sessionState.stopCandidatesByThread.values() : []),
+      ];
+      for (const exc of targets) {
         if (Array.isArray(exc.candidateFrames) && exc.candidateFrames.length > 0) {
           exc.fileId = null;
           exc.rawPath = "";
@@ -569,9 +799,45 @@ class LiveDiagnosticsManager {
               exc.frameName = frame.frameName;
               break;
             }
+            const sm = resolveSourceMapLocation(
+              this.workspaceRoot,
+              this.fileIndex,
+              this.fileLowerIndex,
+              frame.rawPath,
+              frame.line,
+              frame.column
+            );
+            if (sm) {
+              exc.rawPath = sm.rawPath;
+              exc.fileId = sm.fileId;
+              exc.line = sm.line;
+              exc.column = sm.column;
+              exc.frameName = frame.frameName;
+              break;
+            }
           }
         } else if (exc.rawPath) {
-          exc.fileId = resolveMappedFileId(this.workspaceRoot, this.fileIndex, this.fileLowerIndex, exc.rawPath);
+          const direct = resolveMappedFileId(this.workspaceRoot, this.fileIndex, this.fileLowerIndex, exc.rawPath);
+          if (direct) {
+            exc.fileId = direct;
+          } else {
+            const sm = resolveSourceMapLocation(
+              this.workspaceRoot,
+              this.fileIndex,
+              this.fileLowerIndex,
+              exc.rawPath,
+              exc.line,
+              exc.column
+            );
+            if (sm) {
+              exc.fileId = sm.fileId;
+              exc.rawPath = sm.rawPath;
+              exc.line = sm.line;
+              exc.column = sm.column;
+            } else {
+              exc.fileId = null;
+            }
+          }
         } else if (exc.fileId && !this.fileIndex.has(exc.fileId)) {
           const lowerMatch = this.fileLowerIndex.get(exc.fileId.toLowerCase());
           exc.fileId = lowerMatch || null;
@@ -587,18 +853,27 @@ class LiveDiagnosticsManager {
     }
 
     for (const sessionState of this.debugSessions.values()) {
+      if (this._isDebugAdapterDisabled(sessionState.sessionType)) continue;
       for (const exc of sessionState.exceptionsByThread.values()) {
         if (!exc.fileId) continue;
         const file = this.fileIndex.get(exc.fileId);
-        if (!file) continue;
+        if (!file || this._isFileDisabled(file)) continue;
 
         const adapterInfo = classifyDebugAdapter(sessionState.sessionType);
-        const defaultExcMsg = adapterInfo.defaultMessage;
+        const isTsFile = file.language === "typescript";
+        const effectiveSource = isTsFile && adapterInfo.family === "javascript" ? "TypeScript Debugger" : adapterInfo.source;
+        const defaultExcMsg = isTsFile && adapterInfo.family === "javascript" ? "TypeScript exception" : adapterInfo.defaultMessage;
         const excType = sanitizeBoundedText(exc.exceptionId, 80);
         const excDetail = sanitizeBoundedText(exc.excMessage || exc.text || exc.description, 240);
+        const escType = excType ? excType.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+        const detailHasType = Boolean(
+          excType &&
+          excDetail &&
+          (excDetail.startsWith(excType) || new RegExp(`(?:^|\\.)${escType}(?::|\\s|$)`).test(excDetail))
+        );
         let message;
         if (excType && excDetail) {
-          message = excDetail.startsWith(excType) ? excDetail : `${excType}: ${excDetail}`;
+          message = detailHasType ? excDetail : `${excType}: ${excDetail}`;
         } else {
           message = excDetail || excType || defaultExcMsg;
         }
@@ -621,7 +896,7 @@ class LiveDiagnosticsManager {
           endColumn: column,
           severity: "error",
           originKind: "debugger",
-          source: adapterInfo.source,
+          source: effectiveSource,
           adapterType: sessionState.sessionType,
           code: excType || "Exception",
           symbol: excType || "Exception",
@@ -815,7 +1090,7 @@ class LiveDiagnosticsManager {
 
     for (const fileId of changedFileIds) {
       const file = this.fileIndex.get(fileId);
-      if (!file) {
+      if (!file || this._isFileDisabled(file)) {
         this.editorByFile.delete(fileId);
         continue;
       }
@@ -880,13 +1155,102 @@ class LiveDiagnosticsManager {
       st = {
         sessionId,
         sessionType: session && session.type ? String(session.type) : "debugpy",
+        session: session && typeof session.customRequest === "function" ? session : null,
         epoch: 0,
         pendingRequests: new Map(),
         exceptionsByThread: new Map(),
+        stopCandidatesByThread: new Map(),
       };
       this.debugSessions.set(sessionId, st);
+    } else if (session && typeof session.customRequest === "function" && !st.session) {
+      st.session = session;
     }
     return st;
+  }
+
+  _extractLocalScopeRef(scopes) {
+    if (!Array.isArray(scopes)) return null;
+    const local = scopes.find(
+      (s) => s && Number.isInteger(s.variablesReference) && s.variablesReference > 0 &&
+        (s.presentationHint === "locals" || String(s.name || "").trim().toLowerCase() === "local" || String(s.name || "").trim().toLowerCase() === "locals")
+    );
+    return local ? local.variablesReference : null;
+  }
+
+  _extractThrownExceptionFromVariables(variables) {
+    if (!Array.isArray(variables)) return null;
+    for (const v of variables) {
+      if (!v || typeof v.name !== "string") continue;
+      const m = v.name.trim().match(/^Thrown exception(?:\s+([A-Za-z0-9_.$]+))?$/i);
+      if (!m) continue;
+      const fqn = m[1] ? m[1].trim() : "";
+      const rawType = sanitizeBoundedText(v.type, 80);
+      const shortFromFqn = fqn ? fqn.split(/[.$]/).filter(Boolean).pop() : "";
+      const exceptionId = rawType || shortFromFqn || "Exception";
+      const excMessage = sanitizeBoundedText(v.value, 240) || fqn || exceptionId;
+      return { exceptionId, excMessage };
+    }
+    return null;
+  }
+
+  _promoteStopCandidate(st, targetState) {
+    if (!st || !targetState) return;
+    if (st.stopCandidatesByThread.get(targetState.threadId) === targetState) {
+      st.stopCandidatesByThread.delete(targetState.threadId);
+    }
+    st.exceptionsByThread.set(targetState.threadId, targetState);
+  }
+
+  _applyVariablesExceptionEvidence(st, targetState, variables) {
+    const thrown = this._extractThrownExceptionFromVariables(variables);
+    if (!thrown) return false;
+    const alreadyConfirmed = st.exceptionsByThread.get(targetState.threadId) === targetState &&
+      Boolean(targetState.exceptionId) &&
+      Boolean(targetState.excMessage);
+    targetState.exceptionId = targetState.exceptionId || thrown.exceptionId;
+    targetState.excMessage = targetState.excMessage || thrown.excMessage;
+    this._promoteStopCandidate(st, targetState);
+    if (!alreadyConfirmed && this.panelActive && targetState.fileId) {
+      this._scheduleDebugRefresh();
+    }
+    return !alreadyConfirmed;
+  }
+
+  _probeJavaStopException(st, targetState) {
+    if (!this.panelActive || !st || !targetState || targetState.probedVars) return;
+    if (!st.session || typeof st.session.customRequest !== "function") return;
+    if (!targetState.fileId || targetState.topFrameId == null) return;
+    if (this._isDebugAdapterDisabled(st.sessionType)) return;
+
+    targetState.probedVars = true;
+    const expectedEpoch = targetState.epoch;
+    const topFrameId = targetState.topFrameId;
+
+    const isStale = () =>
+      !this.panelActive ||
+      this.debugSessions.get(st.sessionId) !== st ||
+      st.epoch !== expectedEpoch ||
+      targetState.epoch !== expectedEpoch;
+
+    (async () => {
+      try {
+        let localRef = targetState.localScopeRefs && targetState.localScopeRefs.size > 0
+          ? targetState.localScopeRefs.values().next().value
+          : null;
+        if (!localRef) {
+          const scRes = await st.session.customRequest("scopes", { frameId: topFrameId });
+          if (isStale()) return;
+          localRef = this._extractLocalScopeRef(scRes && scRes.scopes);
+          if (localRef) {
+            targetState.localScopeRefs.add(localRef);
+          }
+        }
+        if (!localRef || isStale()) return;
+        const varRes = await st.session.customRequest("variables", { variablesReference: localRef });
+        if (isStale()) return;
+        this._applyVariablesExceptionEvidence(st, targetState, varRes && varRes.variables);
+      } catch (_) {}
+    })();
   }
 
   _scheduleDebugRefresh() {
@@ -905,6 +1269,8 @@ class LiveDiagnosticsManager {
     const st = this.debugSessions.get(id);
     if (!st) return;
     const hadExceptions = st.exceptionsByThread.size > 0;
+    st.session = null;
+    st.stopCandidatesByThread.clear();
     this.debugSessions.delete(id);
     if (hadExceptions || this.panelActive) {
       this._scheduleDebugRefresh();
@@ -922,6 +1288,10 @@ class LiveDiagnosticsManager {
   createTrackerForSession(session) {
     const self = this;
     const sessionId = session && session.id ? String(session.id) : "default";
+    const sessionType = session && session.type ? String(session.type) : "debugpy";
+    if (this._isDebugAdapterDisabled(sessionType)) {
+      return {};
+    }
     this._getOrCreateSessionState(session);
 
     return {
@@ -931,6 +1301,8 @@ class LiveDiagnosticsManager {
         if (
           cmd === "stackTrace" ||
           cmd === "exceptionInfo" ||
+          cmd === "scopes" ||
+          cmd === "variables" ||
           cmd === "continue" ||
           cmd === "next" ||
           cmd === "stepIn" ||
@@ -943,9 +1315,12 @@ class LiveDiagnosticsManager {
             const firstKey = st.pendingRequests.keys().next().value;
             if (firstKey !== undefined) st.pendingRequests.delete(firstKey);
           }
+          const args = message.arguments || {};
           st.pendingRequests.set(message.seq, {
             command: cmd,
-            threadId: message.arguments && message.arguments.threadId != null ? message.arguments.threadId : null,
+            threadId: args.threadId != null ? args.threadId : null,
+            frameId: args.frameId != null ? args.frameId : null,
+            variablesReference: args.variablesReference != null ? args.variablesReference : null,
             epoch: st.epoch,
           });
         }
@@ -963,31 +1338,44 @@ class LiveDiagnosticsManager {
             st.epoch += 1;
             const reason = String(body.reason || "").toLowerCase();
             const threadKey = body.threadId != null ? body.threadId : "default";
+            const isJavaAdapter = classifyDebugAdapter(st.sessionType).family === "java";
+
+            const makeStopEntry = () => ({
+              epoch: st.epoch,
+              threadId: threadKey,
+              description: sanitizeBoundedText(body.description, 200),
+              text: sanitizeBoundedText(body.text, 240),
+              exceptionId: "",
+              excMessage: "",
+              rawPath: "",
+              fileId: null,
+              line: 1,
+              column: 1,
+              frameName: "",
+              candidateFrames: [],
+              topFrameId: null,
+              localScopeRefs: new Set(),
+              probedVars: false,
+            });
 
             if (reason === "exception") {
-              st.exceptionsByThread.set(threadKey, {
-                epoch: st.epoch,
-                threadId: threadKey,
-                description: sanitizeBoundedText(body.description, 200),
-                text: sanitizeBoundedText(body.text, 240),
-                exceptionId: "",
-                excMessage: "",
-                rawPath: "",
-                fileId: null,
-                line: 1,
-                column: 1,
-                frameName: "",
-                candidateFrames: [],
-              });
+              st.stopCandidatesByThread.delete(threadKey);
+              st.exceptionsByThread.set(threadKey, makeStopEntry());
             } else {
-              // Ordinary breakpoints, steps, pauses, entry stops are NOT faults.
               const removed = body.allThreadsStopped
                 ? st.exceptionsByThread.size > 0
                 : st.exceptionsByThread.has(threadKey);
               if (body.allThreadsStopped) {
                 st.exceptionsByThread.clear();
+                st.stopCandidatesByThread.clear();
               } else {
                 st.exceptionsByThread.delete(threadKey);
+                st.stopCandidatesByThread.delete(threadKey);
+              }
+              if (reason === "breakpoint" && isJavaAdapter) {
+                // Oracle jdk DAP reports uncaught/caught exceptions with reason="breakpoint";
+                // hold as unconfirmed candidate until exceptionInfo or top-frame "Thrown exception ..." proves it.
+                st.stopCandidatesByThread.set(threadKey, makeStopEntry());
               }
               if (removed) {
                 self._scheduleDebugRefresh();
@@ -1001,8 +1389,10 @@ class LiveDiagnosticsManager {
             const hadAny = st.exceptionsByThread.size > 0;
             if (body.allThreadsContinued !== false || body.threadId == null) {
               st.exceptionsByThread.clear();
+              st.stopCandidatesByThread.clear();
             } else {
               st.exceptionsByThread.delete(body.threadId);
+              st.stopCandidatesByThread.delete(body.threadId);
             }
             if (hadAny) {
               self._scheduleDebugRefresh();
@@ -1014,6 +1404,7 @@ class LiveDiagnosticsManager {
             st.epoch += 1;
             const hadAny = st.exceptionsByThread.size > 0;
             st.exceptionsByThread.clear();
+            st.stopCandidatesByThread.clear();
             st.pendingRequests.clear();
             if (hadAny) {
               self._scheduleDebugRefresh();
@@ -1050,13 +1441,18 @@ class LiveDiagnosticsManager {
               cmd === "disconnect" ||
               (message.body && message.body.allThreadsContinued !== false && targetThread == null);
             if (allContinued || targetThread == null) {
-              if (st.exceptionsByThread.size > 0) {
-                st.exceptionsByThread.clear();
+              const hadAny = st.exceptionsByThread.size > 0;
+              st.exceptionsByThread.clear();
+              st.stopCandidatesByThread.clear();
+              if (hadAny) {
                 self._scheduleDebugRefresh();
               }
-            } else if (st.exceptionsByThread.has(targetThread)) {
-              st.exceptionsByThread.delete(targetThread);
-              self._scheduleDebugRefresh();
+            } else {
+              st.stopCandidatesByThread.delete(targetThread);
+              if (st.exceptionsByThread.has(targetThread)) {
+                st.exceptionsByThread.delete(targetThread);
+                self._scheduleDebugRefresh();
+              }
             }
             return;
           }
@@ -1065,19 +1461,50 @@ class LiveDiagnosticsManager {
             return;
           }
 
-          const exc =
-            req.threadId != null && st.exceptionsByThread.has(req.threadId)
-              ? st.exceptionsByThread.get(req.threadId)
-              : st.exceptionsByThread.size === 1
-              ? st.exceptionsByThread.values().next().value
-              : null;
+          const findStopEntry = () => {
+            if (req.command === "scopes" && req.frameId != null) {
+              for (const c of st.exceptionsByThread.values()) {
+                if (c.epoch === req.epoch && c.topFrameId === req.frameId) return { entry: c, confirmed: true };
+              }
+              for (const c of st.stopCandidatesByThread.values()) {
+                if (c.epoch === req.epoch && c.topFrameId === req.frameId) return { entry: c, confirmed: false };
+              }
+              return null;
+            }
+            if (req.command === "variables" && req.variablesReference != null) {
+              for (const c of st.exceptionsByThread.values()) {
+                if (c.epoch === req.epoch && c.localScopeRefs?.has(req.variablesReference)) return { entry: c, confirmed: true };
+              }
+              for (const c of st.stopCandidatesByThread.values()) {
+                if (c.epoch === req.epoch && c.localScopeRefs?.has(req.variablesReference)) return { entry: c, confirmed: false };
+              }
+              return null;
+            }
+            if (req.threadId != null) {
+              if (st.exceptionsByThread.has(req.threadId)) return { entry: st.exceptionsByThread.get(req.threadId), confirmed: true };
+              if (st.stopCandidatesByThread.has(req.threadId)) return { entry: st.stopCandidatesByThread.get(req.threadId), confirmed: false };
+              return null;
+            }
+            if (st.exceptionsByThread.size === 1 && st.stopCandidatesByThread.size === 0) {
+              return { entry: st.exceptionsByThread.values().next().value, confirmed: true };
+            }
+            if (st.stopCandidatesByThread.size === 1 && st.exceptionsByThread.size === 0) {
+              return { entry: st.stopCandidatesByThread.values().next().value, confirmed: false };
+            }
+            return null;
+          };
 
+          const found = findStopEntry();
+          const exc = found ? found.entry : null;
           if (!exc || exc.epoch !== req.epoch) {
             return;
           }
 
           if (req.command === "stackTrace") {
             const frames = message.body && Array.isArray(message.body.stackFrames) ? message.body.stackFrames : [];
+            if (frames.length > 0 && frames[0] && frames[0].id != null) {
+              exc.topFrameId = frames[0].id;
+            }
             const candidates = [];
             for (const frame of frames) {
               const rawPath = frame && frame.source && frame.source.path ? String(frame.source.path) : "";
@@ -1096,12 +1523,25 @@ class LiveDiagnosticsManager {
                   exc.line = line;
                   exc.column = column;
                   exc.frameName = frameName;
+                } else {
+                  const sm = resolveSourceMapLocation(self.workspaceRoot, self.fileIndex, self.fileLowerIndex, rawPath, line, column);
+                  if (sm) {
+                    exc.rawPath = sm.rawPath;
+                    exc.fileId = sm.fileId;
+                    exc.line = sm.line;
+                    exc.column = sm.column;
+                    exc.frameName = frameName;
+                  }
                 }
               }
             }
             exc.candidateFrames = candidates;
-            if (self.panelActive && exc.fileId) {
-              self._scheduleDebugRefresh();
+            if (found.confirmed) {
+              if (self.panelActive && exc.fileId) {
+                self._scheduleDebugRefresh();
+              }
+            } else if (self.panelActive && exc.fileId && classifyDebugAdapter(st.sessionType).family === "java") {
+              self._probeJavaStopException(st, exc);
             }
             return;
           }
@@ -1111,11 +1551,29 @@ class LiveDiagnosticsManager {
             const exceptionId = sanitizeBoundedText(body.exceptionId, 80);
             const typeName = sanitizeBoundedText(body.details && body.details.typeName, 80);
             const desc = sanitizeBoundedText(body.description || (body.details && body.details.message), 240);
-            exc.exceptionId = exceptionId || typeName || exc.exceptionId;
+            const resolvedId = exceptionId || typeName;
+            if (!resolvedId && !desc) return;
+            exc.exceptionId = resolvedId || exc.exceptionId;
             exc.excMessage = desc || exc.excMessage;
+            if (!found.confirmed) {
+              self._promoteStopCandidate(st, exc);
+            }
             if (self.panelActive && exc.fileId) {
               self._scheduleDebugRefresh();
             }
+            return;
+          }
+
+          if (req.command === "scopes") {
+            const localRef = self._extractLocalScopeRef(message.body && message.body.scopes);
+            if (localRef) {
+              exc.localScopeRefs.add(localRef);
+            }
+            return;
+          }
+
+          if (req.command === "variables") {
+            self._applyVariablesExceptionEvidence(st, exc, message.body && message.body.variables);
           }
         }
       },

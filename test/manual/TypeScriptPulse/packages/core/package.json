@@ -1,0 +1,7 @@
+{
+  "name": "@pulse/core",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./dist/engine.js",
+  "types": "./src/contracts.d.ts"
+}

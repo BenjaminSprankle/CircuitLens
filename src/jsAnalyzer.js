@@ -1,6 +1,6 @@
 const fs = require("fs");
 const path = require("path");
-const { toPosixRel, uriToFsPath, isSafeWorkspaceRegularFile } = require("./languageRouter");
+const { toPosixRel, uriToFsPath, isSafeWorkspaceRegularFile, detectFileLanguage, isTypeDeclarationFile } = require("./languageRouter");
 const {
   MAX_JS_READ_BYTES,
   MAX_JS_TOKENS,
@@ -16,6 +16,7 @@ const {
 const DEFAULT_JS_PROVIDER_FILES_BUDGET = 150;
 const DEFAULT_JS_DEF_BUDGET = 100;
 const DEFAULT_JS_CH_BUDGET = 80;
+const DEFAULT_JS_REF_BUDGET = 40;
 const MAX_REEXPORT_DEPTH = 16;
 const MAX_CYCLES_PER_JS_FILE = 4;
 const MAX_SCC_BFS_STEPS = 50000;
@@ -25,6 +26,34 @@ const makeUri = (vscode, fsPath) =>
   vscode?.Uri?.file ? vscode.Uri.file(fsPath) : { scheme: "file", fsPath, path: fsPath.replace(/\\/g, "/") };
 
 async function safeExec(vscode, command, ...args) {
+  const optArg = args.length > 0 && args[args.length - 1] && args[args.length - 1].__providerRuntime
+    ? args.pop()
+    : null;
+  const runtime = optArg ? optArg.__providerRuntime : null;
+  const skipCache = Boolean(optArg && optArg.skipCache);
+  if (runtime) {
+    if (command === "vscode.executeDocumentSymbolProvider" && args[0]) {
+      return runtime.getDocumentSymbols(uriToFsPath(args[0]), { uri: args[0], skipCache });
+    }
+    if (command === "vscode.executeDefinitionProvider" && args[0] && args[1]) {
+      return runtime.getDefinitionLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
+    }
+    if (command === "vscode.executeTypeDefinitionProvider" && args[0] && args[1]) {
+      return runtime.getTypeDefinitionLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
+    }
+    if (command === "vscode.executeImplementationProvider" && args[0] && args[1]) {
+      return runtime.getImplementationLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
+    }
+    if (command === "vscode.executeReferenceProvider" && args[0] && args[1]) {
+      return runtime.getReferenceLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
+    }
+    if (command === "vscode.prepareCallHierarchy" && args[0] && args[1]) {
+      return runtime.prepareCallHierarchy(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0] });
+    }
+    if (command === "vscode.provideOutgoingCalls" && args[0]) {
+      return runtime.provideOutgoingCalls(args[0]);
+    }
+  }
   if (!vscode?.commands?.executeCommand) return { ok: false, result: null };
   try {
     return { ok: true, result: await vscode.commands.executeCommand(command, ...args) };
@@ -179,7 +208,8 @@ function detectJsImportCycles(jsFiles, resolvedAdj) {
 function flattenProviderSymbols(rawSyms, vscode) {
   const sk = (vscode && vscode.SymbolKind) || {};
   const fnKinds = new Set([sk.Function ?? 11, sk.Method ?? 5, sk.Constructor ?? 8]);
-  const clsKinds = new Set([sk.Class ?? 4, sk.Struct ?? 22, sk.Interface ?? 10]);
+  const clsKinds = new Set([sk.Class ?? 4, sk.Struct ?? 22, sk.Interface ?? 10, sk.Enum ?? 9]);
+  const typeKinds = new Set([sk.Interface ?? 10, sk.Enum ?? 9, sk.TypeParameter ?? 25]);
   const out = [];
 
   function walk(list, parentName = null) {
@@ -194,10 +224,18 @@ function flattenProviderSymbols(rawSyms, vscode) {
         const selLine = sel?.start ? sel.start.line + 1 : line;
         const selCol = sel?.start ? sel.start.character + 1 : 1;
         const name = String(sym.name || "").replace(/\(\)$/, "").trim();
-        if (name && (fnKinds.has(sym.kind) || clsKinds.has(sym.kind))) {
+        if (name && (fnKinds.has(sym.kind) || clsKinds.has(sym.kind) || typeKinds.has(sym.kind))) {
           out.push({
             name,
-            kind: clsKinds.has(sym.kind) ? "class" : sym.kind === (sk.Method ?? 5) || sym.kind === (sk.Constructor ?? 8) ? "method" : "function",
+            kind: sym.kind === (sk.Interface ?? 10)
+              ? "interface"
+              : sym.kind === (sk.Enum ?? 9)
+              ? "enum"
+              : clsKinds.has(sym.kind)
+              ? "class"
+              : sym.kind === (sk.Method ?? 5) || sym.kind === (sk.Constructor ?? 8)
+              ? "method"
+              : "function",
             line,
             endLine,
             selectionLine: selLine,
@@ -216,10 +254,11 @@ function flattenProviderSymbols(rawSyms, vscode) {
 }
 
 /**
- * Analyze a JavaScript (.js/.mjs/.cjs) workspace using bounded local static analysis
- * plus adaptive VS Code JS language provider symbols/definitions/calls when available.
+ * Analyze a JavaScript and/or TypeScript workspace using bounded local static analysis
+ * (plus TypeScript pure syntax AST when safely available) and adaptive VS Code JS/TS provider
+ * symbols, definitions, implementations, references, and calls.
  */
-async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
+async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}) {
   const root = path.resolve(workspaceRoot);
   const vscode = options.vscode || null;
   const shouldCancel = typeof options.shouldCancel === "function" ? options.shouldCancel : () => false;
@@ -229,8 +268,14 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
   const providerFileBudget = Number.isInteger(options.providerFileBudget) ? options.providerFileBudget : DEFAULT_JS_PROVIDER_FILES_BUDGET;
   const defBudget = Number.isInteger(options.definitionBudget) ? options.definitionBudget : DEFAULT_JS_DEF_BUDGET;
   const chBudget = Number.isInteger(options.callHierarchyBudget) ? options.callHierarchyBudget : DEFAULT_JS_CH_BUDGET;
+  const refBudget = Number.isInteger(options.referenceBudget) ? options.referenceBudget : DEFAULT_JS_REF_BUDGET;
 
-  const sortedJs = (Array.isArray(jsFiles) ? jsFiles : []).slice().sort();
+  const jsInput = Array.isArray(fileGroups.jsFiles) ? fileGroups.jsFiles : [];
+  const tsInput = Array.isArray(fileGroups.tsFiles) ? fileGroups.tsFiles : [];
+  const fileLangMap = new Map();
+  for (const rel of jsInput) fileLangMap.set(rel, "javascript");
+  for (const rel of tsInput) fileLangMap.set(rel, "typescript");
+  const sortedJs = Array.from(fileLangMap.keys()).sort();
   const resolver = buildJsModuleResolver(root, sortedJs);
 
   const parsedByFile = new Map();
@@ -258,7 +303,16 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
       continue;
     }
 
-    const parsed = parseJsFile(rel, text, { maxTokens, maxDefs });
+    const parsed = parseJsFile(rel, text, {
+      maxTokens,
+      maxDefs,
+      vscode,
+      workspaceRoot: root,
+      tsAppRoot: options.tsAppRoot,
+      tsModule: options.tsModule,
+      useTypeScriptParser: options.useTypeScriptParser,
+      forceFallbackParser: options.forceFallbackParser,
+    });
     if (parsed.tokensCapped) tokensCappedFiles.push(rel);
     if (parsed.defsTruncated) defsTruncatedFiles.push(rel);
     parsedByFile.set(rel, parsed);
@@ -282,12 +336,16 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
       };
     });
 
+    const fileLang = fileLangMap.get(rel) || (detectFileLanguage(rel) === "typescript" ? "typescript" : "javascript");
     fileInfos.set(rel, {
       id: rel,
       path: rel,
       name: path.posix.basename(rel),
+      language: fileLang,
+      isDts: isTypeDeclarationFile(rel),
       absPath: abs,
       uri: makeUri(vscode, abs),
+      lines: text ? text.split(/\r?\n/) : [],
       moduleType: resolver.getNearestModuleType(rel),
       oversized,
       parsed,
@@ -483,6 +541,13 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
 
     // Scope-resolved binding
     if (binding) {
+      if (binding.isTypeOnly) {
+        return {
+          status: "unresolved",
+          label: rawCall.target,
+          detail: `Type-only binding '${rootName}' cannot be called at runtime`,
+        };
+      }
       if (binding.kind === "param") {
         if (parts.length === 1) {
           return {
@@ -503,7 +568,7 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
 
       if (binding.kind === "local_def" && binding.defId) {
         const localDef = info.parsed.defsById.get(binding.defId);
-        if (localDef) {
+        if (localDef && !localDef.isTypeDeclaration) {
           if (parts.length === 1) {
             return {
               status: "resolved",
@@ -513,6 +578,7 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
               targetLine: localDef.line,
               targetName: localDef.qualname,
               isClass: localDef.kind === "class",
+              isDeclaration: Boolean(localDef.isDeclaration),
             };
           }
           if (parts.length === 2 && localDef.kind === "class") {
@@ -600,7 +666,7 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
           }
         }
 
-        if (resolved?.def) {
+        if (resolved?.def && !resolved.def.isTypeDeclaration) {
           if (
             (binding.kind === "import" && parts.length === 2 && resolved.def.kind === "class") ||
             (binding.kind === "ns_import" && parts.length === 3 && resolved.def.kind === "class")
@@ -630,6 +696,7 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
               targetLine: resolved.def.line,
               targetName: resolved.def.qualname,
               isClass: resolved.def.kind === "class",
+              isDeclaration: Boolean(resolved.def.isDeclaration),
             };
           }
         }
@@ -666,22 +733,31 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
     for (const st of rawSteps || []) {
       if (hierSteps.length >= MAX_JS_STEPS_PER_DEF) break;
       if (st.kind === "branch") {
-        const mappedArms = [];
+        const hierArms = [];
+        const callableArms = [];
         for (const arm of st.branches || []) {
           const conv = convertStepTree(arm.steps, fromFileRel, ownerDef);
-          mappedArms.push({ label: arm.label, line: arm.line, steps: conv.hierSteps });
+          hierArms.push({ label: arm.label, line: arm.line, steps: conv.hierSteps });
+          callableArms.push({ label: arm.label, line: arm.line, steps: conv.callableSteps });
         }
-        const branchNode = {
+        hierSteps.push({
           kind: "branch",
           branchKind: st.branchKind,
           line: st.line,
           label: st.condition || st.branchKind,
           condition: st.condition || st.branchKind,
           hasElse: st.hasElse,
-          branches: mappedArms,
-        };
-        hierSteps.push(branchNode);
-        callableSteps.push(branchNode);
+          branches: hierArms,
+        });
+        callableSteps.push({
+          kind: "branch",
+          branchKind: st.branchKind,
+          line: st.line,
+          label: st.condition || st.branchKind,
+          condition: st.condition || st.branchKind,
+          hasElse: st.hasElse,
+          branches: callableArms,
+        });
         continue;
       }
       if (st.kind === "callback") {
@@ -768,6 +844,8 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
   }
 
   // Adaptive VS Code JS language provider enrichment (when running inside VS Code)
+  const runtime = options.providerRuntime || null;
+  const activeFileRel = typeof options.activeFileRel === "string" ? options.activeFileRel.replace(/\\/g, "/") : null;
   const tsExt = vscode?.extensions?.getExtension ? vscode.extensions.getExtension("vscode.typescript-language-features") : null;
   const isTrusted = vscode?.workspace && typeof vscode.workspace.isTrusted === "boolean" ? vscode.workspace.isTrusted : true;
   if (tsExt && isTrusted && !tsExt.isActive && typeof tsExt.activate === "function") {
@@ -783,15 +861,25 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
   let providerSymbolsFiles = 0;
   let providerDefUpgrades = 0;
   let providerChUpgrades = 0;
+  let providerCallbackUpgrades = 0;
+  let providerAliasUpgrades = 0;
+  let providerImplUpgrades = 0;
+  let providerRefUpgrades = 0;
   let providerDefBudgetHit = false;
   let providerChBudgetHit = false;
+  const providerStatsByLang = {
+    javascript: { symbolsFiles: 0, defUpgrades: 0, chUpgrades: 0, callbackUpgrades: 0, aliasUpgrades: 0, implUpgrades: 0, refUpgrades: 0 },
+    typescript: { symbolsFiles: 0, defUpgrades: 0, chUpgrades: 0, callbackUpgrades: 0, aliasUpgrades: 0, implUpgrades: 0, refUpgrades: 0 },
+  };
   const defsByFileForMatch = new Map();
   for (const rel of activeJsFiles) {
     defsByFileForMatch.set(rel, fileInfos.get(rel).parsed.defs);
   }
 
-  function findUniqueDefAtProviderLocation(targetRel, tLine) {
-    const list = (defsByFileForMatch.get(targetRel) || []).filter((d) => d.kind !== "class");
+  function findUniqueDefAtProviderLocation(targetRel, tLine, allowTypeDecl = false) {
+    const list = (defsByFileForMatch.get(targetRel) || []).filter(
+      (d) => d.kind !== "class" && (allowTypeDecl || !d.isTypeDeclaration)
+    );
     const exact = list.filter((d) => d.line === tLine || (d.line <= tLine && tLine <= d.endLine));
     if (exact.length === 1) return { status: "unique", def: exact[0] };
     if (exact.length > 1) {
@@ -810,24 +898,31 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
     return { status: "none" };
   }
 
+  const orderedBaseJs = runtime
+    ? runtime.orderFilesByActive(activeJsFiles, activeFileRel)
+    : activeFileRel && activeJsFiles.includes(activeFileRel)
+    ? [activeFileRel, ...activeJsFiles.filter((f) => f !== activeFileRel)]
+    : activeJsFiles;
+
   if (hasVscodeCommands && isTrusted && activeJsFiles.length > 0) {
-    // 1. Query DocumentSymbolProvider (bounded) to enrich selection columns & confirm provider readiness
+    // 1. Query DocumentSymbolProvider (prioritizing active file, bounded)
     let checkedWait = false;
-    for (const rel of activeJsFiles.slice(0, providerFileBudget)) {
+    for (const rel of orderedBaseJs.slice(0, providerFileBudget)) {
       if (shouldCancel()) throw new Error("Scan cancelled");
       const info = fileInfos.get(rel);
-      let symRes = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri);
+      let symRes = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime });
       if (!checkedWait && symRes.ok && (!Array.isArray(symRes.result) || symRes.result.length === 0) && providerWaitMs > 0 && info.parsed.lineCount > 0) {
         const deadline = Date.now() + providerWaitMs;
         while (Date.now() < deadline && !shouldCancel()) {
           await new Promise((r) => setTimeout(r, 250));
-          symRes = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri);
+          symRes = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime, skipCache: true });
           if (symRes.ok && Array.isArray(symRes.result) && symRes.result.length > 0) break;
         }
       }
       checkedWait = true;
       if (symRes.ok && Array.isArray(symRes.result) && symRes.result.length > 0) {
         providerSymbolsFiles += 1;
+        if (providerStatsByLang[info.language]) providerStatsByLang[info.language].symbolsFiles += 1;
         const flat = flattenProviderSymbols(symRes.result, vscode);
         for (const ps of flat) {
           const hit = (info.parsed.defs || []).find(
@@ -841,109 +936,253 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
       }
     }
 
-    // 2. Query DefinitionProvider on static-unresolved call sites (bounded)
-    const collectUnresolvedSteps = (stepList, out = []) => {
+    // 2. Prioritized bounded enrichment of unresolved aliases/members, interface calls, JSX components, AND callback invocations
+    const collectEnrichCandidates = (stepList, ownerDef, rel, out = [], inCallback = false) => {
       for (const s of stepList || []) {
         if (s.kind === "branch") {
-          for (const arm of s.branches || []) collectUnresolvedSteps(arm.steps, out);
+          for (const arm of s.branches || []) collectEnrichCandidates(arm.steps, ownerDef, rel, out, inCallback);
         } else if (s.kind === "callback") {
-          collectUnresolvedSteps(s.steps, out);
-        } else if (s.kind === "call" && s.status === "unresolved") {
-          out.push(s);
+          collectEnrichCandidates(s.steps, ownerDef, rel, out, true);
+        } else if (s.kind === "call") {
+          const isUnresolved = s.status === "unresolved";
+          const isCallbackParam = s.status === "dynamic" && s._rawCall?.resolvedBinding?.kind === "param";
+          if (isUnresolved || isCallbackParam) {
+            const isActive = activeFileRel && rel === activeFileRel ? 0 : 1;
+            const isAliasOrMember = isUnresolved && /\./.test(s.expression || s.label || "") ? 0 : 1;
+            const priority = isActive * 10 + (inCallback ? 0 : isCallbackParam ? 1 : isAliasOrMember ? 2 : 3);
+            out.push({ step: s, ownerDef, rel, isCallbackParam, inCallback, priority });
+          }
         }
       }
       return out;
     };
 
-    let defQueries = 0;
-    let checkedDefWait = false;
-    for (const rel of activeJsFiles) {
-      if (shouldCancel()) throw new Error("Scan cancelled");
+    const allCandidates = [];
+    for (const rel of orderedBaseJs) {
       const info = fileInfos.get(rel);
-      const unresSteps = [];
       for (const def of info.parsed.defs) {
         const conv = resolvedStepsByDefId.get(def.id);
-        if (conv) collectUnresolvedSteps(conv.hierSteps, unresSteps);
+        if (conv) collectEnrichCandidates(conv.hierSteps, def, rel, allCandidates, false);
       }
       const topConv = topStepsByFile.get(rel);
-      if (topConv) collectUnresolvedSteps(topConv.hierSteps, unresSteps);
+      if (topConv) collectEnrichCandidates(topConv.hierSteps, null, rel, allCandidates, false);
+    }
+    allCandidates.sort((a, b) => a.priority - b.priority);
 
-      for (const st of unresSteps) {
-        if (shouldCancel()) throw new Error("Scan cancelled");
-        if (defQueries >= defBudget) {
-          providerDefBudgetHit = true;
-          break;
+    const resolveLocsToTarget = (locs, allowTypeDecl = false) => {
+      let exactStartTarget = null;
+      let enclosingTarget = null;
+      let aliasTarget = null;
+      let sawExternal = false;
+      let sawTypeOrDeclOnly = false;
+      let ambiguousExact = false;
+      let ambiguousEnclosing = false;
+      const candidateNames = [];
+      for (const loc of locs || []) {
+        const fsPath = uriToFsPath(loc?.targetUri || loc?.uri);
+        const range = loc?.targetSelectionRange || loc?.targetRange || loc?.range;
+        if (!fsPath) continue;
+        const tRel = toPosixRel(root, fsPath);
+        if (!tRel || !fileInfos.has(tRel)) {
+          sawExternal = true;
+          continue;
         }
-        defQueries += 1;
-        let res = await safeExec(vscode, "vscode.executeDefinitionProvider", info.uri, makePos(vscode, st.line - 1, (st.column || 1) - 1));
-        if (!checkedDefWait && res.ok && (!res.result || (Array.isArray(res.result) && res.result.length === 0)) && providerWaitMs > 0) {
-          const deadline = Date.now() + Math.min(providerWaitMs, 2500);
-          while (Date.now() < deadline && !shouldCancel()) {
-            await new Promise((r) => setTimeout(r, 250));
-            res = await safeExec(vscode, "vscode.executeDefinitionProvider", info.uri, makePos(vscode, st.line - 1, (st.column || 1) - 1));
-            if (res.ok && ((Array.isArray(res.result) && res.result.length > 0) || (!Array.isArray(res.result) && res.result))) break;
-          }
-        }
-        checkedDefWait = true;
-        if (!res.ok || !res.result) continue;
-        const locs = Array.isArray(res.result) ? res.result : [res.result];
-        let exactStartTarget = null;
-        let enclosingTarget = null;
-        let sawExternal = false;
-        let ambiguousExact = false;
-        let ambiguousEnclosing = false;
-        for (const loc of locs) {
-          const fsPath = uriToFsPath(loc?.targetUri || loc?.uri);
-          const range = loc?.targetSelectionRange || loc?.targetRange || loc?.range;
-          if (!fsPath) continue;
-          const tRel = toPosixRel(root, fsPath);
-          if (!tRel || !fileInfos.has(tRel)) {
-            sawExternal = true;
+        if (!range?.start) continue;
+        const tLine = range.start.line + 1;
+        const tCol = (range.start.character || 0) + 1;
+        const found = findUniqueDefAtProviderLocation(tRel, tLine, true);
+        if (found.status === "unique") {
+          if (!allowTypeDecl && (found.def.isTypeDeclaration || found.def.isDeclaration || isTypeDeclarationFile(tRel))) {
+            sawTypeOrDeclOnly = true;
+            if (!aliasTarget) aliasTarget = { file: tRel, line: tLine, col: tCol, isDeclaration: true };
             continue;
           }
-          if (!range?.start) continue;
-          const tLine = range.start.line + 1;
-          const found = findUniqueDefAtProviderLocation(tRel, tLine);
-          if (found.status === "unique") {
-            const isExactDefStart = found.def.line === tLine || found.def.selectionLine === tLine;
-            if (isExactDefStart) {
-              if (exactStartTarget && exactStartTarget.id !== found.def.id) {
-                ambiguousExact = true;
-              } else {
-                exactStartTarget = found.def;
-              }
-            } else {
-              if (enclosingTarget && enclosingTarget.id !== found.def.id) {
-                ambiguousEnclosing = true;
-              } else {
-                enclosingTarget = found.def;
+          const candLabel = `${found.def.qualname} (${tRel}:L${found.def.line})`;
+          if (!candidateNames.includes(candLabel)) candidateNames.push(candLabel);
+          const isExactDefStart = found.def.line === tLine || found.def.selectionLine === tLine;
+          if (isExactDefStart) {
+            if (exactStartTarget && exactStartTarget.id !== found.def.id) ambiguousExact = true;
+            else exactStartTarget = found.def;
+          } else {
+            if (enclosingTarget && enclosingTarget.id !== found.def.id) ambiguousEnclosing = true;
+            else enclosingTarget = found.def;
+            if (!aliasTarget) aliasTarget = { file: tRel, line: tLine, col: tCol };
+          }
+        } else if (isTypeDeclarationFile(tRel)) {
+          sawTypeOrDeclOnly = true;
+          if (!aliasTarget) aliasTarget = { file: tRel, line: tLine, col: tCol, isDeclaration: true };
+        } else if (!aliasTarget) {
+          aliasTarget = { file: tRel, line: tLine, col: tCol };
+        }
+      }
+      const matchedTarget = !ambiguousExact && exactStartTarget
+        ? exactStartTarget
+        : !exactStartTarget && !ambiguousEnclosing
+        ? enclosingTarget
+        : null;
+      const ambiguous = ambiguousExact || (!exactStartTarget && ambiguousEnclosing);
+      return {
+        matchedTarget,
+        ambiguous,
+        candidateNames,
+        sawExternal,
+        sawTypeOrDeclOnly,
+        aliasTarget,
+        hasExactStart: Boolean(exactStartTarget),
+      };
+    };
+
+    const probeColForStep = (info, st) => {
+      const line0 = Math.max(0, st.line - 1);
+      const expr = String(st.expression || st.label || "");
+      const m = expr.match(/([A-Za-z_$][A-Za-z0-9_$]*)(?:<[^>()]*>)?\s*\(/);
+      if (m) {
+        const lineText = (info.lines && info.lines[line0]) || "";
+        const startOffset = Math.max(0, (st.column || 1) - 1);
+        const escName = m[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const callRe = new RegExp(`(?<![A-Za-z0-9_$])${escName}(?:<[^>()]*>)?\\s*\\(`, "g");
+        callRe.lastIndex = startOffset;
+        const hit = callRe.exec(lineText);
+        if (hit && hit.index - startOffset <= 64) return hit.index;
+      }
+      return Math.max(0, (st.column || 1) - 1);
+    };
+
+    let defQueries = 0;
+    let checkedDefWait = false;
+    for (const cand of allCandidates) {
+      if (shouldCancel()) throw new Error("Scan cancelled");
+      if (defQueries >= defBudget) {
+        providerDefBudgetHit = true;
+        break;
+      }
+      const { step: st, ownerDef, rel, isCallbackParam, inCallback } = cand;
+      const info = fileInfos.get(rel);
+      defQueries += 1;
+      const probeLine0 = st.line - 1;
+      const probeCol0 = probeColForStep(info, st);
+      let res = await safeExec(vscode, "vscode.executeDefinitionProvider", info.uri, makePos(vscode, probeLine0, probeCol0), { __providerRuntime: runtime });
+      if (!checkedDefWait && res.ok && (!res.result || (Array.isArray(res.result) && res.result.length === 0)) && providerWaitMs > 0) {
+        const deadline = Date.now() + Math.min(providerWaitMs, 2500);
+        while (Date.now() < deadline && !shouldCancel()) {
+          await new Promise((r) => setTimeout(r, 250));
+          res = await safeExec(vscode, "vscode.executeDefinitionProvider", info.uri, makePos(vscode, probeLine0, probeCol0), { __providerRuntime: runtime, skipCache: true });
+          if (res.ok && ((Array.isArray(res.result) && res.result.length > 0) || (!Array.isArray(res.result) && res.result))) break;
+        }
+      }
+      checkedDefWait = true;
+      if (!res.ok || !res.result) continue;
+      const locs = Array.isArray(res.result) ? res.result : [res.result];
+      let resolved = resolveLocsToTarget(locs);
+
+      // If DefinitionProvider landed on an interface/declaration (e.g. TS interface method or .d.ts),
+      // try ImplementationProvider once within budget and preserve ambiguity if multiple implementations exist.
+      if (!resolved.matchedTarget && !resolved.ambiguous && resolved.sawTypeOrDeclOnly && defQueries < defBudget) {
+        defQueries += 1;
+        const implRes = await safeExec(vscode, "vscode.executeImplementationProvider", info.uri, makePos(vscode, probeLine0, probeCol0), { __providerRuntime: runtime });
+        if (implRes.ok && implRes.result) {
+          const implLocs = Array.isArray(implRes.result) ? implRes.result : [implRes.result];
+          const implResolved = resolveLocsToTarget(implLocs);
+          if (implResolved.ambiguous) {
+            resolved = implResolved;
+          } else if (implResolved.matchedTarget) {
+            resolved = implResolved;
+            providerImplUpgrades += 1;
+            if (providerStatsByLang[info.language]) providerStatsByLang[info.language].implUpgrades += 1;
+          }
+        }
+      }
+
+      // For callback parameters or local aliases where DefinitionProvider points to the param/alias site itself,
+      // try bounded TypeDefinitionProvider or 1-hop alias RHS follow-up (still within defBudget).
+      if (
+        !resolved.ambiguous &&
+        (!resolved.matchedTarget || (isCallbackParam && ownerDef && resolved.matchedTarget.id === ownerDef.id)) &&
+        defQueries < defBudget
+      ) {
+        if (isCallbackParam) {
+          defQueries += 1;
+          const tRes = await safeExec(vscode, "vscode.executeTypeDefinitionProvider", info.uri, makePos(vscode, probeLine0, probeCol0), { __providerRuntime: runtime });
+          if (tRes.ok && tRes.result) {
+            const tLocs = Array.isArray(tRes.result) ? tRes.result : [tRes.result];
+            const tResolved = resolveLocsToTarget(tLocs);
+            if (tResolved.ambiguous) {
+              resolved = tResolved;
+            } else if (tResolved.matchedTarget && (!ownerDef || tResolved.matchedTarget.id !== ownerDef.id)) {
+              resolved = tResolved;
+            }
+          }
+        } else if (resolved.aliasTarget && !resolved.hasExactStart && !resolved.aliasTarget.isDeclaration) {
+          const aliasInfo = fileInfos.get(resolved.aliasTarget.file);
+          const aliasLineText = aliasInfo?.lines?.[resolved.aliasTarget.line - 1] || "";
+          const eqIdx = aliasLineText.indexOf("=");
+          if (aliasInfo && eqIdx !== -1) {
+            const rhsMatch = aliasLineText.slice(eqIdx + 1).match(/([A-Za-z_$][A-Za-z0-9_$.]*)/);
+            if (rhsMatch) {
+              const segs = rhsMatch[1].split(".");
+              const tail = segs[segs.length - 1];
+              const rhsCol0 = aliasLineText.indexOf(tail, eqIdx + 1);
+              if (rhsCol0 !== -1) {
+                defQueries += 1;
+                const hopRes = await safeExec(
+                  vscode,
+                  "vscode.executeDefinitionProvider",
+                  aliasInfo.uri,
+                  makePos(vscode, resolved.aliasTarget.line - 1, rhsCol0),
+                  { __providerRuntime: runtime }
+                );
+                if (hopRes.ok && hopRes.result) {
+                  const hopLocs = Array.isArray(hopRes.result) ? hopRes.result : [hopRes.result];
+                  const hopResolved = resolveLocsToTarget(hopLocs);
+                  if (hopResolved.ambiguous || hopResolved.matchedTarget) {
+                    resolved = hopResolved;
+                    if (hopResolved.matchedTarget && !hopResolved.ambiguous) {
+                      providerAliasUpgrades += 1;
+                      if (providerStatsByLang[info.language]) providerStatsByLang[info.language].aliasUpgrades += 1;
+                    }
+                  }
+                }
               }
             }
           }
         }
-        const matchedTarget = !ambiguousExact && exactStartTarget
-          ? exactStartTarget
-          : !exactStartTarget && !ambiguousEnclosing
-          ? enclosingTarget
-          : null;
-        const ambiguous = ambiguousExact || (!exactStartTarget && ambiguousEnclosing);
-        if (matchedTarget && !ambiguous) {
-          st.status = "resolved";
-          st.targetDefId = matchedTarget.id;
-          st.targetFile = matchedTarget.file;
-          st.targetLine = matchedTarget.line;
-          st.targetColumn = matchedTarget.selectionColumn || 1;
-          st.targetName = matchedTarget.qualname;
-          st.label = matchedTarget.qualname;
-          st.detail = `VS Code JS provider definition -> ${matchedTarget.file}:L${matchedTarget.line}`;
-          providerDefUpgrades += 1;
-        } else if (sawExternal && !matchedTarget && !ambiguous) {
-          st.status = "external";
-          st.detail = "External library / runtime type definition (VS Code JS provider)";
-          providerDefUpgrades += 1;
-        }
       }
-      if (providerDefBudgetHit) break;
+
+      if (resolved.ambiguous) {
+        st.ambiguous = true;
+        st.status = "unresolved";
+        st.detail = `Ambiguous target (${resolved.candidateNames.slice(0, 3).join(", ")}) — preserved without guessing`;
+        continue;
+      }
+
+      const langLabel = info.language === "typescript" ? "TS" : "JS";
+      if (resolved.matchedTarget && !resolved.ambiguous) {
+        // Never treat jumping back to the enclosing function's own parameter declaration as resolving a callback/member call
+        if (ownerDef && resolved.matchedTarget.id === ownerDef.id && (isCallbackParam || (st._rawCall?.parts?.length || 0) >= 2)) {
+          continue;
+        }
+        st.status = "resolved";
+        st.targetDefId = resolved.matchedTarget.id;
+        st.targetFile = resolved.matchedTarget.file;
+        st.targetLine = resolved.matchedTarget.line;
+        st.targetColumn = resolved.matchedTarget.selectionColumn || 1;
+        st.targetName = resolved.matchedTarget.qualname;
+        st.label = resolved.matchedTarget.qualname;
+        st.detail = isCallbackParam
+          ? `VS Code ${langLabel} provider callback target -> ${resolved.matchedTarget.file}:L${resolved.matchedTarget.line}`
+          : `VS Code ${langLabel} provider definition -> ${resolved.matchedTarget.file}:L${resolved.matchedTarget.line}`;
+        providerDefUpgrades += 1;
+        if (providerStatsByLang[info.language]) providerStatsByLang[info.language].defUpgrades += 1;
+        if (isCallbackParam || inCallback) {
+          providerCallbackUpgrades += 1;
+          if (providerStatsByLang[info.language]) providerStatsByLang[info.language].callbackUpgrades += 1;
+        }
+      } else if (!isCallbackParam && resolved.sawExternal && !resolved.matchedTarget && !resolved.ambiguous) {
+        st.status = "external";
+        st.detail = `External library / runtime type definition (VS Code ${langLabel} provider)`;
+        providerDefUpgrades += 1;
+        if (providerStatsByLang[info.language]) providerStatsByLang[info.language].defUpgrades += 1;
+      }
     }
 
     // Re-sync callableSteps call metadata from upgraded hierSteps
@@ -970,18 +1209,18 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
     for (const conv of resolvedStepsByDefId.values()) syncCallableCalls(conv);
     for (const conv of topStepsByFile.values()) syncCallableCalls(conv);
 
-    // 3. Query Call Hierarchy on defs (bounded) to catch additional outgoing calls
-    const allCallDefs = activeJsFiles.flatMap((rel) =>
-      fileInfos.get(rel).parsed.defs.filter((d) => d.kind !== "class")
+    // 3. Prioritized Call Hierarchy on runtime defs (active file first, bounded)
+    const allCallDefs = orderedBaseJs.flatMap((rel) =>
+      fileInfos.get(rel).parsed.defs.filter((d) => d.kind !== "class" && !d.isTypeDeclaration && !d.isDeclaration)
     );
     if (allCallDefs.length > chBudget) providerChBudgetHit = true;
     for (const def of allCallDefs.slice(0, chBudget)) {
       if (shouldCancel()) throw new Error("Scan cancelled");
       const info = fileInfos.get(def.file);
-      const prep = await safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, makePos(vscode, def.line - 1, (def.selectionColumn || 1) - 1));
+      const prep = await safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, makePos(vscode, def.line - 1, (def.selectionColumn || 1) - 1), { __providerRuntime: runtime });
       if (!prep.ok || !Array.isArray(prep.result) || prep.result.length === 0) continue;
       const chosen = prep.result[0];
-      const outRes = await safeExec(vscode, "vscode.provideOutgoingCalls", chosen);
+      const outRes = await safeExec(vscode, "vscode.provideOutgoingCalls", chosen, { __providerRuntime: runtime });
       if (!outRes.ok || !Array.isArray(outRes.result) || outRes.result.length === 0) continue;
       const conv = resolvedStepsByDefId.get(def.id);
       if (!conv) continue;
@@ -1003,7 +1242,7 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
           );
           if (!already) {
             const unresMatch = conv.hierSteps.find(
-              (s) => s.kind === "call" && s.status === "unresolved" && (s.line || 0) === callLine
+              (s) => s.kind === "call" && s.status === "unresolved" && !s.ambiguous && (s.line || 0) === callLine
             );
             if (unresMatch) {
               unresMatch.status = "resolved";
@@ -1016,6 +1255,7 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
               unresMatch.detail = `VS Code Call Hierarchy -> ${targetDef.file}:L${targetDef.line}`;
               syncCallableCalls(conv);
               providerChUpgrades += 1;
+              if (providerStatsByLang[info.language]) providerStatsByLang[info.language].chUpgrades += 1;
             } else if (conv.hierSteps.length < MAX_JS_STEPS_PER_DEF) {
               const addedH = {
                 kind: "call",
@@ -1048,6 +1288,70 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
                 },
               });
               providerChUpgrades += 1;
+              if (providerStatsByLang[info.language]) providerStatsByLang[info.language].chUpgrades += 1;
+            }
+          }
+        }
+      }
+    }
+
+    // 4. Bounded ReferenceProvider verification for exported runtime callables that have matching unresolved call sites
+    const hasRemainingUnresolved = Array.from(resolvedStepsByDefId.values())
+      .concat(Array.from(topStepsByFile.values()))
+      .some((conv) => conv.hierSteps.some((s) => s.kind === "call" && s.status === "unresolved" && !s.ambiguous));
+    if (hasRemainingUnresolved && refBudget > 0) {
+      let refQueries = 0;
+      const exportedRuntimeDefs = orderedBaseJs.flatMap((rel) => {
+        const info = fileInfos.get(rel);
+        const expDefIds = new Set(info.parsed.exports.map((e) => e.defId).filter(Boolean));
+        return info.parsed.defs.filter((d) => expDefIds.has(d.id) && d.kind !== "class" && !d.isTypeDeclaration && !d.isDeclaration);
+      });
+      for (const targetDef of exportedRuntimeDefs) {
+        if (shouldCancel()) throw new Error("Scan cancelled");
+        if (refQueries >= refBudget) break;
+        const tInfo = fileInfos.get(targetDef.file);
+        refQueries += 1;
+        const refRes = await safeExec(
+          vscode,
+          "vscode.executeReferenceProvider",
+          tInfo.uri,
+          makePos(vscode, targetDef.line - 1, (targetDef.selectionColumn || 1) - 1),
+          { __providerRuntime: runtime }
+        );
+        if (!refRes.ok || !Array.isArray(refRes.result)) continue;
+        for (const loc of refRes.result) {
+          const fsPath = uriToFsPath(loc?.targetUri || loc?.uri);
+          const range = loc?.targetSelectionRange || loc?.targetRange || loc?.range;
+          if (!fsPath || !range?.start) continue;
+          const rRel = toPosixRel(root, fsPath);
+          if (!rRel || !fileInfos.has(rRel)) continue;
+          const rLine = range.start.line + 1;
+          const rInfo = fileInfos.get(rRel);
+          const candidatesToCheck = [
+            topStepsByFile.get(rRel),
+            ...rInfo.parsed.defs.map((d) => resolvedStepsByDefId.get(d.id)).filter(Boolean),
+          ].filter(Boolean);
+          for (const conv of candidatesToCheck) {
+            const matchCall = conv.hierSteps.find(
+              (s) =>
+                s.kind === "call" &&
+                s.status === "unresolved" &&
+                !s.ambiguous &&
+                s.line === rLine &&
+                (s.label === targetDef.name || (s.expression && s.expression.includes(targetDef.name)))
+            );
+            if (matchCall) {
+              matchCall.status = "resolved";
+              matchCall.targetDefId = targetDef.id;
+              matchCall.targetFile = targetDef.file;
+              matchCall.targetLine = targetDef.line;
+              matchCall.targetColumn = targetDef.selectionColumn || 1;
+              matchCall.targetName = targetDef.qualname;
+              matchCall.label = targetDef.qualname;
+              matchCall.detail = `VS Code Reference provider -> ${targetDef.file}:L${targetDef.line}`;
+              syncCallableCalls(conv);
+              providerRefUpgrades += 1;
+              if (providerStatsByLang[rInfo.language]) providerStatsByLang[rInfo.language].refUpgrades += 1;
             }
           }
         }
@@ -1087,17 +1391,29 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
     const info = fileInfos.get(rel);
     for (const imp of info.resolvedImports) {
       if (imp.status === "resolved" && imp.targetFile) {
-        resolvedImportAdj.get(rel).push({ to: imp.targetFile, line: imp.line });
         const syms = imp.bindings.length > 0 ? imp.bindings.map((b) => b.local).slice(0, 3).join(", ") : imp.rawSpec;
-        addWsBucket(
-          rel,
-          imp.targetFile,
-          "import",
-          "resolved",
-          syms,
-          imp.line,
-          `${imp.kind === "cjs" ? "CommonJS require" : imp.kind === "reexport" ? "Re-export" : imp.kind === "dynamic" ? "Dynamic import()" : "ESM import"} from ${rel} to ${imp.targetFile}`
-        );
+        if (imp.isTypeOnly) {
+          addWsBucket(
+            rel,
+            imp.targetFile,
+            "type_import",
+            "resolved",
+            syms,
+            imp.line,
+            `Type-only import from ${rel} to ${imp.targetFile} (erased at runtime)`
+          );
+        } else {
+          resolvedImportAdj.get(rel).push({ to: imp.targetFile, line: imp.line });
+          addWsBucket(
+            rel,
+            imp.targetFile,
+            "import",
+            "resolved",
+            syms,
+            imp.line,
+            `${imp.kind === "cjs" ? "CommonJS require" : imp.kind === "reexport" ? "Re-export" : imp.kind === "dynamic" ? "Dynamic import()" : "ESM import"} from ${rel} to ${imp.targetFile}`
+          );
+        }
       }
     }
   }
@@ -1141,24 +1457,26 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
       const bindNames = imp.bindings.map((b) => (b.imported && b.imported !== b.local ? `${b.imported} as ${b.local}` : b.local));
       return {
         id: imp.id,
-        kind: "input_import",
+        kind: imp.isTypeOnly ? "input_type_import" : "input_import",
+        isTypeOnly: Boolean(imp.isTypeOnly),
         name: imp.rawSpec,
         module: imp.rawSpec,
         symbol: bindNames.length > 0 ? bindNames.join(", ") : null,
-        label:
-          imp.kind === "cjs"
-            ? `require("${imp.rawSpec}")`
-            : imp.kind === "reexport"
-            ? `export ... from "${imp.rawSpec}"`
-            : imp.kind === "dynamic" || imp.kind === "dynamic_expr"
-            ? `import(${imp.rawSpec})`
-            : `import "${imp.rawSpec}"`,
+        label: imp.isTypeOnly
+          ? `import type "${imp.rawSpec}"`
+          : imp.kind === "cjs"
+          ? `require("${imp.rawSpec}")`
+          : imp.kind === "reexport"
+          ? `export ... from "${imp.rawSpec}"`
+          : imp.kind === "dynamic" || imp.kind === "dynamic_expr"
+          ? `import(${imp.rawSpec})`
+          : `import "${imp.rawSpec}"`,
         targetFile: imp.targetFile,
         status: imp.status,
         broken: false,
         line: imp.line,
         column: imp.column,
-        detail: imp.reason,
+        detail: imp.isTypeOnly ? `${imp.reason} (type-only, erased at runtime)` : imp.reason,
       };
     });
 
@@ -1178,7 +1496,7 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
     const topAllCalls = collectCallsFromSteps(topConv.hierSteps);
     const immediateTopCalls = topAllCalls.filter((c) => !c.isDeferred);
     const hasDeferredTopCallbacks = topAllCalls.some((c) => c.isDeferred) || topConv.hierSteps.some((s) => s.kind === "callback");
-    const hasEntryEffects = Boolean(parsed.hasRequireMainGuard || parsed.hasTopLevelEffects || topAllCalls.length > 0 || hasDeferredTopCallbacks);
+    const hasEntryEffects = !info.isDts && Boolean(parsed.hasRequireMainGuard || parsed.hasTopLevelEffects || topAllCalls.length > 0 || hasDeferredTopCallbacks);
     const entryKind = parsed.hasRequireMainGuard
       ? "main_guard"
       : hasEntryEffects
@@ -1194,13 +1512,13 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
         line: parsed.mainGuardLine || 1,
         endLine: parsed.lineCount || 1,
         signature: parsed.hasRequireMainGuard ? "if (require.main === module)" : `${info.name} (top-level execution)`,
-        docstring: "Top-level JavaScript execution steps",
+        docstring: `Top-level ${info.language === "typescript" ? "TypeScript" : "JavaScript"} execution steps`,
       });
       const cleanTopHier = stripInternalStepRefs(topConv.hierSteps);
       definitionsOut.push({
         id: entryId,
         file: rel,
-        language: "javascript",
+        language: info.language,
         kind: "entrypoint",
         name: info.name,
         qualname: `${rel} (top-level)`,
@@ -1232,29 +1550,93 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
       });
     }
 
-    // Add classes, functions, methods, nested functions
+    // Add classes, interfaces, type aliases, enums, declarations, functions, methods, nested functions
     for (const def of parsed.defs) {
+      if (def.kind === "interface" || def.kind === "type_alias" || def.kind === "declaration" || (def.kind === "enum" && def.isTypeDeclaration)) {
+        components.push({
+          id: def.id,
+          kind: def.kind,
+          name: def.name,
+          line: def.line,
+          endLine: def.endLine,
+          isDeclaration: true,
+          isTypeDeclaration: Boolean(def.isTypeDeclaration),
+          signature: def.signature,
+          docstring: def.isTypeDeclaration ? "TypeScript type declaration (erased at runtime)" : "TypeScript ambient declaration",
+        });
+        definitionsOut.push({
+          id: def.id,
+          file: rel,
+          language: info.language,
+          kind: def.kind,
+          name: def.name,
+          qualname: def.qualname,
+          line: def.line,
+          endLine: def.endLine,
+          selectionColumn: def.selectionColumn,
+          isDeclaration: true,
+          isTypeDeclaration: Boolean(def.isTypeDeclaration),
+          steps: [],
+        });
+        continue;
+      }
+
+      if (def.kind === "enum") {
+        components.push({
+          id: def.id,
+          kind: "enum",
+          name: def.name,
+          line: def.line,
+          endLine: def.endLine,
+          signature: def.signature,
+          docstring: "TypeScript runtime enum",
+        });
+        definitionsOut.push({
+          id: def.id,
+          file: rel,
+          language: info.language,
+          kind: "enum",
+          name: def.name,
+          qualname: def.qualname,
+          line: def.line,
+          endLine: def.endLine,
+          selectionColumn: def.selectionColumn,
+          steps: [],
+        });
+        continue;
+      }
+
       if (def.kind === "class") {
+        const basesList = [
+          ...(def.superClass ? [def.superClass] : []),
+          ...(Array.isArray(def.implementsTypes) ? def.implementsTypes : []),
+        ];
         components.push({
           id: def.id,
           kind: "class",
           name: def.name,
           line: def.line,
           endLine: def.endLine,
+          bases: basesList.length > 0 ? basesList : undefined,
+          isDeclaration: Boolean(def.isDeclaration),
           signature: def.signature,
-          docstring: def.superClass ? `Extends ${def.superClass}` : "",
+          docstring: [
+            def.superClass ? `Extends ${def.superClass}` : "",
+            def.implementsTypes?.length ? `Implements ${def.implementsTypes.join(", ")}` : "",
+          ].filter(Boolean).join(" · "),
           methods: def.methods || [],
         });
         definitionsOut.push({
           id: def.id,
           file: rel,
-          language: "javascript",
+          language: info.language,
           kind: "class",
           name: def.name,
           qualname: def.qualname,
           line: def.line,
           endLine: def.endLine,
           selectionColumn: def.selectionColumn,
+          isDeclaration: Boolean(def.isDeclaration),
           steps: [],
         });
         continue;
@@ -1273,8 +1655,9 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
           endLine: def.endLine,
           isAsync: def.isAsync,
           args: (def.params || []).map((p) => p.name),
+          overloadCount: def.overloadCount || 0,
           signature: def.signature,
-          docstring: "",
+          docstring: def.overloadCount ? `${def.overloadCount} overload signature(s)` : "",
         });
       }
 
@@ -1288,6 +1671,8 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
         selectionColumn: def.selectionColumn,
         isAsync: def.isAsync,
         params: def.params || [],
+        overloads: def.overloads,
+        overloadCount: def.overloadCount || 0,
         parentId: def.parentId || null,
         ownerClass: def.ownerClass || null,
         signature: def.signature,
@@ -1304,7 +1689,7 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
       definitionsOut.push({
         id: def.id,
         file: rel,
-        language: "javascript",
+        language: info.language,
         kind: def.kind,
         name: def.name,
         qualname: def.qualname,
@@ -1313,6 +1698,7 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
         selectionColumn: def.selectionColumn,
         parentId: def.parentId || undefined,
         ownerClass: def.ownerClass || undefined,
+        overloadCount: def.overloadCount || 0,
         steps: cleanHier,
       });
 
@@ -1423,15 +1809,16 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
         if (!seenUk.has(k) && unknownCalls.length < MAX_JS_UNKNOWN_CALLS) {
           seenUk.add(k);
           const item = {
-            id: `uk:js:${rel}:${c.line}:${c.column || 1}:${unknownCalls.length + 1}`,
+            id: `uk:${info.language === "typescript" ? "ts" : "js"}:${rel}:${c.line}:${c.column || 1}:${unknownCalls.length + 1}`,
             file: rel,
-            language: "javascript",
+            language: info.language,
             line: c.line,
             column: c.column || 1,
             expression: expr,
             target: c.label || expr,
             category: c.status === "dynamic" ? "dynamic" : "unresolved",
-            reason: c.detail || "Unresolved JavaScript call",
+            ambiguous: Boolean(c.ambiguous),
+            reason: c.detail || `Unresolved ${info.language === "typescript" ? "TypeScript" : "JavaScript"} call`,
             ownerId,
             ownerCallableId: ownerId,
             ownerName,
@@ -1447,7 +1834,7 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
       harvestUnknownFromOwner(topConv.hierSteps, entryId, info.name);
     }
     for (const def of parsed.defs) {
-      if (def.kind === "class") continue;
+      if (def.kind === "class" || def.kind === "interface" || def.kind === "type_alias" || def.kind === "enum" || def.isTypeDeclaration || def.isDeclaration) continue;
       const conv = resolvedStepsByDefId.get(def.id);
       if (conv) {
         harvestUnknownFromOwner(conv.hierSteps, def.parentId || def.id, def.qualname);
@@ -1501,8 +1888,9 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
       }
     }
 
-    const fnCount = parsed.defs.filter((d) => d.kind !== "class").length;
+    const fnCount = parsed.defs.filter((d) => (d.kind === "function" || d.kind === "method" || d.kind === "nested_function") && !d.isDeclaration).length;
     const clsCount = parsed.defs.filter((d) => d.kind === "class").length;
+    const typeDeclCount = parsed.defs.filter((d) => d.isTypeDeclaration || d.isDeclaration).length;
     const dynImportCount = info.resolvedImports.filter((i) => i.status === "dynamic").length;
     const unresImportCount = info.resolvedImports.filter((i) => i.status === "unresolved").length;
     const extImportCount = info.resolvedImports.filter((i) => i.status === "external").length;
@@ -1512,16 +1900,19 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
       id: rel,
       path: rel,
       name: info.name,
-      language: "javascript",
+      language: info.language,
       module: rel,
       lineCount: parsed.lineCount,
       docstring: parsed.parseError
         ? `Syntax issue near line ${parsed.parseError.line}`
-        : `${fnCount} function(s) · ${outputs.length} export(s) · ${inputs.length} import(s)`,
+        : info.isDts
+        ? `${typeDeclCount} type declaration(s) · ${outputs.length} export(s) · ${inputs.length} import(s)`
+        : `${fnCount} function(s)${typeDeclCount > 0 ? ` · ${typeDeclCount} type(s)` : ""} · ${outputs.length} export(s) · ${inputs.length} import(s)`,
       parseError: parsed.parseError,
       metrics: {
         classes: clsCount,
         functions: fnCount,
+        typeDeclarations: typeDeclCount,
         imports: inputs.length,
         externalImports: extImportCount,
         unresolvedImports: unresImportCount,
@@ -1544,6 +1935,8 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
       internal: { inputs, components, outputs, edges: internalEdges },
       jsMeta: {
         ext: path.posix.extname(rel).toLowerCase(),
+        isTypeDeclarationFile: info.isDts,
+        usedTypeScriptAst: Boolean(parsed.usedTypeScriptAst),
         moduleType: info.moduleType,
         tokensCapped: parsed.tokensCapped,
         defsTruncated: parsed.defsTruncated,
@@ -1573,9 +1966,10 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
   const workspaceEdges = Array.from(wsEdgeBuckets.values())
     .map((b) => {
       const preview = b.symbols.slice(0, 3).join(", ") + (b.symbols.length > 3 ? ` +${b.symbols.length - 3}` : "");
+      const prefix = b.kind === "type_import" ? "import type" : b.kind === "import" ? "import" : "call";
       return {
         ...b,
-        label: preview ? `${b.kind === "import" ? "import" : "call"}: ${preview}` : b.kind,
+        label: preview ? `${prefix}: ${preview}` : b.kind,
         lines: b.lines.sort((a, c) => a - c),
       };
     })
@@ -1583,66 +1977,91 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
 
   entrySeeds.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.defId.localeCompare(b.defId));
 
-  // Build honest jsStatus & providerNotices
+  const hasJsFiles = activeJsFiles.some((rel) => fileInfos.get(rel)?.language === "javascript");
+  const hasTsFiles = activeJsFiles.some((rel) => fileInfos.get(rel)?.language === "typescript");
+  const presentLanguages = [];
+  if (hasJsFiles) presentLanguages.push("javascript");
+  if (hasTsFiles) presentLanguages.push("typescript");
+  if (presentLanguages.length === 0) presentLanguages.push("javascript");
+
   const providerNotices = [];
-  const nonEmptyCount = activeJsFiles.filter((rel) => (fileInfos.get(rel)?.parsed.lineCount || 0) > 0).length;
-  let jsStatus = {
-    state: hasVscodeCommands ? "ready" : "static-only",
-    message: hasVscodeCommands
-      ? "JavaScript static + VS Code provider analysis active."
-      : "Local bounded static JS analysis active.",
-    canRetry: false,
-    providerSymbolsFiles,
-    providerDefUpgrades,
-    providerChUpgrades,
+  const buildLangStatus = (langId, label, shortLabel) => {
+    const langFiles = activeJsFiles.filter((rel) => fileInfos.get(rel)?.language === langId);
+    const nonEmptyCount = langFiles.filter((rel) => (fileInfos.get(rel)?.parsed.lineCount || 0) > 0).length;
+    const stStats = providerStatsByLang[langId] || { symbolsFiles: 0, defUpgrades: 0, chUpgrades: 0, callbackUpgrades: 0, aliasUpgrades: 0, implUpgrades: 0, refUpgrades: 0 };
+    let statusObj = {
+      state: hasVscodeCommands ? "ready" : "static-only",
+      message: hasVscodeCommands
+        ? `${label} static + VS Code provider analysis active.`
+        : `Local bounded static ${shortLabel} analysis active.`,
+      canRetry: false,
+      providerSymbolsFiles: stStats.symbolsFiles,
+      providerDefUpgrades: stStats.defUpgrades,
+      providerChUpgrades: stStats.chUpgrades,
+      providerCallbackUpgrades: stStats.callbackUpgrades,
+      providerAliasUpgrades: stStats.aliasUpgrades,
+      providerImplUpgrades: stStats.implUpgrades,
+      providerRefUpgrades: stStats.refUpgrades,
+    };
+    if (hasVscodeCommands && !isTrusted) {
+      statusObj = {
+        state: "partial",
+        message: `VS Code ${shortLabel} language provider is disabled in Restricted Mode / untrusted workspace. Showing local bounded static ${shortLabel} analysis only (no guessed calls).`,
+        canRetry: true,
+        isTrusted: false,
+      };
+      providerNotices.push({ level: "info", language: langId, ...statusObj });
+    } else if (hasVscodeCommands && nonEmptyCount > 0 && stStats.symbolsFiles === 0) {
+      statusObj = {
+        state: "partial",
+        message: `VS Code ${shortLabel} language provider returned no symbols yet (still indexing or unavailable). Showing local bounded static ${shortLabel} analysis — click Retry / Rescan once ready.`,
+        canRetry: true,
+        isTrusted: true,
+      };
+      providerNotices.push({ level: "info", language: langId, ...statusObj });
+    }
+    return statusObj;
   };
 
-  if (hasVscodeCommands && !isTrusted) {
-    jsStatus = {
-      state: "partial",
-      message: "VS Code JS language provider is disabled in Restricted Mode / untrusted workspace. Showing local bounded static JS analysis only (no guessed calls).",
-      canRetry: true,
-      isTrusted: false,
-    };
-    providerNotices.push({ level: "info", language: "javascript", ...jsStatus });
-  } else if (hasVscodeCommands && nonEmptyCount > 0 && providerSymbolsFiles === 0) {
-    jsStatus = {
-      state: "partial",
-      message: "VS Code JS language provider returned no symbols yet (still indexing or unavailable). Showing local bounded static JS analysis — click Retry / Rescan once ready.",
-      canRetry: true,
-      isTrusted: true,
-    };
-    providerNotices.push({ level: "info", language: "javascript", ...jsStatus });
-  }
+  const jsStatus = hasJsFiles ? buildLangStatus("javascript", "JavaScript", "JS") : null;
+  const tsStatus = hasTsFiles ? buildLangStatus("typescript", "TypeScript", "TS") : null;
 
   const partialReasons = [];
+  const capTitle = hasJsFiles && hasTsFiles ? "JS/TS" : hasTsFiles ? "TypeScript" : "JavaScript";
   if (options.truncated) partialReasons.push(`file cap (${filesOutput.length}/${options.totalDiscoveredFiles || filesOutput.length})`);
-  if (oversizedFiles.length > 0) partialReasons.push(`${oversizedFiles.length} oversized JS file(s) skipped (>${Math.round(maxReadBytes / 1024)} KiB)`);
-  if (tokensCappedFiles.length > 0) partialReasons.push(`JS token cap (${maxTokens}) reached on ${tokensCappedFiles.length} file(s)`);
-  if (defsTruncatedFiles.length > 0) partialReasons.push(`JS definition cap (${maxDefs}) reached on ${defsTruncatedFiles.length} file(s)`);
-  if (providerDefBudgetHit) partialReasons.push(`JS definition lookup budget (${defBudget})`);
-  if (providerChBudgetHit) partialReasons.push(`JS Call Hierarchy budget (${chBudget})`);
+  if (oversizedFiles.length > 0) partialReasons.push(`${oversizedFiles.length} oversized ${capTitle} file(s) skipped (>${Math.round(maxReadBytes / 1024)} KiB)`);
+  if (tokensCappedFiles.length > 0) partialReasons.push(`${capTitle} token cap (${maxTokens}) reached on ${tokensCappedFiles.length} file(s)`);
+  if (defsTruncatedFiles.length > 0) partialReasons.push(`${capTitle} definition cap (${maxDefs}) reached on ${defsTruncatedFiles.length} file(s)`);
+  if (providerDefBudgetHit) partialReasons.push(`${capTitle} definition lookup budget (${defBudget})`);
+  if (providerChBudgetHit) partialReasons.push(`${capTitle} Call Hierarchy budget (${chBudget})`);
   const cyclicFiles = activeJsFiles.filter((f) => (cyclesByFile.get(f) || []).length > 0);
   if (cyclicFiles.length > 0) {
-    partialReasons.push(`JS import cycle detected (${cyclicFiles.length} file${cyclicFiles.length === 1 ? "" : "s"} in cycle; cycle stopped safely)`);
+    partialReasons.push(`${capTitle} import cycle detected (${cyclicFiles.length} file${cyclicFiles.length === 1 ? "" : "s"} in cycle; cycle stopped safely)`);
   }
   if (partialReasons.length > 0) {
     providerNotices.push({
       level: "info",
-      language: "javascript",
+      language: hasTsFiles && !hasJsFiles ? "typescript" : "javascript",
       state: "partial",
-      message: `JavaScript static analysis notice: ${partialReasons.join("; ")}.`,
+      message: `${capTitle} static analysis notice: ${partialReasons.join("; ")}.`,
       canRetry: false,
     });
   }
 
+  const analysisMode = hasJsFiles && hasTsFiles
+    ? hasVscodeCommands && providerSymbolsFiles > 0 ? "jsts-static+provider" : "jsts-static"
+    : hasTsFiles
+    ? hasVscodeCommands && (tsStatus?.providerSymbolsFiles || 0) > 0 ? "ts-static+provider" : "ts-static"
+    : hasVscodeCommands && (jsStatus?.providerSymbolsFiles || 0) > 0 ? "js-static+provider" : "js-static";
+
   return {
     schemaVersion: "1.4.0",
-    analysisMode: hasVscodeCommands && providerSymbolsFiles > 0 ? "js-static+provider" : "js-static",
+    analysisMode,
     analysisProfile: "full",
     executedTargetCode: false,
-    languages: ["javascript"],
+    languages: presentLanguages,
     jsStatus,
+    tsStatus,
     providerNotices,
     workspaceRoot: root,
     truncated: Boolean(options.truncated),
@@ -1680,7 +2099,17 @@ async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
   };
 }
 
+async function analyzeJsWorkspace(workspaceRoot, jsFiles, options = {}) {
+  return analyzeJsTsWorkspace(workspaceRoot, { jsFiles, tsFiles: options.tsFiles || [] }, options);
+}
+
+async function analyzeTsWorkspace(workspaceRoot, tsFiles, options = {}) {
+  return analyzeJsTsWorkspace(workspaceRoot, { jsFiles: [], tsFiles }, options);
+}
+
 module.exports = {
   analyzeJsWorkspace,
+  analyzeTsWorkspace,
+  analyzeJsTsWorkspace,
   detectJsImportCycles,
 };

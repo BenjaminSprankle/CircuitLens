@@ -1,0 +1,671 @@
+const fs = require("fs");
+const path = require("path");
+const {
+  CANONICAL_LANGUAGES,
+  detectMatchingExtensions,
+  getLanguageAdapter,
+} = require("./languageAdapters");
+
+const DEFAULT_MAX_CACHE_ENTRIES = 1200;
+const DEFAULT_CALL_TIMEOUT_MS = 2500;
+const DEFAULT_PROBE_WAIT_MS = 4500;
+const DEFAULT_SAMPLE_READ_BYTES = 16384;
+
+function normalizeFsKey(fsPath) {
+  if (!fsPath) return "";
+  const resolved = path.resolve(String(fsPath));
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function uriToFsPath(uri) {
+  if (!uri) return "";
+  if (typeof uri === "string") return uri;
+  if (uri.scheme && uri.scheme !== "file") return "";
+  if (typeof uri.fsPath === "string" && uri.fsPath) return uri.fsPath;
+  if (typeof uri.path === "string" && uri.path) {
+    return /^\/[a-zA-Z]:\//.test(uri.path) ? uri.path.slice(1) : uri.path;
+  }
+  return "";
+}
+
+function isFullVsCodeHost(vscode) {
+  return Boolean(
+    vscode &&
+      vscode.languages &&
+      vscode.extensions &&
+      vscode.commands &&
+      typeof vscode.commands.executeCommand === "function"
+  );
+}
+
+function readSampleHead(vscode, absPath, maxBytes = DEFAULT_SAMPLE_READ_BYTES) {
+  try {
+    const docs = vscode?.workspace?.textDocuments;
+    if (Array.isArray(docs)) {
+      const targetKey = normalizeFsKey(absPath);
+      const openDoc = docs.find(
+        (d) => d?.uri?.scheme === "file" && normalizeFsKey(uriToFsPath(d.uri)) === targetKey
+      );
+      if (openDoc && typeof openDoc.getText === "function") {
+        return openDoc.getText().slice(0, maxBytes);
+      }
+    }
+  } catch (_) {}
+  let fd = null;
+  try {
+    fd = fs.openSync(absPath, "r");
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytes = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytes).toString("utf8");
+  } catch (_) {
+    return "";
+  } finally {
+    if (fd !== null) try { fs.closeSync(fd); } catch (_) {}
+  }
+}
+
+class ProviderRuntime {
+  constructor(options = {}) {
+    this.vscode = options.vscode || null;
+    this.maxCacheEntries =
+      Number.isInteger(options.maxCacheEntries) && options.maxCacheEntries > 0
+        ? options.maxCacheEntries
+        : DEFAULT_MAX_CACHE_ENTRIES;
+    this.defaultCallTimeoutMs =
+      Number.isInteger(options.callTimeoutMs) && options.callTimeoutMs > 0
+        ? options.callTimeoutMs
+        : DEFAULT_CALL_TIMEOUT_MS;
+    this.cache = new Map();
+    this.cacheKeysByUri = new Map();
+    this.readinessCache = new Map();
+    this.stats = {
+      calls: 0,
+      cacheHits: 0,
+      timeouts: 0,
+      errors: 0,
+      invalidations: 0,
+    };
+  }
+
+  setVsCode(vscode) {
+    if (this.vscode !== vscode) {
+      this.vscode = vscode || null;
+      this.invalidateAll();
+    }
+  }
+
+  isStrictReadinessEnabled(options = {}) {
+    if (options.enforceProviderReadiness === false) return false;
+    if (options.enforceProviderReadiness === true) return Boolean(this.vscode);
+    return isFullVsCodeHost(this.vscode);
+  }
+
+  getDocVersionKey(fsPath) {
+    const targetKey = normalizeFsKey(fsPath);
+    if (!targetKey) return "none";
+    try {
+      const docs = this.vscode?.workspace?.textDocuments;
+      if (Array.isArray(docs)) {
+        const openDoc = docs.find(
+          (d) => d?.uri?.scheme === "file" && normalizeFsKey(uriToFsPath(d.uri)) === targetKey
+        );
+        if (openDoc && Number.isInteger(openDoc.version)) {
+          return `doc:${openDoc.version}${openDoc.isDirty ? ":dirty" : ""}`;
+        }
+      }
+    } catch (_) {}
+    try {
+      const st = fs.statSync(fsPath);
+      return `fs:${Math.trunc(st.mtimeMs)}:${st.size}`;
+    } catch (_) {
+      return "missing";
+    }
+  }
+
+  makeUri(fsPath) {
+    return this.vscode?.Uri?.file
+      ? this.vscode.Uri.file(fsPath)
+      : { scheme: "file", fsPath, path: String(fsPath).replace(/\\/g, "/") };
+  }
+
+  makePosition(line0, char0) {
+    return this.vscode?.Position
+      ? new this.vscode.Position(line0, char0)
+      : { line: line0, character: char0 };
+  }
+
+  _setCacheEntry(cacheKey, uriKey, value) {
+    if (this.cache.has(cacheKey)) {
+      this.cache.delete(cacheKey);
+    } else if (this.cache.size >= this.maxCacheEntries) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) {
+        const oldEntry = this.cache.get(oldest);
+        this.cache.delete(oldest);
+        if (oldEntry?.uriKey && this.cacheKeysByUri.has(oldEntry.uriKey)) {
+          const set = this.cacheKeysByUri.get(oldEntry.uriKey);
+          set.delete(oldest);
+          if (set.size === 0) this.cacheKeysByUri.delete(oldEntry.uriKey);
+        }
+      }
+    }
+    this.cache.set(cacheKey, { value, uriKey });
+    if (uriKey) {
+      if (!this.cacheKeysByUri.has(uriKey)) this.cacheKeysByUri.set(uriKey, new Set());
+      this.cacheKeysByUri.get(uriKey).add(cacheKey);
+    }
+  }
+
+  invalidateUri(uriOrPath) {
+    const fsPath = typeof uriOrPath === "string" ? uriOrPath : uriToFsPath(uriOrPath);
+    const uriKey = normalizeFsKey(fsPath);
+    if (!uriKey) return;
+    this.stats.invalidations += 1;
+    const keys = this.cacheKeysByUri.get(uriKey);
+    if (keys) {
+      for (const k of keys) this.cache.delete(k);
+      this.cacheKeysByUri.delete(uriKey);
+    }
+    this.readinessCache.clear();
+  }
+
+  invalidateReadiness(lang = null) {
+    this.stats.invalidations += 1;
+    if (lang) this.readinessCache.delete(lang);
+    else this.readinessCache.clear();
+  }
+
+  invalidateAll() {
+    this.stats.invalidations += 1;
+    this.cache.clear();
+    this.cacheKeysByUri.clear();
+    this.readinessCache.clear();
+  }
+
+  orderFilesByActive(relFiles, activeFileRel = null) {
+    const list = Array.isArray(relFiles) ? relFiles.slice() : [];
+    if (list.length <= 1) return list;
+    const openSet = new Set();
+    const visibleSet = new Set();
+    try {
+      for (const ed of this.vscode?.window?.visibleTextEditors || []) {
+        const p = normalizeFsKey(uriToFsPath(ed?.document?.uri));
+        if (p) visibleSet.add(p);
+      }
+      for (const doc of this.vscode?.workspace?.textDocuments || []) {
+        const p = normalizeFsKey(uriToFsPath(doc?.uri));
+        if (p) openSet.add(p);
+      }
+    } catch (_) {}
+
+    const normActive = typeof activeFileRel === "string" ? activeFileRel.replace(/\\/g, "/") : null;
+    const rank = (rel) => {
+      if (normActive && rel === normActive) return 0;
+      const suffix = "/" + rel.toLowerCase();
+      for (const vp of visibleSet) {
+        if (vp.endsWith(suffix) || vp === rel.toLowerCase()) return 1;
+      }
+      for (const op of openSet) {
+        if (op.endsWith(suffix) || op === rel.toLowerCase()) return 2;
+      }
+      return 3;
+    };
+
+    return list.sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
+  }
+
+  async execCommand(command, args = [], options = {}) {
+    if (!this.vscode?.commands?.executeCommand) {
+      return { ok: false, unavailable: true, result: null, error: "VS Code commands unavailable" };
+    }
+    const timeoutMs =
+      Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
+        ? options.timeoutMs
+        : this.defaultCallTimeoutMs;
+    const cacheable = options.cacheable !== false;
+    const fsPath = options.fsPath || uriToFsPath(args[0]);
+    const uriKey = normalizeFsKey(fsPath);
+    const cacheKey = cacheable && options.cacheKey ? String(options.cacheKey) : null;
+
+    if (cacheKey && this.cache.has(cacheKey)) {
+      const hit = this.cache.get(cacheKey);
+      this.cache.delete(cacheKey);
+      this.cache.set(cacheKey, hit);
+      this.stats.cacheHits += 1;
+      return { ok: true, fromCache: true, result: hit.value };
+    }
+
+    this.stats.calls += 1;
+    let timer = null;
+    try {
+      const execPromise = Promise.resolve(this.vscode.commands.executeCommand(command, ...args));
+      const res = await (timeoutMs > 0
+        ? Promise.race([
+            execPromise,
+            new Promise((_, reject) => {
+              timer = setTimeout(() => {
+                const err = new Error(`Provider call ${command} timed out after ${timeoutMs}ms`);
+                err.isTimeout = true;
+                reject(err);
+              }, timeoutMs);
+            }),
+          ])
+        : execPromise);
+      if (timer) clearTimeout(timer);
+
+      if (cacheKey && res !== undefined && (!Array.isArray(res) || res.length > 0 || options.cacheEmpty !== false)) {
+        // Cache defined non-empty results (and empty arrays only when cacheEmpty !== false)
+        this._setCacheEntry(cacheKey, uriKey, res);
+      }
+      return { ok: true, fromCache: false, result: res };
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      if (err && err.isTimeout) this.stats.timeouts += 1;
+      else this.stats.errors += 1;
+      return {
+        ok: false,
+        timedOut: Boolean(err && err.isTimeout),
+        result: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async getDocumentSymbols(absPath, options = {}) {
+    const uri = options.uri || this.makeUri(absPath);
+    const ver = this.getDocVersionKey(absPath);
+    const cacheKey = options.skipCache ? null : `sym:${normalizeFsKey(absPath)}:${ver}`;
+    return this.execCommand("vscode.executeDocumentSymbolProvider", [uri], {
+      ...options,
+      fsPath: absPath,
+      cacheKey,
+      cacheable: !options.skipCache,
+    });
+  }
+
+  async getDocumentLinks(absPath, options = {}) {
+    const uri = options.uri || this.makeUri(absPath);
+    const ver = this.getDocVersionKey(absPath);
+    const resolveCount = Number.isInteger(options.linkResolveCount) ? options.linkResolveCount : 100;
+    const cacheKey = options.skipCache ? null : `links:${normalizeFsKey(absPath)}:${ver}:${resolveCount}`;
+    return this.execCommand("vscode.executeLinkProvider", [uri, resolveCount], {
+      ...options,
+      fsPath: absPath,
+      cacheKey,
+      cacheable: !options.skipCache,
+    });
+  }
+
+  async getDefinitionLocations(absPath, line0, char0, options = {}) {
+    const uri = options.uri || this.makeUri(absPath);
+    const pos = this.makePosition(line0, char0);
+    const ver = this.getDocVersionKey(absPath);
+    const cacheKey = options.skipCache ? null : `def:${normalizeFsKey(absPath)}:${ver}:${line0}:${char0}`;
+    return this.execCommand("vscode.executeDefinitionProvider", [uri, pos], {
+      ...options,
+      fsPath: absPath,
+      cacheKey,
+      cacheEmpty: options.cacheEmpty ?? false,
+      cacheable: !options.skipCache,
+    });
+  }
+
+  async getTypeDefinitionLocations(absPath, line0, char0, options = {}) {
+    const uri = options.uri || this.makeUri(absPath);
+    const pos = this.makePosition(line0, char0);
+    const ver = this.getDocVersionKey(absPath);
+    const cacheKey = options.skipCache ? null : `tdef:${normalizeFsKey(absPath)}:${ver}:${line0}:${char0}`;
+    return this.execCommand("vscode.executeTypeDefinitionProvider", [uri, pos], {
+      ...options,
+      fsPath: absPath,
+      cacheKey,
+      cacheEmpty: options.cacheEmpty ?? false,
+      cacheable: !options.skipCache,
+    });
+  }
+
+  async getImplementationLocations(absPath, line0, char0, options = {}) {
+    const uri = options.uri || this.makeUri(absPath);
+    const pos = this.makePosition(line0, char0);
+    const ver = this.getDocVersionKey(absPath);
+    const cacheKey = options.skipCache ? null : `impl:${normalizeFsKey(absPath)}:${ver}:${line0}:${char0}`;
+    return this.execCommand("vscode.executeImplementationProvider", [uri, pos], {
+      ...options,
+      fsPath: absPath,
+      cacheKey,
+      cacheEmpty: options.cacheEmpty ?? false,
+      cacheable: !options.skipCache,
+    });
+  }
+
+  async getReferenceLocations(absPath, line0, char0, options = {}) {
+    const uri = options.uri || this.makeUri(absPath);
+    const pos = this.makePosition(line0, char0);
+    const ver = this.getDocVersionKey(absPath);
+    const cacheKey = options.skipCache ? null : `refs:${normalizeFsKey(absPath)}:${ver}:${line0}:${char0}`;
+    return this.execCommand("vscode.executeReferenceProvider", [uri, pos], {
+      ...options,
+      fsPath: absPath,
+      cacheKey,
+      cacheEmpty: options.cacheEmpty ?? false,
+      cacheable: !options.skipCache,
+    });
+  }
+
+  async prepareCallHierarchy(absPath, line0, char0, options = {}) {
+    const uri = options.uri || this.makeUri(absPath);
+    const pos = this.makePosition(line0, char0);
+    return this.execCommand("vscode.prepareCallHierarchy", [uri, pos], {
+      ...options,
+      fsPath: absPath,
+      cacheable: false,
+    });
+  }
+
+  async provideOutgoingCalls(item, options = {}) {
+    return this.execCommand("vscode.provideOutgoingCalls", [item], {
+      ...options,
+      cacheable: false,
+    });
+  }
+
+  async _tryActivateExtensions(extensions, timeoutMs, shouldCancel) {
+    let activatedAny = false;
+    for (const ext of extensions) {
+      if (shouldCancel()) throw new Error("Scan cancelled");
+      if (!ext || ext.isActive || typeof ext.activate !== "function") continue;
+      let timer = null;
+      try {
+        await Promise.race([
+          Promise.resolve(ext.activate()),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, Math.min(timeoutMs, 4000));
+          }),
+        ]);
+        activatedAny = true;
+      } catch (_) {
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    return activatedAny;
+  }
+
+  async evaluateLanguageReadiness(lang, relFiles, workspaceRoot, options = {}) {
+    const adapter = getLanguageAdapter(lang);
+    if (!adapter) {
+      return {
+        language: lang,
+        label: String(lang),
+        ready: false,
+        state: "missing",
+        message: `No language adapter registered for ${lang}.`,
+        canRetry: false,
+        shouldAutoRetry: false,
+      };
+    }
+
+    const shouldCancel = typeof options.shouldCancel === "function" ? options.shouldCancel : () => false;
+    if (shouldCancel()) throw new Error("Scan cancelled");
+
+    const isTrusted =
+      this.vscode?.workspace && typeof this.vscode.workspace.isTrusted === "boolean"
+        ? this.vscode.workspace.isTrusted
+        : true;
+
+    const configIssue = adapter.inspectConfigIssue(this.vscode, isTrusted);
+    if (configIssue) {
+      return {
+        language: lang,
+        label: adapter.label,
+        ready: false,
+        state: configIssue.code,
+        message: `${configIssue.message} ${adapter.label} analysis, links, diagnostics, and debugging are disabled.`,
+        canRetry: true,
+        shouldAutoRetry: false,
+        isTrusted,
+        fileCount: relFiles.length,
+        capabilities: { symbols: false, definitions: false, links: false, callHierarchy: false },
+      };
+    }
+
+    const { semantic, syntaxOnly } = detectMatchingExtensions(this.vscode, adapter);
+    const hasExtensionRegistry = Boolean(this.vscode?.extensions && (typeof this.vscode.extensions.getExtension === "function" || Array.isArray(this.vscode.extensions.all)));
+
+    const probeWaitMs = Number.isInteger(options.providerWaitMs)
+      ? options.providerWaitMs
+      : DEFAULT_PROBE_WAIT_MS;
+
+    if (isTrusted && semantic.length > 0 && probeWaitMs > 0) {
+      await this._tryActivateExtensions(semantic, probeWaitMs, shouldCancel);
+    }
+
+    const ordered = this.orderFilesByActive(relFiles, options.activeFileRel);
+    const sampleCandidates = [];
+    for (const rel of ordered) {
+      if (sampleCandidates.length >= 12) break;
+      const abs = path.join(workspaceRoot, rel);
+      const head = readSampleHead(this.vscode, abs);
+      const structural = adapter.hasStructuralContent(head);
+      const nonEmpty = head.trim().length > 0;
+      sampleCandidates.push({ rel, abs, structural, nonEmpty });
+    }
+    sampleCandidates.sort((a, b) => (a.structural === b.structural ? (a.nonEmpty === b.nonEmpty ? 0 : a.nonEmpty ? -1 : 1) : a.structural ? -1 : 1));
+    const probeTargets = sampleCandidates.slice(0, 3);
+
+    if (probeTargets.length === 0) {
+      return {
+        language: lang,
+        label: adapter.label,
+        ready: true,
+        state: "ready",
+        emptyValid: true,
+        message: `${adapter.label} provider ready (no files to probe).`,
+        canRetry: false,
+        shouldAutoRetry: false,
+        capabilities: { symbols: true },
+      };
+    }
+
+    let sawArray = false;
+    let sawUndefined = false;
+    let sawError = null;
+    let sawTimeout = false;
+    let anySymbols = false;
+    let anyLinks = false;
+    const anyStructuralTarget = probeTargets.some((t) => t.structural);
+
+    const runSingleProbePass = async (skipCache) => {
+      sawArray = false;
+      sawUndefined = false;
+      sawError = null;
+      sawTimeout = false;
+      anySymbols = false;
+      anyLinks = false;
+
+      for (const tgt of probeTargets) {
+        if (shouldCancel()) throw new Error("Scan cancelled");
+        const symRes = await this.getDocumentSymbols(tgt.abs, {
+          skipCache,
+          timeoutMs: options.callTimeoutMs || this.defaultCallTimeoutMs,
+        });
+        if (!symRes.ok) {
+          if (symRes.timedOut) sawTimeout = true;
+          else sawError = symRes.error || "Provider query failed";
+          continue;
+        }
+        if (symRes.result === undefined || symRes.result === null) {
+          sawUndefined = true;
+        } else if (Array.isArray(symRes.result)) {
+          sawArray = true;
+          if (symRes.result.length > 0) {
+            anySymbols = true;
+            break;
+          }
+        }
+
+        if ((lang === "html" || lang === "css") && !anySymbols) {
+          const linkRes = await this.getDocumentLinks(tgt.abs, {
+            skipCache,
+            timeoutMs: options.callTimeoutMs || this.defaultCallTimeoutMs,
+          });
+          if (linkRes.ok && Array.isArray(linkRes.result)) {
+            sawArray = true;
+            if (linkRes.result.length > 0) {
+              anyLinks = true;
+              break;
+            }
+          }
+        }
+      }
+    };
+
+    await runSingleProbePass(false);
+
+    // If provider returned []/undefined on structural code and semantic extension is present, wait boundedly for indexing
+    const canWaitForIndexing =
+      !anySymbols &&
+      !anyLinks &&
+      probeWaitMs > 0 &&
+      (semantic.length > 0 || sawArray) &&
+      (anyStructuralTarget || (sawUndefined && semantic.length > 0));
+
+    if (canWaitForIndexing) {
+      const deadline = Date.now() + probeWaitMs;
+      while (Date.now() < deadline && !shouldCancel()) {
+        await new Promise((r) => setTimeout(r, Math.min(250, Math.max(50, deadline - Date.now()))));
+        await runSingleProbePass(true);
+        if (anySymbols || anyLinks) break;
+        if (sawArray && !anyStructuralTarget) break;
+      }
+    }
+
+    if (anySymbols || anyLinks) {
+      return {
+        language: lang,
+        label: adapter.label,
+        ready: true,
+        state: "ready",
+        emptyValid: false,
+        message: `${adapter.label} language provider active.`,
+        canRetry: false,
+        shouldAutoRetry: false,
+        isTrusted,
+        fileCount: relFiles.length,
+        capabilities: { symbols: anySymbols, links: anyLinks },
+      };
+    }
+
+    // Empty valid result: no structural declarations/rules/tags in workspace files, AND a real provider is active
+    const onlySyntaxPresent = hasExtensionRegistry && semantic.length === 0 && syntaxOnly.length > 0;
+    const hasActiveSemanticExt = semantic.some((e) => Boolean(e && e.isActive));
+    if (
+      !anyStructuralTarget &&
+      !onlySyntaxPresent &&
+      !sawError &&
+      !sawTimeout &&
+      ((sawArray && (!hasExtensionRegistry || hasActiveSemanticExt)) || (sawUndefined && hasActiveSemanticExt))
+    ) {
+      return {
+        language: lang,
+        label: adapter.label,
+        ready: true,
+        state: "ready",
+        emptyValid: true,
+        message: `${adapter.label} language provider active (valid empty symbol result on declaration-free files).`,
+        canRetry: false,
+        shouldAutoRetry: false,
+        isTrusted,
+        fileCount: relFiles.length,
+        capabilities: { symbols: true, links: lang === "html" || lang === "css" },
+      };
+    }
+
+    if (sawTimeout || (anyStructuralTarget && !onlySyntaxPresent && ((sawArray && semantic.length > 0) || (sawUndefined && !sawArray && !sawError && hasActiveSemanticExt)))) {
+      return {
+        language: lang,
+        label: adapter.label,
+        ready: false,
+        state: "indexing",
+        message: `${adapter.label} language provider is still indexing or timed out (${relFiles.length} file(s) excluded until ready). Click Retry / Rescan or wait for indexing to finish.`,
+        canRetry: true,
+        shouldAutoRetry: true,
+        isTrusted,
+        fileCount: relFiles.length,
+        capabilities: { symbols: false, definitions: false, links: false },
+      };
+    }
+
+    if (sawError && !sawUndefined && !sawArray) {
+      return {
+        language: lang,
+        label: adapter.label,
+        ready: false,
+        state: "error",
+        message: `${adapter.label} language provider error (${sawError}). ${adapter.label} disabled until resolved.`,
+        canRetry: true,
+        shouldAutoRetry: false,
+        isTrusted,
+        fileCount: relFiles.length,
+        capabilities: { symbols: false },
+      };
+    }
+
+    const syntaxNote = onlySyntaxPresent
+      ? `Only syntax-highlighting extension(s) detected (${syntaxOnly.map((e) => e.id).join(", ")}), which do not provide semantic symbols/definitions.`
+      : "";
+    return {
+      language: lang,
+      label: adapter.label,
+      ready: false,
+      state: "missing",
+      message: `${adapter.label} language provider is missing or inactive (${relFiles.length} ${adapter.label} file(s) disabled). ${syntaxNote || adapter.installHint}`,
+      canRetry: true,
+      shouldAutoRetry: false,
+      isTrusted,
+      syntaxOnlyDetected: onlySyntaxPresent,
+      fileCount: relFiles.length,
+      capabilities: { symbols: false, definitions: false, links: false },
+    };
+  }
+
+  async evaluateAllDiscoveredLanguages(discovery, workspaceRoot, options = {}) {
+    const filesByLang = {
+      python: discovery.pythonFiles || [],
+      cpp: discovery.cppFiles || [],
+      javascript: discovery.javascriptFiles || [],
+      typescript: discovery.typescriptFiles || [],
+      java: discovery.javaFiles || [],
+      html: discovery.htmlFiles || [],
+      css: discovery.cssFiles || [],
+    };
+    const results = {};
+    const disabledLanguages = [];
+    const activeLanguages = [];
+
+    for (const lang of discovery.languages || CANONICAL_LANGUAGES) {
+      const files = filesByLang[lang] || [];
+      if (files.length === 0) continue;
+      const status = await this.evaluateLanguageReadiness(lang, files, workspaceRoot, options);
+      results[lang] = status;
+      if (status.ready) {
+        activeLanguages.push(lang);
+      } else {
+        disabledLanguages.push(status);
+      }
+    }
+
+    return { results, activeLanguages, disabledLanguages };
+  }
+}
+
+module.exports = {
+  DEFAULT_CALL_TIMEOUT_MS,
+  DEFAULT_MAX_CACHE_ENTRIES,
+  DEFAULT_PROBE_WAIT_MS,
+  ProviderRuntime,
+  isFullVsCodeHost,
+  normalizeFsKey,
+  readSampleHead,
+  uriToFsPath,
+};

@@ -2,7 +2,7 @@
 
 **Explore an unfamiliar codebase inside VS Code.** CircuitLens draws a map of the files in a project, shows the connections it can identify, and lets you follow a path back to the source.
 
-It supports Python, C++, JavaScript (`.js`, `.mjs`, `.cjs`), HTML, and CSS in the same workspace. Analysis runs locally. CircuitLens builds the map without executing the project or sending its source to an AI service.
+It supports Python, C++, JavaScript (`.js`, `.mjs`, `.cjs`, `.jsx`), TypeScript (`.ts`, `.mts`, `.cts`, `.tsx`, `.d.ts`, `.d.mts`, `.d.cts`), Java (`.java`), HTML, and CSS in the same workspace. Analysis runs locally. CircuitLens builds the map without executing the project or sending its source to an AI service.
 
 ![Circuit Map showing a Python entry point, four services, and their shared dependencies](docs/map-simple-preview.png)
 
@@ -52,7 +52,9 @@ A wire represents evidence in the source or information supplied by a language p
 | --- | --- | --- |
 | Python | Python's standard-library syntax tree, imports, call sites, and assignments | Dynamic dispatch, generated code, and values with several possible sources |
 | C++ | Include directives and symbols, definitions, and calls supplied by VS Code | Without a configured C++ provider, expect file-level includes and less symbol detail |
-| JavaScript | Bounded static ESM/CJS/alias/class/call parsing plus VS Code JS provider symbols, definitions, and calls | Dynamic `import()`/`require()`, computed property dispatch, callback parameters, and unannotated factory types when no VS Code provider is active |
+| JavaScript | Bounded static ESM/CJS/JSX/alias/class/call parsing plus VS Code JS provider symbols, definitions, and calls | Dynamic `import()`/`require()`, computed property dispatch, callback parameters, and unannotated factory types when no VS Code provider is active |
+| TypeScript | TypeScript syntax AST (when VS Code's TS package is safely available) or bounded fallback parser, `tsconfig` `extends`/`paths`/`references`, `.d.ts`/`.d.mts`/`.d.cts`, generics, overloads, JSX/TSX, type-only imports separate from runtime calls, plus VS Code TS provider symbols, definitions, implementations, references, and calls | Dynamic dispatch, ambiguous multi-implementation interfaces (preserved rather than guessed), and unconfigured external packages |
+| Java | Bounded static Java parsing (packages, imports, classes, interfaces, enums, records, annotations, generics, overloads, constructors, lambdas, streams, exceptions, `main()`, and Maven/Gradle project boundaries) plus VS Code Java provider symbols, definitions, implementations, references, and call hierarchy (no builds executed) | Dynamic/polymorphic interface dispatch with multiple implementations (preserved rather than guessed), reflection, and unindexed external dependencies |
 | HTML | Local links, `<script src>` references, resources, stylesheet references, and document structure | Runtime-generated markup and remote resources |
 | CSS | Local imports and supported selectors on reachable stylesheets | Browser state, unsupported selectors, and runtime style changes |
 
@@ -73,7 +75,7 @@ Run the regression suite with Node.js 22 and Python available on your path.
 npm test
 ```
 
-The [analyzers](src/) and [Python analysis modules](analyzer/) produce the graph. The [extension host](extension.js) connects it to VS Code, and the [webview](media/) handles layout, navigation, and presentation. The [tests](test/) include a [four-language workspace](test/manual/SignalFoundry/) and a [five-language workspace](test/manual/TelemetryPulse/) (Python, C++, JavaScript/MJS/CJS, HTML, and CSS) for exploring cross-file behavior.
+The [analyzers](src/) and [Python analysis modules](analyzer/) produce the graph. The [extension host](extension.js) connects it to VS Code, and the [webview](media/) handles layout, navigation, and presentation. The [tests](test/) include a [four-language workspace](test/manual/SignalFoundry/), a [five-language workspace](test/manual/TelemetryPulse/) (Python, C++, JavaScript/MJS/CJS, HTML, and CSS), a [TypeScript + JS/JSX workspace](test/manual/TypeScriptPulse/), and a [Java fixture](test/manual/JavaPulse/) for exploring cross-file behavior and F5 Java debugging.
 
 ### Check a mixed workspace
 

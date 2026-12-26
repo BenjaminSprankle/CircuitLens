@@ -2,16 +2,13 @@ const { spawn } = require("child_process");
 const path = require("path");
 const { discoverWorkspaceFiles, detectFileLanguage, isSafeWorkspaceRegularFile, CANONICAL_LANGUAGES } = require("./languageRouter");
 const { analyzeCppWorkspace } = require("./cppAnalyzer");
-const { analyzeJsWorkspace } = require("./jsAnalyzer");
+const { analyzeJsWorkspace, analyzeTsWorkspace, analyzeJsTsWorkspace } = require("./jsAnalyzer");
+const { analyzeJavaWorkspace } = require("./javaAnalyzer");
 const { analyzeWebWorkspace, inspectSingleWebFile } = require("./webAnalyzer");
 const { linkExplicitCrossLanguageBindings, linkPythonWebResourceRefs, linkHtmlScriptRefs } = require("./crossLangBindings");
-
-function formatLanguageLabel(lang) {
-  if (lang === "python") return "Python";
-  if (lang === "cpp") return "C++";
-  if (lang === "javascript") return "JavaScript";
-  return String(lang || "").toUpperCase();
-}
+const { ProviderRuntime } = require("./providerRuntime");
+const { enrichPythonGraphWithProvider } = require("./pythonProviderEnricher");
+const { formatLanguageLabel } = require("./languageAdapters");
 
 const MAX_ANALYZER_STREAM_BYTES = 512 * 1024 * 1024;
 const ANALYZER_TIMEOUT_MS = 180000;
@@ -320,7 +317,8 @@ function applySingleDiscoveryMetadata(graph, discovery, maxFiles, options = {}) 
 function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFiles, options = {}) {
   const pyGraph = graphsBySlot.python ? tagGraphLanguage(graphsBySlot.python, "python") : null;
   const cppGraph = graphsBySlot.cpp ? tagGraphLanguage(graphsBySlot.cpp, "cpp") : null;
-  const jsGraph = graphsBySlot.javascript ? tagGraphLanguage(graphsBySlot.javascript, "javascript") : null;
+  const jsGraph = graphsBySlot.jsts || (graphsBySlot.javascript ? tagGraphLanguage(graphsBySlot.javascript, "javascript") : null);
+  const javaGraph = graphsBySlot.java ? tagGraphLanguage(graphsBySlot.java, "java") : null;
   const webGraph = graphsBySlot.web || null;
 
   const extraEdges = [];
@@ -337,7 +335,7 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
     extraEdges.push(...(scriptLinked.extraEdges || []));
   }
 
-  const activeGraphs = [pyGraph, cppGraph, jsGraph, webGraph].filter(Boolean);
+  const activeGraphs = [pyGraph, cppGraph, jsGraph, javaGraph, webGraph].filter(Boolean);
   if (activeGraphs.length === 1) {
     return applySingleDiscoveryMetadata(activeGraphs[0], discovery, maxFiles, {
       partialFailure: Boolean(options.partialFailure),
@@ -401,11 +399,13 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
 
   const pyCaps = pyGraph?.caps || {};
   const jsCaps = jsGraph?.caps || {};
+  const javaCaps = javaGraph?.caps || {};
   const webCaps = webGraph?.caps || {};
   const defsTruncated = activeGraphs.some((g) => Boolean(g.hierarchy && g.hierarchy.defsTruncated));
   const defsTruncatedFiles = Array.from(new Set([
     ...(Array.isArray(pyCaps.defsTruncatedFiles) ? pyCaps.defsTruncatedFiles : []),
     ...(Array.isArray(jsCaps.defsTruncatedFiles) ? jsCaps.defsTruncatedFiles : []),
+    ...(Array.isArray(javaCaps.defsTruncatedFiles) ? javaCaps.defsTruncatedFiles : []),
     ...(Array.isArray(webCaps.defsTruncatedFiles) ? webCaps.defsTruncatedFiles : []),
   ])).sort();
   const mergedCaps = {
@@ -419,26 +419,32 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
     defsTruncated,
     defsTruncatedFiles,
     jsTokensCappedFiles: jsCaps.jsTokensCappedFiles || [],
+    javaTokensCappedFiles: javaCaps.javaTokensCappedFiles || [],
     htmlElementsCappedFiles: webCaps.htmlElementsCappedFiles || [],
     cssRulesCappedFiles: webCaps.cssRulesCappedFiles || [],
     webEdgesCappedFiles: webCaps.webEdgesCappedFiles || [],
     webPropagationCappedFiles: webCaps.webPropagationCappedFiles || [],
     oversizedFiles: [
       ...(Array.isArray(jsCaps.oversizedFiles) ? jsCaps.oversizedFiles : []),
+      ...(Array.isArray(javaCaps.oversizedFiles) ? javaCaps.oversizedFiles : []),
       ...(Array.isArray(webCaps.oversizedFiles) ? webCaps.oversizedFiles : []),
     ],
   };
 
   const pySummary = pyGraph?.summary || {};
   return {
-    schemaVersion: "1.4.0",
+    schemaVersion: "1.5.0",
     analysisMode: "mixed",
     analysisProfile: isScalable ? "scalable-summary" : "full",
     scalableReason: pyGraph?.scalableReason,
     executedTargetCode: false,
     languages,
+    pyStatus: pyGraph ? pyGraph.pyStatus || null : null,
     cppStatus: cppGraph ? cppGraph.cppStatus || null : null,
     jsStatus: jsGraph ? jsGraph.jsStatus || null : null,
+    tsStatus: jsGraph ? jsGraph.tsStatus || null : null,
+    javaStatus: javaGraph ? javaGraph.javaStatus || null : null,
+    webStatus: webGraph ? webGraph.webStatus || null : null,
     providerNotices,
     workspaceRoot: path.resolve(workspaceRoot),
     truncated,
@@ -479,6 +485,28 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
   };
 }
 
+async function runPythonAnalyzedAndEnriched(workspaceRoot, pyOpts, runtime) {
+  const pyGraph = tagGraphLanguage(await runPythonWorkspaceAnalyzer(workspaceRoot, pyOpts), "python");
+  if (runtime && pyOpts.vscode?.commands?.executeCommand && !pyOpts.skipPythonProviderEnrich) {
+    await enrichPythonGraphWithProvider(pyGraph, workspaceRoot, { ...pyOpts, providerRuntime: runtime });
+  }
+  return pyGraph;
+}
+
+function applyProviderGatingMetadata(graph, gatingInfo) {
+  if (!graph || !gatingInfo) return graph;
+  graph.disabledLanguages = gatingInfo.disabledLanguages;
+  graph.providerReadiness = gatingInfo.providerReadiness;
+  if (gatingInfo.discoveredLanguages) {
+    graph.discoveredLanguages = gatingInfo.discoveredLanguages;
+  }
+  if (gatingInfo.disabledNotices.length > 0) {
+    const existing = Array.isArray(graph.providerNotices) ? graph.providerNotices : [];
+    graph.providerNotices = [...gatingInfo.disabledNotices, ...existing];
+  }
+  return graph;
+}
+
 /**
  * Route workspace analysis to Python AST, VS Code C++ provider, offline HTML/CSS analyzers,
  * or any present combination unified into one shared graph.
@@ -490,6 +518,11 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
 async function analyzeWorkspace(workspaceRoot, options = {}) {
   const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles > 0 ? options.maxFiles : 250;
   const shouldCancel = typeof options.shouldCancel === "function" ? options.shouldCancel : () => false;
+  const runtime =
+    options.providerRuntime ||
+    (options.vscode ? new ProviderRuntime({ vscode: options.vscode }) : null);
+  const analysisOpts = runtime ? { ...options, providerRuntime: runtime } : options;
+
   const discovery = discoverWorkspaceFiles(workspaceRoot, {
     maxFiles,
     vscode: options.vscode || null,
@@ -503,26 +536,116 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
     throw new Error("Scan cancelled");
   }
 
+  let gatingInfo = null;
+  if (runtime && runtime.isStrictReadinessEnabled(analysisOpts) && discovery.languages.length > 0) {
+    const originalDiscovered = discovery.languages.slice();
+    const readiness = await runtime.evaluateAllDiscoveredLanguages(discovery, workspaceRoot, analysisOpts);
+    const activeSet = new Set(readiness.activeLanguages);
+    const disabledSet = new Set(readiness.disabledLanguages.map((d) => d.language));
+
+    if (!activeSet.has("python")) {
+      discovery.pythonFiles = [];
+      discovery.totalPython = 0;
+    }
+    if (!activeSet.has("cpp")) {
+      discovery.cppFiles = [];
+      discovery.totalCpp = 0;
+    }
+    if (!activeSet.has("javascript")) {
+      discovery.javascriptFiles = [];
+      discovery.totalJavascript = 0;
+    }
+    if (!activeSet.has("typescript")) {
+      discovery.typescriptFiles = [];
+      discovery.totalTypescript = 0;
+    }
+    if (!activeSet.has("java")) {
+      discovery.javaFiles = [];
+      discovery.totalJava = 0;
+    }
+    if (!activeSet.has("html")) {
+      discovery.htmlFiles = [];
+      discovery.totalHtml = 0;
+    }
+    if (!activeSet.has("css")) {
+      discovery.cssFiles = [];
+      discovery.totalCss = 0;
+    }
+
+    discovery.languages = readiness.activeLanguages.slice();
+    discovery.bothLanguagesPresent = discovery.languages.length > 1;
+    if (discovery.languages.length > 1) {
+      discovery.mode = "mixed";
+      discovery.selectedLanguage = "mixed";
+    } else if (discovery.languages.length === 1) {
+      discovery.mode = discovery.languages[0];
+      discovery.selectedLanguage = discovery.languages[0];
+    } else {
+      discovery.mode = "providers-unavailable";
+      discovery.selectedLanguage = null;
+    }
+    if (Array.isArray(discovery.omittedFiles)) {
+      discovery.omittedFiles = discovery.omittedFiles.filter((o) => activeSet.has(o.language));
+    }
+    if (discovery.omittedByLanguage) {
+      for (const dl of disabledSet) delete discovery.omittedByLanguage[dl];
+    }
+    discovery.totalDiscoveredFiles =
+      (activeSet.has("python") ? discovery.totalPython : 0) +
+      (activeSet.has("cpp") ? discovery.totalCpp : 0) +
+      (activeSet.has("javascript") ? discovery.totalJavascript : 0) +
+      (activeSet.has("typescript") ? discovery.totalTypescript : 0) +
+      (activeSet.has("java") ? discovery.totalJava : 0) +
+      (activeSet.has("html") ? discovery.totalHtml : 0) +
+      (activeSet.has("css") ? discovery.totalCss : 0);
+    discovery.truncated =
+      (activeSet.has("python") && discovery.totalPython > discovery.pythonFiles.length) ||
+      (activeSet.has("cpp") && discovery.totalCpp > discovery.cppFiles.length) ||
+      (activeSet.has("javascript") && discovery.totalJavascript > discovery.javascriptFiles.length) ||
+      (activeSet.has("typescript") && discovery.totalTypescript > discovery.typescriptFiles.length) ||
+      (activeSet.has("java") && discovery.totalJava > discovery.javaFiles.length) ||
+      (activeSet.has("html") && discovery.totalHtml > discovery.htmlFiles.length) ||
+      (activeSet.has("css") && discovery.totalCss > discovery.cssFiles.length);
+
+    const disabledNotices = readiness.disabledLanguages.map((d) => ({
+      level: "warning",
+      language: d.language,
+      state: d.state,
+      message: d.message,
+      canRetry: Boolean(d.canRetry),
+      shouldAutoRetry: Boolean(d.shouldAutoRetry),
+    }));
+
+    gatingInfo = {
+      discoveredLanguages: originalDiscovered,
+      disabledLanguages: readiness.disabledLanguages,
+      providerReadiness: readiness.results,
+      disabledNotices,
+    };
+  }
+
   if (discovery.mode === "mixed") {
     const tasks = [];
     const needPy = discovery.languages.includes("python");
     const needCpp = discovery.languages.includes("cpp");
     const needJs = discovery.languages.includes("javascript");
+    const needTs = discovery.languages.includes("typescript");
+    const needJava = discovery.languages.includes("java");
     const needWeb = discovery.languages.includes("html") || discovery.languages.includes("css");
 
     if (needPy) {
       const pyOpts = {
-        ...options,
+        ...analysisOpts,
         maxFiles: discovery.pyMaxFiles || maxFiles,
       };
       tasks.push({
         slot: "python",
-        promise: runPythonWorkspaceAnalyzer(workspaceRoot, pyOpts),
+        promise: runPythonAnalyzedAndEnriched(workspaceRoot, pyOpts, runtime),
       });
     }
     if (needCpp) {
       const cppOpts = {
-        ...options,
+        ...analysisOpts,
         maxFiles: discovery.cppMaxFiles || maxFiles,
         truncated: discovery.totalCpp > (discovery.cppMaxFiles || maxFiles),
         totalDiscoveredFiles: discovery.totalCpp,
@@ -532,16 +655,42 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
         promise: analyzeCppWorkspace(workspaceRoot, discovery.cppFiles, cppOpts),
       });
     }
-    if (needJs) {
-      const jsOpts = {
-        ...options,
-        maxFiles: discovery.jsMaxFiles || maxFiles,
-        truncated: (discovery.totalJavascript || 0) > (discovery.jsMaxFiles || maxFiles),
-        totalDiscoveredFiles: discovery.totalJavascript || discovery.javascriptFiles.length,
+    if (needJs || needTs) {
+      const jsBudget = needJs ? (discovery.jsMaxFiles || maxFiles) : 0;
+      const tsBudget = needTs ? (discovery.tsMaxFiles || maxFiles) : 0;
+      const totalJsTs = (needJs ? discovery.totalJavascript || discovery.javascriptFiles.length : 0) +
+        (needTs ? discovery.totalTypescript || discovery.typescriptFiles.length : 0);
+      const jsTsTruncated =
+        (needJs && (discovery.totalJavascript || 0) > (discovery.jsMaxFiles || maxFiles)) ||
+        (needTs && (discovery.totalTypescript || 0) > (discovery.tsMaxFiles || maxFiles));
+      const jsTsOpts = {
+        ...analysisOpts,
+        maxFiles: jsBudget + tsBudget || maxFiles,
+        truncated: jsTsTruncated,
+        totalDiscoveredFiles: totalJsTs,
       };
       tasks.push({
-        slot: "javascript",
-        promise: analyzeJsWorkspace(workspaceRoot, discovery.javascriptFiles, jsOpts),
+        slot: "jsts",
+        promise: analyzeJsTsWorkspace(
+          workspaceRoot,
+          {
+            jsFiles: needJs ? discovery.javascriptFiles : [],
+            tsFiles: needTs ? discovery.typescriptFiles : [],
+          },
+          jsTsOpts
+        ),
+      });
+    }
+    if (needJava) {
+      const javaOpts = {
+        ...analysisOpts,
+        maxFiles: discovery.javaMaxFiles || maxFiles,
+        truncated: discovery.totalJava > (discovery.javaMaxFiles || maxFiles),
+        totalDiscoveredFiles: discovery.totalJava,
+      };
+      tasks.push({
+        slot: "java",
+        promise: analyzeJavaWorkspace(workspaceRoot, discovery.javaFiles, javaOpts),
       });
     }
     if (needWeb) {
@@ -553,7 +702,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       tasks.push({
         slot: "web",
         promise: analyzeWebWorkspace(workspaceRoot, discovery.htmlFiles, discovery.cssFiles, {
-          ...options,
+          ...analysisOpts,
           maxFiles: webBudget,
           truncated: webTruncated,
           totalDiscoveredFiles: webTotal,
@@ -583,7 +732,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       } else {
         if (!firstError) firstError = res.reason;
         const reasonMsg = res.reason instanceof Error ? res.reason.message : String(res.reason);
-        const langLabel = slot === "python" ? "Python" : slot === "cpp" ? "C++" : slot === "javascript" ? "JavaScript" : "Web (HTML/CSS)";
+        const langLabel = slot === "python" ? "Python" : slot === "cpp" ? "C++" : slot === "java" ? "Java" : slot === "jsts" || slot === "javascript" ? "JavaScript/TypeScript" : "Web (HTML/CSS)";
         const hint = slot === "python"
           ? `configure "circuitlens.pythonPath" or click Retry / Rescan.`
           : `click Retry / Rescan to try again.`;
@@ -607,11 +756,11 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
     if (failedNotices.length > 0) {
       merged.providerNotices = [...(merged.providerNotices || []), ...failedNotices];
     }
-    return merged;
+    return applyProviderGatingMetadata(merged, gatingInfo);
   }
 
   if (discovery.mode === "python") {
-    const pyGraph = tagGraphLanguage(await runPythonWorkspaceAnalyzer(workspaceRoot, options), "python");
+    const pyGraph = await runPythonAnalyzedAndEnriched(workspaceRoot, analysisOpts, runtime);
     pyGraph.unsupportedFilesCount = discovery.unsupportedCount || 0;
     if (discovery.bothLanguagesPresent) {
       pyGraph.otherLanguageAvailable = "cpp";
@@ -626,13 +775,13 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
         },
       ];
     }
-    return pyGraph;
+    return applyProviderGatingMetadata(pyGraph, gatingInfo);
   }
 
   if (discovery.mode === "cpp") {
     const cppGraph = tagGraphLanguage(
       await analyzeCppWorkspace(workspaceRoot, discovery.cppFiles, {
-        ...options,
+        ...analysisOpts,
         maxFiles,
         truncated: discovery.truncated,
         totalDiscoveredFiles: discovery.totalDiscoveredFiles,
@@ -660,13 +809,13 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
         canRetry: false,
       });
     }
-    return cppGraph;
+    return applyProviderGatingMetadata(cppGraph, gatingInfo);
   }
 
   if (discovery.mode === "javascript") {
     const jsGraph = tagGraphLanguage(
       await analyzeJsWorkspace(workspaceRoot, discovery.javascriptFiles, {
-        ...options,
+        ...analysisOpts,
         maxFiles,
         truncated: discovery.truncated,
         totalDiscoveredFiles: discovery.totalDiscoveredFiles,
@@ -688,12 +837,68 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
         },
       ];
     }
-    return jsGraph;
+    return applyProviderGatingMetadata(jsGraph, gatingInfo);
+  }
+
+  if (discovery.mode === "typescript") {
+    const tsGraph = tagGraphLanguage(
+      await analyzeTsWorkspace(workspaceRoot, discovery.typescriptFiles, {
+        ...analysisOpts,
+        maxFiles,
+        truncated: discovery.truncated,
+        totalDiscoveredFiles: discovery.totalDiscoveredFiles,
+      }),
+      "typescript"
+    );
+    applySingleDiscoveryMetadata(tsGraph, discovery, maxFiles);
+    if (discovery.bothLanguagesPresent) {
+      const other = (discovery.presentLanguages || []).find((l) => l !== "typescript");
+      tsGraph.otherLanguageAvailable = other || null;
+      tsGraph.providerNotices = [
+        ...(tsGraph.providerNotices || []),
+        {
+          level: "info",
+          language: "typescript",
+          state: "info",
+          message: "Other supported files also exist here (showing TypeScript map).",
+          canRetry: false,
+        },
+      ];
+    }
+    return applyProviderGatingMetadata(tsGraph, gatingInfo);
+  }
+
+  if (discovery.mode === "java") {
+    const javaGraph = tagGraphLanguage(
+      await analyzeJavaWorkspace(workspaceRoot, discovery.javaFiles, {
+        ...analysisOpts,
+        maxFiles,
+        truncated: discovery.truncated,
+        totalDiscoveredFiles: discovery.totalDiscoveredFiles,
+      }),
+      "java"
+    );
+    applySingleDiscoveryMetadata(javaGraph, discovery, maxFiles);
+    if (discovery.bothLanguagesPresent) {
+      const other = (discovery.presentLanguages || []).find((l) => l !== "java");
+      javaGraph.otherLanguageAvailable = other || null;
+      javaGraph.providerNotices = [
+        ...(javaGraph.providerNotices || []),
+        {
+          level: "info",
+          language: "java",
+          state: "info",
+          message: "Other supported files also exist here (showing Java map).",
+          canRetry: false,
+        },
+      ];
+    }
+    return applyProviderGatingMetadata(javaGraph, gatingInfo);
   }
 
   if (discovery.mode === "html" || discovery.mode === "css") {
     const webGraph = await analyzeWebWorkspace(workspaceRoot, discovery.htmlFiles, discovery.cssFiles, {
-      ...options,
+      ...analysisOpts,
       maxFiles,
       truncated: discovery.truncated,
       totalDiscoveredFiles: discovery.totalDiscoveredFiles,
@@ -710,13 +915,13 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
         omittedByLanguage: discovery.omittedByLanguage || null,
       };
     }
-    return webGraph;
+    return applyProviderGatingMetadata(webGraph, gatingInfo);
   }
 
-  // Unsupported or empty workspace: return honest empty graph without requiring Python
-  return {
-    schemaVersion: "1.4.0",
-    analysisMode: "unsupported",
+  // Unsupported, empty, or all-providers-disabled workspace: return honest empty graph without fallback
+  return applyProviderGatingMetadata({
+    schemaVersion: "1.5.0",
+    analysisMode: discovery.mode === "providers-unavailable" ? "providers-unavailable" : "unsupported",
     analysisProfile: "full",
     executedTargetCode: false,
     languages: [],
@@ -744,7 +949,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
     hierarchy: { definitions: [], entrySeeds: [], defsTruncated: false },
     diagnostics: [],
     dataFlow: { nodes: [], edges: [], stats: { nodeCount: 0, edgeCount: 0 } },
-  };
+  }, gatingInfo);
 }
 
 /**
@@ -763,15 +968,20 @@ async function inspectWorkspaceFile(workspaceRoot, relPath, options = {}) {
     return { error: `Refused to inspect unsafe or missing file: ${relPath}` };
   }
   const lang = detectFileLanguage(normRel, { hasCppContext: true });
+  if (options.disabledLanguages && (options.disabledLanguages instanceof Set ? options.disabledLanguages.has(lang) : Array.isArray(options.disabledLanguages) && options.disabledLanguages.includes(lang))) {
+    return { error: `${formatLanguageLabel(lang)} is disabled because no working language provider is active.` };
+  }
   if (lang === "html" || lang === "css") {
     if (options.expanded || options.forOmitted || options.maxHtmlElements || options.maxCssRules) {
       return inspectSingleWebFile(root, normRel, options);
     }
     return { fileId: normRel, detailLoaded: true };
   }
-  if (lang === "javascript") {
+  if (lang === "javascript" || lang === "typescript") {
     if (options.forOmitted || options.expanded) {
-      const jsGraph = await analyzeJsWorkspace(root, [normRel], options);
+      const jsGraph = lang === "typescript"
+        ? await analyzeTsWorkspace(root, [normRel], options)
+        : await analyzeJsWorkspace(root, [normRel], options);
       const targetFile = (jsGraph.files || []).find((f) => f.id === normRel) || null;
       if (!targetFile) return { error: `Could not read ${normRel}` };
       return {
@@ -780,6 +990,21 @@ async function inspectWorkspaceFile(workspaceRoot, relPath, options = {}) {
         file: targetFile,
         definitions: (jsGraph.hierarchy?.definitions || []).filter((d) => d.file === normRel),
         caps: jsGraph.caps,
+      };
+    }
+    return { fileId: normRel, detailLoaded: true };
+  }
+  if (lang === "java") {
+    if (options.forOmitted || options.expanded) {
+      const javaGraph = await analyzeJavaWorkspace(root, [normRel], options);
+      const targetFile = (javaGraph.files || []).find((f) => f.id === normRel) || null;
+      if (!targetFile) return { error: `Could not read ${normRel}` };
+      return {
+        fileId: normRel,
+        detailLoaded: true,
+        file: targetFile,
+        definitions: (javaGraph.hierarchy?.definitions || []).filter((d) => d.file === normRel),
+        caps: javaGraph.caps,
       };
     }
     return { fileId: normRel, detailLoaded: true };

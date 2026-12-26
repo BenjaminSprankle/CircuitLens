@@ -32,20 +32,22 @@ async function run() {
   const disposables = [];
   let manager = null;
   try {
-    const graph = await analyzeWorkspace(workspaceRoot, { extensionRoot, vscode });
+    const graph = await analyzeWorkspace(workspaceRoot, { extensionRoot, vscode, providerWaitMs: 6000 });
     report.languages = graph.languages || [];
     report.cppStatus = graph.cppStatus || null;
     report.fileCount = (graph.files || []).length;
     report.includeEdges = (graph.workspaceEdges || []).filter((e) => e.kind === "import").length;
     report.callEdges = (graph.workspaceEdges || []).filter((e) => e.kind === "call").length;
+    if (report.blockedByTrustForCpptools) {
+      assert.deepEqual(report.languages, []);
+      assert.equal(report.fileCount, 0);
+      assert.equal(report.callEdges, 0);
+      assert.ok((graph.disabledLanguages || []).some((d) => d.language === "cpp"));
+      return;
+    }
     assert.deepEqual(report.languages, ["cpp"]);
     assert.equal(report.fileCount, 3);
     assert.ok(report.includeEdges >= 2);
-    if (report.blockedByTrustForCpptools) {
-      assert.equal(graph.cppStatus.state, "unavailable");
-      assert.equal(graph.cppStatus.canRetry, true);
-      assert.equal(report.callEdges, 0);
-    }
 
     const nav = new NavigationState(graph);
     const patches = [];

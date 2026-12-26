@@ -279,7 +279,7 @@
     }
 
     if (callInfo.status === "external") {
-      const langTitle = opts.language === "javascript" ? "JavaScript" : opts.language === "cpp" ? "C++" : "Python";
+      const langTitle = opts.language === "typescript" ? "TypeScript" : opts.language === "javascript" ? "JavaScript" : opts.language === "java" ? "Java" : opts.language === "cpp" ? "C++" : "Python";
       const builtInLead = inText ? `Uses ${langTitle}'s built-in ${rawTgt} on ${inText}` : `Uses ${langTitle}'s built-in ${rawTgt}`;
       if (compact) {
         return outText ? `${builtInLead.toLowerCase()} for ${outText}` : builtInLead.toLowerCase();
@@ -842,7 +842,7 @@
         return `This part appears to turn ${params[0]} into ${outcomeNoun}${usingPart}${asyncNote}.`;
       }
 
-      const langTitle = file && file.language === "javascript" ? "JavaScript" : file && file.language === "cpp" ? "C++" : "Python";
+      const langTitle = file && file.language === "typescript" ? "TypeScript" : file && file.language === "javascript" ? "JavaScript" : file && file.language === "java" ? "Java" : file && file.language === "cpp" ? "C++" : "Python";
       const usedNames = Array.from(
         new Set(
           steps
@@ -1098,9 +1098,12 @@
     }
 
     if (level === "developer") {
-      const isJs = file && file.language === "javascript";
+      const isJs = file && (file.language === "javascript" || file.language === "typescript");
+      const isJava = file && file.language === "java";
       const paramSig = params.map((p) => (p.default ? `${p.name}=${p.default}` : p.name)).join(", ");
-      const sig = isJs
+      const sig = isJava
+        ? callable.signature || `${callable.qualname}(${paramSig})`
+        : isJs
         ? `${callable.isAsync ? "async " : ""}${callable.kind === "method" ? "" : "function "}${callable.qualname}(${paramSig})`
         : `${callable.isAsync ? "async def " : "def "}${callable.qualname}(${paramSig})${callable.returns ? ` -> ${callable.returns}` : ""}`;
       const resolvedCalls = callSites.filter((c) => c.status === "resolved");
@@ -1135,8 +1138,8 @@
           returnsList.length > 0
             ? `Returns: ${returnsList.map((r) => `${r.expr} (L${r.line})`).join("; ")}`
             : (callable.writesFields || []).length > 0
-            ? `Mutates ${(file && file.language === "javascript") ? "this" : "self"} fields: ${callable.writesFields.map((f) => `${(file && file.language === "javascript") ? "this" : "self"}.${f}`).join(", ")}`
-            : `Implicit ${(file && file.language === "javascript") ? "undefined" : "None"} return`,
+            ? `Mutates ${(file && (file.language === "javascript" || file.language === "typescript" || file.language === "java")) ? "this" : "self"} fields: ${callable.writesFields.map((f) => `${(file && (file.language === "javascript" || file.language === "typescript" || file.language === "java")) ? "this" : "self"}.${f}`).join(", ")}`
+            : `Implicit ${(file && (file.language === "javascript" || file.language === "typescript")) ? "undefined" : (file && file.language === "java") ? "void" : "None"} return`,
         collaboratorsSummary: [
           callers.length ? `Callers (${callers.length}): ${callers.slice(0, 4).map((c) => `${c.callerName} (${c.file}:${c.line})`).join(", ")}` : "Callers: none in scanned workspace",
           resolvedCalls.length ? `Calls: ${Array.from(new Set(resolvedCalls.map((c) => c.target))).slice(0, 5).join(", ")}` : "",
@@ -1171,7 +1174,7 @@
       purpose: `id=${callable.id} · kind=${callable.kind}${callable.isAsync ? " (async)" : ""} · range=${file.path}:${callable.line}-${callable.endLine}`,
       inputsSummary: `params=[${params.map((p) => `${p.name}${p.annotation ? `: ${p.annotation}` : ""}${p.default ? ` = ${p.default}` : ""}`).join(", ")}] · globals=[${(callable.readsGlobals || []).join(", ")}] · self.reads=[${(callable.readsFields || []).join(", ")}]`,
       numberedSteps,
-      outputsSummary: `returns=[${returnsList.map((r) => `L${r.line}:${r.expr}[${r.inBranch ? "possible" : "direct"}]`).join("; ") || ((file && file.language === "javascript") ? "implicit undefined" : "implicit None")}] · ${(file && file.language === "javascript") ? "this" : "self"}.writes=[${(callable.writesFields || []).join(", ")}]`,
+      outputsSummary: `returns=[${returnsList.map((r) => `L${r.line}:${r.expr}[${r.inBranch ? "possible" : "direct"}]`).join("; ") || ((file && (file.language === "javascript" || file.language === "typescript")) ? "implicit undefined" : (file && file.language === "java") ? "void" : "implicit None")}] · ${(file && (file.language === "javascript" || file.language === "typescript" || file.language === "java")) ? "this" : "self"}.writes=[${(callable.writesFields || []).join(", ")}]`,
       bindingsSummary,
       branchesSummary: branches.map((b) => `L${b.line}: if (${b.condition}) -> ${b.hasElse ? "2 branches (possible)" : "1 branch + fallthrough (possible)"}`),
       limitsSummary: `unresolved=${limits.unresolvedCount || 0}, dynamic=${limits.dynamicCount || 0}, ops=${(callable.steps || []).length}/${limits.totalTopOps || (callable.steps || []).length}${limits.stepsTruncated ? " (truncated)" : ""}`,

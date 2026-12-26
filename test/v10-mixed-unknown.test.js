@@ -852,8 +852,28 @@ test("extension.js scans mixed Python + C++ regardless of active .cpp/.py tab an
       ViewColumn: { One: 1, Beside: 2 },
       StatusBarAlignment: { Right: 2 },
       DiagnosticSeverity: { Error: 0, Warning: 1 },
+      extensions: {
+        getExtension: (id) =>
+          id === "ms-vscode.cpptools" || id === "ms-python.vscode-pylance"
+            ? { id, isActive: true, packageJSON: { main: "./dist/index.js" } }
+            : fakeProvider.extensions.getExtension(id),
+      },
       commands: {
         ...fakeProvider.commands,
+        executeCommand: async (cmd, arg1, arg2) => {
+          if (cmd === "vscode.executeDocumentSymbolProvider" && arg1?.fsPath && arg1.fsPath.endsWith("app.py")) {
+            return [
+              {
+                name: "run_step",
+                kind: 11,
+                range: { start: { line: 0, character: 0 }, end: { line: 1, character: 25 } },
+                selectionRange: { start: { line: 0, character: 4 }, end: { line: 0, character: 12 } },
+                children: [],
+              },
+            ];
+          }
+          return fakeProvider.commands.executeCommand(cmd, arg1, arg2);
+        },
         registerCommand: (id, fn) => { commands[id] = fn; return { dispose() {} }; },
       },
       workspace: {

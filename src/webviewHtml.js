@@ -152,6 +152,8 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
           <button type="button" class="lang-filter-btn" data-lang-filter="python" aria-pressed="false">Python</button>
           <button type="button" class="lang-filter-btn" data-lang-filter="cpp" aria-pressed="false">C++</button>
           <button type="button" class="lang-filter-btn" data-lang-filter="javascript" aria-pressed="false">JS</button>
+          <button type="button" class="lang-filter-btn" data-lang-filter="typescript" aria-pressed="false">TS</button>
+          <button type="button" class="lang-filter-btn" data-lang-filter="java" aria-pressed="false">Java</button>
           <button type="button" class="lang-filter-btn" data-lang-filter="html" aria-pressed="false">HTML</button>
           <button type="button" class="lang-filter-btn" data-lang-filter="css" aria-pressed="false">CSS</button>
         </div>

@@ -10,7 +10,7 @@ const TEST_RUNNER = path.join(__dirname, "cpp-index.js");
 function runCodeHost(workspaceDir, userDataDir) {
   return new Promise((resolve, reject) => {
     const extDir = path.join(os.homedir(), ".vscode", "extensions");
-    const args = ["--new-window", "--wait", `--user-data-dir=${userDataDir}`, `--extensions-dir=${extDir}`, `--extensionDevelopmentPath=${EXTENSION_ROOT}`, `--extensionTestsPath=${TEST_RUNNER}`, workspaceDir];
+    const args = ["--new-window", "--wait", "--disable-workspace-trust", `--user-data-dir=${userDataDir}`, `--extensions-dir=${extDir}`, `--extensionDevelopmentPath=${EXTENSION_ROOT}`, `--extensionTestsPath=${TEST_RUNNER}`, workspaceDir];
     const child = spawn("code", args, { cwd: EXTENSION_ROOT, shell: true, windowsHide: false, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     const timer = setTimeout(() => { try { child.kill(); } catch (_) {} reject(new Error(`Timed out\n${stdout}\n${stderr}`)); }, 45000);

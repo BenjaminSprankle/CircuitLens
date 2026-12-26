@@ -2,10 +2,17 @@ const fs = require("fs");
 const path = require("path");
 
 const CPP_EXPLICIT_EXTS = new Set([".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"]);
-const JS_EXTS = new Set([".js", ".mjs", ".cjs"]);
+const JS_EXTS = new Set([".js", ".mjs", ".cjs", ".jsx"]);
+const TS_EXTS = new Set([".ts", ".mts", ".cts", ".tsx"]);
+const JAVA_EXTS = new Set([".java"]);
 const HTML_EXTS = new Set([".htm", ".html"]);
 const CSS_EXTS = new Set([".css"]);
-const CANONICAL_LANGUAGES = ["python", "cpp", "javascript", "html", "css"];
+const CANONICAL_LANGUAGES = ["python", "cpp", "javascript", "typescript", "java", "html", "css"];
+const TYPE_DECL_RE = /\.d\.(?:ts|mts|cts)$/i;
+
+function isTypeDeclarationFile(filePath) {
+  return TYPE_DECL_RE.test(String(filePath || ""));
+}
 const IGNORED_DIRS = new Set([
   ".git", ".hg", ".svn", ".venv", "venv", "env", ".env", "__pycache__", "node_modules",
   ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "dist", "build", "out",
@@ -69,7 +76,9 @@ function detectFileLanguage(filePath, options = {}) {
   const ext = path.extname(String(filePath || "")).toLowerCase();
   const langId = options.languageId || "";
   if (ext === ".py" || langId === "python") return "python";
-  if (JS_EXTS.has(ext) || langId === "javascript") return "javascript";
+  if (JAVA_EXTS.has(ext) || langId === "java") return "java";
+  if (TS_EXTS.has(ext) || langId === "typescript" || langId === "typescriptreact") return "typescript";
+  if (JS_EXTS.has(ext) || langId === "javascript" || langId === "javascriptreact") return "javascript";
   if (HTML_EXTS.has(ext) || langId === "html") return "html";
   if (CSS_EXTS.has(ext) || langId === "css") return "css";
   if (CPP_EXPLICIT_EXTS.has(ext)) return "cpp";
@@ -107,7 +116,7 @@ function isSafeWorkspaceRegularFile(root, relPosix) {
 }
 
 function allocateLanguageBudgets(totalsByLang, activeLangs, maxFiles, activeLang) {
-  const budgets = { python: 0, cpp: 0, javascript: 0, html: 0, css: 0 };
+  const budgets = { python: 0, cpp: 0, javascript: 0, typescript: 0, java: 0, html: 0, css: 0 };
   if (activeLangs.length === 0) return budgets;
   const totalAll = activeLangs.reduce((sum, l) => sum + (totalsByLang[l] || 0), 0);
   if (totalAll <= maxFiles) {
@@ -176,12 +185,16 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
   const explicitCppSample = [];
   const dotHSample = [];
   const jsSample = [];
+  const tsSample = [];
+  const javaSample = [];
   const htmlSample = [];
   const cssSample = [];
   let totalPython = 0;
   let totalExplicitCpp = 0;
   let totalDotH = 0;
   let totalJavascript = 0;
+  let totalTypescript = 0;
+  let totalJava = 0;
   let totalHtml = 0;
   let totalCss = 0;
   let unsupportedCount = 0;
@@ -196,16 +209,22 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
       pythonFiles: [],
       cppFiles: [],
       javascriptFiles: [],
+      typescriptFiles: [],
+      javaFiles: [],
       htmlFiles: [],
       cssFiles: [],
       pyMaxFiles: 0,
       cppMaxFiles: 0,
       jsMaxFiles: 0,
+      tsMaxFiles: 0,
+      javaMaxFiles: 0,
       htmlMaxFiles: 0,
       cssMaxFiles: 0,
       totalPython: 0,
       totalCpp: 0,
       totalJavascript: 0,
+      totalTypescript: 0,
+      totalJava: 0,
       totalHtml: 0,
       totalCss: 0,
       hasCppContext: false,
@@ -240,9 +259,15 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
       } else if (ext === ".h") {
         totalDotH += 1;
         if (dotHSample.length < sampleCap) dotHSample.push(rel);
+      } else if (TS_EXTS.has(ext)) {
+        totalTypescript += 1;
+        if (tsSample.length < sampleCap) tsSample.push(rel);
       } else if (JS_EXTS.has(ext)) {
         totalJavascript += 1;
         if (jsSample.length < sampleCap) jsSample.push(rel);
+      } else if (JAVA_EXTS.has(ext)) {
+        totalJava += 1;
+        if (javaSample.length < sampleCap) javaSample.push(rel);
       } else if (HTML_EXTS.has(ext)) {
         totalHtml += 1;
         if (htmlSample.length < sampleCap) htmlSample.push(rel);
@@ -275,6 +300,8 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
     ? explicitCppSample.concat(dotHSample).sort()
     : explicitCppSample.slice().sort();
   let jsAll = jsSample.slice().sort();
+  let tsAll = tsSample.slice().sort();
+  let javaAll = javaSample.slice().sort();
   let htmlAll = htmlSample.slice().sort();
   let cssAll = cssSample.slice().sort();
 
@@ -289,6 +316,8 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
     python: totalPython > 0,
     cpp: totalCpp > 0 || activeLang === "cpp",
     javascript: totalJavascript > 0 || activeLang === "javascript",
+    typescript: totalTypescript > 0 || activeLang === "typescript",
+    java: totalJava > 0 || activeLang === "java",
     html: totalHtml > 0 || activeLang === "html",
     css: totalCss > 0 || activeLang === "css",
   };
@@ -323,6 +352,10 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
       cppAll = [activeRel, ...cppAll.filter((f) => f !== activeRel)];
     } else if (activeDetected === "javascript" && languages.includes("javascript")) {
       jsAll = [activeRel, ...jsAll.filter((f) => f !== activeRel)];
+    } else if (activeDetected === "typescript" && languages.includes("typescript")) {
+      tsAll = [activeRel, ...tsAll.filter((f) => f !== activeRel)];
+    } else if (activeDetected === "java" && languages.includes("java")) {
+      javaAll = [activeRel, ...javaAll.filter((f) => f !== activeRel)];
     } else if (activeDetected === "html" && languages.includes("html")) {
       htmlAll = [activeRel, ...htmlAll.filter((f) => f !== activeRel)];
     } else if (activeDetected === "css" && languages.includes("css")) {
@@ -334,6 +367,8 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
     python: totalPython,
     cpp: Math.max(totalCpp, cppAll.length),
     javascript: Math.max(totalJavascript, jsAll.length),
+    typescript: Math.max(totalTypescript, tsAll.length),
+    java: Math.max(totalJava, javaAll.length),
     html: Math.max(totalHtml, htmlAll.length),
     css: Math.max(totalCss, cssAll.length),
   };
@@ -342,6 +377,8 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
   const pySelected = languages.includes("python") ? pySample.slice(0, budgets.python) : [];
   const cppSelected = languages.includes("cpp") ? cppAll.slice(0, budgets.cpp) : [];
   const jsSelected = languages.includes("javascript") ? jsAll.slice(0, budgets.javascript) : [];
+  const tsSelected = languages.includes("typescript") ? tsAll.slice(0, budgets.typescript) : [];
+  const javaSelected = languages.includes("java") ? javaAll.slice(0, budgets.java) : [];
   const htmlSelected = languages.includes("html") ? htmlAll.slice(0, budgets.html) : [];
   const cssSelected = languages.includes("css") ? cssAll.slice(0, budgets.css) : [];
 
@@ -349,6 +386,8 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
     python: totalPython,
     cpp: Math.max(totalCpp, cppSelected.length),
     javascript: Math.max(totalJavascript, jsSelected.length),
+    typescript: Math.max(totalTypescript, tsSelected.length),
+    java: Math.max(totalJava, javaSelected.length),
     html: Math.max(totalHtml, htmlSelected.length),
     css: Math.max(totalCss, cssSelected.length),
   };
@@ -369,6 +408,12 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
     if (languages.includes("javascript") && jsAll.length > jsSelected.length) {
       for (const p of jsAll.slice(jsSelected.length)) candidates.push({ path: p, language: "javascript" });
     }
+    if (languages.includes("typescript") && tsAll.length > tsSelected.length) {
+      for (const p of tsAll.slice(tsSelected.length)) candidates.push({ path: p, language: "typescript" });
+    }
+    if (languages.includes("java") && javaAll.length > javaSelected.length) {
+      for (const p of javaAll.slice(javaSelected.length)) candidates.push({ path: p, language: "java" });
+    }
     if (languages.includes("html") && htmlAll.length > htmlSelected.length) {
       for (const p of htmlAll.slice(htmlSelected.length)) candidates.push({ path: p, language: "html" });
     }
@@ -382,6 +427,8 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
       python: pySelected.length,
       cpp: cppSelected.length,
       javascript: jsSelected.length,
+      typescript: tsSelected.length,
+      java: javaSelected.length,
       html: htmlSelected.length,
       css: cssSelected.length,
     };
@@ -401,16 +448,22 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
     pythonFiles: pySelected,
     cppFiles: cppSelected,
     javascriptFiles: jsSelected,
+    typescriptFiles: tsSelected,
+    javaFiles: javaSelected,
     htmlFiles: htmlSelected,
     cssFiles: cssSelected,
     pyMaxFiles: budgets.python,
     cppMaxFiles: budgets.cpp,
     jsMaxFiles: budgets.javascript,
+    tsMaxFiles: budgets.typescript,
+    javaMaxFiles: budgets.java,
     htmlMaxFiles: budgets.html,
     cssMaxFiles: budgets.css,
     totalPython,
     totalCpp: effTotals.cpp,
     totalJavascript: effTotals.javascript,
+    totalTypescript: effTotals.typescript,
+    totalJava: effTotals.java,
     totalHtml: effTotals.html,
     totalCss: effTotals.css,
     hasCppContext,
@@ -425,6 +478,8 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
 module.exports = {
   CPP_EXPLICIT_EXTS,
   JS_EXTS,
+  TS_EXTS,
+  JAVA_EXTS,
   HTML_EXTS,
   CSS_EXTS,
   CANONICAL_LANGUAGES,
@@ -432,6 +487,7 @@ module.exports = {
   detectFileLanguage,
   discoverWorkspaceFiles,
   isSafeWorkspaceRegularFile,
+  isTypeDeclarationFile,
   toPosixRel,
   uriToFsPath,
 };

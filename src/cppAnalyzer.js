@@ -323,6 +323,25 @@ const makePos = (vscode, l, c) => (vscode?.Position ? new vscode.Position(l, c) 
 const makeUri = (vscode, fsPath) => (vscode?.Uri?.file ? vscode.Uri.file(fsPath) : { scheme: "file", fsPath, path: fsPath.replace(/\\/g, "/") });
 
 async function safeExec(vscode, command, ...args) {
+  const optArg = args.length > 0 && args[args.length - 1] && args[args.length - 1].__providerRuntime
+    ? args.pop()
+    : null;
+  const runtime = optArg ? optArg.__providerRuntime : null;
+  const skipCache = Boolean(optArg && optArg.skipCache);
+  if (runtime) {
+    if (command === "vscode.executeDocumentSymbolProvider" && args[0]) {
+      return runtime.getDocumentSymbols(uriToFsPath(args[0]), { uri: args[0], skipCache });
+    }
+    if (command === "vscode.executeDefinitionProvider" && args[0] && args[1]) {
+      return runtime.getDefinitionLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
+    }
+    if (command === "vscode.prepareCallHierarchy" && args[0] && args[1]) {
+      return runtime.prepareCallHierarchy(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0] });
+    }
+    if (command === "vscode.provideOutgoingCalls" && args[0]) {
+      return runtime.provideOutgoingCalls(args[0]);
+    }
+  }
   if (!vscode?.commands?.executeCommand) return { ok: false, result: null };
   try {
     return { ok: true, result: await vscode.commands.executeCommand(command, ...args) };
@@ -333,6 +352,98 @@ async function safeExec(vscode, command, ...args) {
 
 function normalizeParamSig(sig) {
   return String(sig || "").replace(/\s+/g, " ").replace(/\s*([(),*&<>])\s*/g, "$1").trim();
+}
+
+const CPP_TYPE_KEYWORDS = new Set([
+  "void", "bool", "char", "wchar_t", "char8_t", "char16_t", "char32_t",
+  "short", "int", "long", "float", "double", "signed", "unsigned", "auto",
+  "const", "volatile", "restrict", "struct", "class", "enum", "union", "typename",
+  "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t",
+  "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+]);
+
+function stripSingleParamName(rawParam) {
+  let p = String(rawParam || "").replace(/\s+/g, " ").trim();
+  if (!p || p === "...") return p;
+  // Remove top-level default value `= ...`
+  let angle = 0;
+  let paren = 0;
+  for (let i = 0; i < p.length; i += 1) {
+    const c = p[i];
+    if (c === "<") angle += 1;
+    else if (c === ">" && angle > 0) angle -= 1;
+    else if (c === "(") paren += 1;
+    else if (c === ")" && paren > 0) paren -= 1;
+    else if (c === "=" && angle === 0 && paren === 0) {
+      p = p.slice(0, i).trim();
+      break;
+    }
+  }
+  // Function pointer param like `int (*cb)(double)` -> strip inner identifier name `cb`
+  if (/\(\s*\*\s*[A-Za-z_][A-Za-z0-9_]*\s*\)/.test(p)) {
+    return p.replace(/\(\s*\*\s*[A-Za-z_][A-Za-z0-9_]*\s*\)/, "(*)").replace(/\s*([(),*&<>])\s*/g, "$1");
+  }
+  // Trailing array brackets `int arr[4]` -> `int[4]`
+  const arrMatch = p.match(/^(.*?)(\s+[A-Za-z_][A-Za-z0-9_]*)(\s*\[[^\]]*\])$/);
+  if (arrMatch) {
+    const before = arrMatch[1].trim();
+    const ident = arrMatch[2].trim();
+    if (before && !CPP_TYPE_KEYWORDS.has(ident)) {
+      return `${before}${arrMatch[3]}`.replace(/\s*([(),*&<>])\s*/g, "$1");
+    }
+  }
+  // Trailing identifier after whitespace or */&/>
+  const m = p.match(/^(.*?(?:\s|\*|&|>))\s*([A-Za-z_][A-Za-z0-9_]*)$/);
+  if (m) {
+    const head = m[1].trim();
+    const tail = m[2].trim();
+    if (head && !CPP_TYPE_KEYWORDS.has(tail) && !head.endsWith("::")) {
+      return head.replace(/\s*([(),*&<>])\s*/g, "$1");
+    }
+  }
+  return p.replace(/\s*([(),*&<>])\s*/g, "$1");
+}
+
+function normalizeCppParamTypes(sig) {
+  const s = String(sig || "").trim();
+  const openIdx = s.indexOf("(");
+  if (openIdx === -1) return normalizeParamSig(s);
+  let depth = 0;
+  let closeIdx = -1;
+  for (let i = openIdx; i < s.length; i += 1) {
+    if (s[i] === "(") depth += 1;
+    else if (s[i] === ")" && --depth === 0) {
+      closeIdx = i;
+      break;
+    }
+  }
+  if (closeIdx === -1) return normalizeParamSig(s);
+  const inner = s.slice(openIdx + 1, closeIdx).trim();
+  const qualTail = s.slice(closeIdx + 1).replace(/\s+/g, " ").trim();
+  if (!inner || inner === "void") {
+    return qualTail ? `() ${qualTail}` : "()";
+  }
+  const params = [];
+  let start = 0;
+  let pDepth = 0;
+  let aDepth = 0;
+  let bDepth = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const c = inner[i];
+    if (c === "(") pDepth += 1;
+    else if (c === ")" && pDepth > 0) pDepth -= 1;
+    else if (c === "<") aDepth += 1;
+    else if (c === ">" && aDepth > 0 && inner[i - 1] !== "-") aDepth -= 1;
+    else if (c === "[") bDepth += 1;
+    else if (c === "]" && bDepth > 0) bDepth -= 1;
+    else if (c === "," && pDepth === 0 && aDepth === 0 && bDepth === 0) {
+      params.push(stripSingleParamName(inner.slice(start, i)));
+      start = i + 1;
+    }
+  }
+  params.push(stripSingleParamName(inner.slice(start)));
+  const normInner = `(${params.join(",")})`;
+  return qualTail ? `${normInner} ${qualTail}` : normInner;
 }
 
 function matchCallItemToDef(item, targetFile, defsByFile) {
@@ -353,14 +464,18 @@ function matchCallItemToDef(item, targetFile, defsByFile) {
   if (nameMatches.length === 1) return { status: "unique", def: nameMatches[0] };
   if (nameMatches.length > 1 && itemParams) {
     const normP = normalizeParamSig(itemParams);
-    const sigMatches = nameMatches.filter((d) => normalizeParamSig(d.paramsKey) === normP);
-    if (sigMatches.length === 1) return { status: "unique", def: sigMatches[0] };
-    if (sigMatches.length > 1) return { status: "ambiguous" };
+    const exactMatches = nameMatches.filter((d) => normalizeParamSig(d.paramsKey) === normP);
+    if (exactMatches.length === 1) return { status: "unique", def: exactMatches[0] };
+    if (exactMatches.length > 1) return { status: "ambiguous" };
+    const typeP = normalizeCppParamTypes(itemParams);
+    const typeMatches = nameMatches.filter((d) => normalizeCppParamTypes(d.paramsKey) === typeP);
+    if (typeMatches.length === 1) return { status: "unique", def: typeMatches[0] };
+    if (typeMatches.length > 1) return { status: "ambiguous" };
   }
   return nameMatches.length > 1 ? { status: "ambiguous" } : { status: "none" };
 }
 
-async function linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById, defBudget, shouldCancel, providerWaitMs = 0) {
+async function linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById, defBudget, shouldCancel, providerWaitMs = 0, runtime = null) {
   const declToDefId = new Map();
   let queries = 0;
   let checkedDeclWait = false;
@@ -368,12 +483,12 @@ async function linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById
     if (shouldCancel()) throw new Error("Scan cancelled");
     if (!def.isDeclaration || def.kind === "class") continue;
     if (queries++ >= defBudget) break;
-    let res = await safeExec(vscode, "vscode.executeDefinitionProvider", fileInfos.get(def.file).uri, makePos(vscode, def.selectionLine - 1, def.selectionColumn - 1));
+    let res = await safeExec(vscode, "vscode.executeDefinitionProvider", fileInfos.get(def.file).uri, makePos(vscode, def.selectionLine - 1, def.selectionColumn - 1), { __providerRuntime: runtime });
     if (!checkedDeclWait && res.ok && (!res.result || (Array.isArray(res.result) && res.result.length === 0)) && providerWaitMs > 0) {
       const deadline = Date.now() + Math.min(providerWaitMs, 2000);
       while (Date.now() < deadline && !shouldCancel()) {
         await new Promise((r) => setTimeout(r, 250));
-        res = await safeExec(vscode, "vscode.executeDefinitionProvider", fileInfos.get(def.file).uri, makePos(vscode, def.selectionLine - 1, def.selectionColumn - 1));
+        res = await safeExec(vscode, "vscode.executeDefinitionProvider", fileInfos.get(def.file).uri, makePos(vscode, def.selectionLine - 1, def.selectionColumn - 1), { __providerRuntime: runtime, skipCache: true });
         if (res.ok && ((Array.isArray(res.result) && res.result.length > 0) || (!Array.isArray(res.result) && res.result))) break;
       }
     }
@@ -392,7 +507,8 @@ async function linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById
       );
       const exact = candidates.length === 1
         ? candidates[0]
-        : candidates.find((c) => c.shortName === def.shortName && normalizeParamSig(c.paramsKey) === normalizeParamSig(def.paramsKey));
+        : candidates.find((c) => c.shortName === def.shortName && normalizeParamSig(c.paramsKey) === normalizeParamSig(def.paramsKey)) ||
+          candidates.find((c) => c.shortName === def.shortName && normalizeCppParamTypes(c.paramsKey) === normalizeCppParamTypes(def.paramsKey));
       if (exact) {
         def.definitionTarget = { file: exact.file, line: exact.line, column: exact.selectionColumn, defId: exact.id };
         exact.declarationTarget = { file: def.file, line: def.line, column: def.selectionColumn, defId: def.id };
@@ -548,9 +664,16 @@ function extractCppCallSnippet(lines, line1, col1, fallbackName) {
 }
 
 async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsById, declToDefId, callHierarchyBudget, providerWaitMs, shouldCancel, options = {}) {
+  const runtime = options.providerRuntime || null;
+  const activeFileRel = typeof options.activeFileRel === "string" ? options.activeFileRel.replace(/\\/g, "/") : null;
   const queue = Array.from(allDefsById.values())
     .filter((d) => d.kind !== "class" && !d.isDeclaration)
-    .sort((a, b) => (a.kind === "entrypoint" ? -1 : b.kind === "entrypoint" ? 1 : 0));
+    .sort((a, b) => {
+      const aAct = activeFileRel && a.file === activeFileRel ? 0 : 1;
+      const bAct = activeFileRel && b.file === activeFileRel ? 0 : 1;
+      if (aAct !== bAct) return aAct - bAct;
+      return (a.kind === "entrypoint" ? -1 : b.kind === "entrypoint" ? 1 : 0);
+    });
 
   let attempted = 0;
   let succeeded = 0;
@@ -574,12 +697,12 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
     if (fStat) fStat.attempted += 1;
     const info = fileInfos.get(def.file);
     const pos = makePos(vscode, def.selectionLine - 1, def.selectionColumn - 1);
-    let prep = await safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, pos);
+    let prep = await safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, pos, { __providerRuntime: runtime });
     if (attempted === 1 && (!prep.ok || !Array.isArray(prep.result) || prep.result.length === 0) && providerWaitMs > 0) {
       const deadline = Date.now() + Math.min(providerWaitMs, 2500);
       while (Date.now() < deadline && !shouldCancel()) {
         await new Promise((r) => setTimeout(r, 250));
-        prep = await safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, pos);
+        prep = await safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, pos, { __providerRuntime: runtime });
         if (prep.ok && Array.isArray(prep.result) && prep.result.length > 0) break;
       }
     }
@@ -600,7 +723,7 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
         prep.result.find((it) => stripParams(it?.name).endsWith(def.shortName)) ||
         prep.result[0];
 
-    const outRes = await safeExec(vscode, "vscode.provideOutgoingCalls", chosen);
+    const outRes = await safeExec(vscode, "vscode.provideOutgoingCalls", chosen, { __providerRuntime: runtime });
     if (!outRes.ok || !Array.isArray(outRes.result)) {
       if (fStat) fStat.prepFailed += 1;
       const bodyScan = scanCppBodyCallCandidates(info, def);
@@ -670,7 +793,8 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
             // If CallHierarchy returned a header declaration before DefinitionProvider linked it,
             // resolve ONLY if there is a unique non-declaration definition with the exact signature.
             const exactImpls = Array.from(allDefsById.values()).filter(
-              (d) => !d.isDeclaration && d.kind !== "class" && !d.inAnonymousNamespace && !d.isTuPrivate && d.qualname === targetDef.qualname
+              (d) => !d.isDeclaration && d.kind !== "class" && !d.inAnonymousNamespace && !d.isTuPrivate &&
+                (d.qualname === targetDef.qualname || (d.qualBase === targetDef.qualBase && normalizeCppParamTypes(d.paramsKey) === normalizeCppParamTypes(targetDef.paramsKey)))
             );
             if (exactImpls.length === 1) targetDef = exactImpls[0];
           }
@@ -769,7 +893,7 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
           continue;
         }
 
-        const defRes = await safeExec(vscode, "vscode.executeDefinitionProvider", info.uri, makePos(vscode, ln - 1, col1 - 1));
+        const defRes = await safeExec(vscode, "vscode.executeDefinitionProvider", info.uri, makePos(vscode, ln - 1, col1 - 1), { __providerRuntime: runtime });
         const locs = defRes.ok && defRes.result ? (Array.isArray(defRes.result) ? defRes.result : [defRes.result]) : [];
 
         let matchedDef = null;
@@ -891,19 +1015,21 @@ async function analyzeCppWorkspace(workspaceRoot, cppFiles, options = {}) {
     });
   }
 
+  const runtime = options.providerRuntime || null;
+  const orderedCppFiles = runtime ? runtime.orderFilesByActive(cppFiles, options.activeFileRel) : cppFiles;
   let providerChecked = false;
   let symbolsAvailableCount = 0;
   const defsByFile = new Map();
   const allDefsById = new Map();
-  for (const rel of cppFiles) {
+  for (const rel of orderedCppFiles) {
     if (shouldCancel()) throw new Error("Scan cancelled");
     const info = fileInfos.get(rel);
-    let res = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri);
+    let res = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime });
     if (!providerChecked && res.ok && (!Array.isArray(res.result) || res.result.length === 0) && providerWaitMs > 0 && info.lineCount > 0) {
       const deadline = Date.now() + providerWaitMs;
       while (Date.now() < deadline && !shouldCancel()) {
         await new Promise((r) => setTimeout(r, 250));
-        res = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri);
+        res = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime, skipCache: true });
         if (res.ok && Array.isArray(res.result) && res.result.length > 0) break;
       }
     }
@@ -916,7 +1042,7 @@ async function analyzeCppWorkspace(workspaceRoot, cppFiles, options = {}) {
     for (const d of extracted) allDefsById.set(d.id, d);
   }
 
-  const { declToDefId, defBudgetHit } = await linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById, defBudget, shouldCancel, providerWaitMs);
+  const { declToDefId, defBudgetHit } = await linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById, defBudget, shouldCancel, providerWaitMs, runtime);
   const ch = await queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsById, declToDefId, callHierarchyBudget, providerWaitMs, shouldCancel, options);
 
   const incomingByFile = new Map();
@@ -1127,4 +1253,4 @@ async function analyzeCppWorkspace(workspaceRoot, cppFiles, options = {}) {
   };
 }
 
-module.exports = { analyzeCppWorkspace, extractCppIncludes, extractSymbolsFromProvider, isHeaderFile };
+module.exports = { analyzeCppWorkspace, extractCppIncludes, extractSymbolsFromProvider, isHeaderFile, normalizeCppParamTypes };

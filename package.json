@@ -1,8 +1,8 @@
 {
   "name": "circuitlens",
   "displayName": "CircuitLens",
-  "description": "CircuitLens v1.2 — Circuitry-style code map for Python, C++, JavaScript, HTML, and CSS workspaces together with animated drill-down into file internals.",
-  "version": "1.2.0",
+  "description": "CircuitLens v1.5 — Provider-ready circuitry-style code map for Python, C++, JavaScript (incl. JSX), TypeScript, Java, HTML, and CSS workspaces together with animated drill-down into file internals.",
+  "version": "1.5.0",
   "publisher": "circuitlens-local",
   "license": "MIT",
   "engines": {
@@ -20,6 +20,14 @@
     "js",
     "mjs",
     "cjs",
+    "jsx",
+    "typescript",
+    "ts",
+    "mts",
+    "cts",
+    "tsx",
+    "d.ts",
+    "java",
     "html",
     "css",
     "visualization",
@@ -33,11 +41,17 @@
     "onCommand:circuitlens.openActiveFileCircuit",
     "workspaceContains:**/*.py",
     "workspaceContains:**/*.{cpp,cc,cxx,hpp,hh,hxx}",
-    "workspaceContains:**/*.{js,mjs,cjs}",
+    "workspaceContains:**/*.{js,mjs,cjs,jsx}",
+    "workspaceContains:**/*.{ts,mts,cts,tsx}",
+    "workspaceContains:**/*.java",
     "workspaceContains:**/*.{htm,html,css}",
     "onLanguage:python",
     "onLanguage:cpp",
     "onLanguage:javascript",
+    "onLanguage:javascriptreact",
+    "onLanguage:typescript",
+    "onLanguage:typescriptreact",
+    "onLanguage:java",
     "onLanguage:html",
     "onLanguage:css"
   ],
@@ -59,7 +73,7 @@
       "editor/title": [
         {
           "command": "circuitlens.openWorkspaceMap",
-          "when": "editorLangId == python || editorLangId == cpp || editorLangId == javascript || editorLangId == html || editorLangId == css || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .cpp || resourceExtname == .cc || resourceExtname == .cxx || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .js || resourceExtname == .mjs || resourceExtname == .cjs || resourceExtname == .htm || resourceExtname == .html || resourceExtname == .css",
+          "when": "editorLangId == python || editorLangId == cpp || editorLangId == javascript || editorLangId == javascriptreact || editorLangId == typescript || editorLangId == typescriptreact || editorLangId == java || editorLangId == html || editorLangId == css || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .cpp || resourceExtname == .cc || resourceExtname == .cxx || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .js || resourceExtname == .mjs || resourceExtname == .cjs || resourceExtname == .jsx || resourceExtname == .ts || resourceExtname == .mts || resourceExtname == .cts || resourceExtname == .tsx || resourceExtname == .java || resourceExtname == .htm || resourceExtname == .html || resourceExtname == .css",
           "group": "navigation"
         }
       ]

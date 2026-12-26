@@ -1,0 +1,19 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "jdk",
+      "request": "launch",
+      "name": "Run JavaPulse App",
+      "mainClass": "com.javapulse.App",
+      "console": "internalConsole"
+    },
+    {
+      "type": "jdk",
+      "request": "launch",
+      "name": "Run JavaPulse Exception Demo (F5)",
+      "mainClass": "com.javapulse.ExceptionDemo",
+      "console": "internalConsole"
+    }
+  ]
+}

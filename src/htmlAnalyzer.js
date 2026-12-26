@@ -115,6 +115,7 @@ function parseHtmlText(htmlText, options = {}) {
   const stylesheetLinks = [];
   const navLinks = [];
   const scriptRefs = [];
+  const resourceRefs = [];
   const styleBlocks = [];
   const inlineStyles = [];
   let hasDoctype = false;
@@ -300,6 +301,40 @@ function parseHtmlText(htmlText, options = {}) {
       });
     }
 
+    // Track local asset/resource refs (images, media, icons, preloads, forms)
+    if (resourceRefs.length < 240) {
+      const pushRes = (rawTarget, attrName, resKind) => {
+        const cleanTarget = String(rawTarget || "").trim();
+        if (!cleanTarget) return;
+        const loc = attrLocations[attrName] || startLc;
+        resourceRefs.push({
+          kind: resKind,
+          tag,
+          rawTarget: cleanTarget,
+          line: loc.line,
+          column: loc.column,
+        });
+      };
+      if ((tag === "img" || tag === "source" || tag === "audio" || tag === "video" || tag === "iframe" || tag === "embed") && typeof attrs.src === "string") {
+        pushRes(attrs.src, "src", tag === "img" ? "image" : "media");
+      }
+      if (tag === "video" && typeof attrs.poster === "string") {
+        pushRes(attrs.poster, "poster", "image");
+      }
+      if (tag === "object" && typeof attrs.data === "string") {
+        pushRes(attrs.data, "data", "object");
+      }
+      if (tag === "form" && typeof attrs.action === "string") {
+        pushRes(attrs.action, "action", "form");
+      }
+      if (tag === "link" && typeof attrs.href === "string") {
+        const relTokens = String(attrs.rel || "").toLowerCase().split(/\s+/).filter(Boolean);
+        if (!relTokens.includes("stylesheet") && relTokens.some((t) => ["icon", "shortcut", "apple-touch-icon", "preload", "modulepreload", "manifest"].includes(t))) {
+          pushRes(attrs.href, "href", "link_asset");
+        }
+      }
+    }
+
     let parentIdx = openStack.length > 0 ? openStack[openStack.length - 1] : -1;
     let elIdx = -1;
     totalElementsSeen += 1;
@@ -385,6 +420,7 @@ function parseHtmlText(htmlText, options = {}) {
     stylesheetLinks,
     navLinks,
     scriptRefs,
+    resourceRefs,
     styleBlocks,
     inlineStyles,
     hasDoctype,

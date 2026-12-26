@@ -33,7 +33,7 @@ function formatModuleLabel(filePath) {
   if (fileName === "__main__.py") {
     return "the package startup file";
   }
-  const stem = fileName.replace(/\.(?:py|cpp|cc|cxx|hpp|hh|hxx|h|js|mjs|cjs|html?|css)$/i, "");
+  const stem = fileName.replace(/\.(?:d\.(?:ts|mts|cts)|py|cpp|cc|cxx|hpp|hh|hxx|h|js|mjs|cjs|jsx|ts|mts|cts|tsx|java|html?|css)$/i, "");
   if (/\.html?$/i.test(fileName)) return `the ${formatReadableName(stem)} page`;
   if (/\.css$/i.test(fileName)) return `the ${formatReadableName(stem)} stylesheet`;
   return `the ${formatReadableName(stem)} module`;
@@ -51,7 +51,7 @@ function formatModuleShortName(filePath) {
   if (fileName === "__main__.py") {
     return "package startup";
   }
-  return formatReadableName(fileName.replace(/\.(?:py|cpp|cc|cxx|hpp|hh|hxx|h|js|mjs|cjs|html?|css)$/i, ""));
+  return formatReadableName(fileName.replace(/\.(?:d\.(?:ts|mts|cts)|py|cpp|cc|cxx|hpp|hh|hxx|h|js|mjs|cjs|jsx|ts|mts|cts|tsx|java|html?|css)$/i, ""));
 }
 
 function formatBeginnerLimitsText(parseErrs, totalDyn, totalUnres) {
@@ -109,7 +109,10 @@ function getEntryEvidence(file) {
 function describeEntryPhrase(file, evidence, level) {
   const lvl = normalizeLevel(level);
   const isCpp = file && file.language === "cpp";
+  const isJava = file && file.language === "java";
   const isJs = file && file.language === "javascript";
+  const isTs = file && file.language === "typescript";
+  const isJsLike = isJs || isTs;
   const isHtml = file && file.language === "html";
   const isCss = file && file.language === "css";
   if (isHtml) {
@@ -137,7 +140,7 @@ function describeEntryPhrase(file, evidence, level) {
     return `CSS stylesheet (${file.metrics?.rules || 0} rules, ${file.metrics?.imports || 0} @import(s)).`;
   }
   if (lvl === "beginner") {
-    if (evidence.kind === "cpp_main") {
+    if (evidence.kind === "cpp_main" || evidence.kind === "java_main") {
       const calls = evidence.calls.slice(0, 2).map(formatReadableName);
       const callPart = calls.length > 0 ? ` and starts by calling ${joinNaturalList(calls)}` : "";
       return `Defines main()${callPart}, which is the program's starting point.`;
@@ -145,7 +148,7 @@ function describeEntryPhrase(file, evidence, level) {
     if (evidence.kind === "main_guard") {
       const calls = evidence.calls.slice(0, 2).map(formatReadableName);
       const callPart = calls.length > 0 ? ` and starts by running ${joinNaturalList(calls)}` : "";
-      return isJs
+      return isJsLike
         ? `Has a direct-run check (require.main === module)${callPart}, so this script can run on its own.`
         : `Has a main startup block${callPart}, so this file can be run directly.`;
     }
@@ -159,8 +162,8 @@ function describeEntryPhrase(file, evidence, level) {
   }
 
   if (lvl === "expert") {
-    if (evidence.kind === "cpp_main") {
-      return `entry=cpp_main at ${file.path}:${evidence.line}; providerCalls=[${evidence.calls.join(", ")}]`;
+    if (evidence.kind === "cpp_main" || evidence.kind === "java_main") {
+      return `entry=${evidence.kind} at ${file.path}:${evidence.line}; providerCalls=[${evidence.calls.join(", ")}]`;
     }
     if (evidence.kind === "main_guard") {
       return `entry=main_guard at ${file.path}:${evidence.line}; calls=[${evidence.calls.join(", ")}]`;
@@ -173,18 +176,24 @@ function describeEntryPhrase(file, evidence, level) {
     }
     return isCpp
       ? "entry=library (declarations/definitions only; no global main() found)"
+      : isJava
+      ? "entry=library (Java classes/interfaces only; no main() method found)"
+      : isTs
+      ? file.jsMeta?.isTypeDeclarationFile
+        ? "entry=type_declarations (.d.ts type/ambient signatures only; erased at runtime)"
+        : "entry=library (TypeScript exports/definitions only; no top-level execution or main guard found)"
       : isJs
       ? "entry=library (exports/definitions only; no top-level execution or main guard found)"
       : "entry=library (definitions only; no __main__ guard or top-level side effects)";
   }
 
-  if (evidence.kind === "cpp_main") {
+  if (evidence.kind === "cpp_main" || evidence.kind === "java_main") {
     const callNote = evidence.calls.length > 0 ? ` calling ${evidence.calls.slice(0, 2).join(", ")}` : "";
     return `Entry point: main() at line ${evidence.line}${callNote}.`;
   }
   if (evidence.kind === "main_guard") {
     const callNote = evidence.calls.length > 0 ? ` calling ${evidence.calls.slice(0, 2).join(", ")}` : "";
-    return isJs
+    return isJsLike
       ? `Possible start: require.main === module guard at line ${evidence.line}${callNote}.`
       : `Possible start: guarded if __name__ == "__main__" block at line ${evidence.line}${callNote}.`;
   }
@@ -196,6 +205,12 @@ function describeEntryPhrase(file, evidence, level) {
   }
   return isCpp
     ? "Definitions/declarations only (no global main() in this file)."
+    : isJava
+    ? "Java types/methods only (no main() entry method in this file)."
+    : isTs
+    ? file.jsMeta?.isTypeDeclarationFile
+      ? "TypeScript declaration file (.d.ts — type and ambient signatures only, erased at runtime)."
+      : "Exports/definitions only (TypeScript module — no top-level execution found)."
     : isJs
     ? "Exports/definitions only (JavaScript module — no top-level execution found)."
     : "Definitions only (library module — no __main__ guard or top-level calls found).";
@@ -798,6 +813,26 @@ function buildWalkthrough(graph, options = {}) {
   const files = (graph && graph.files) || [];
   const edges = (graph && graph.workspaceEdges) || [];
   if (files.length === 0) {
+    const disabled = Array.isArray(graph?.disabledLanguages) ? graph.disabledLanguages : [];
+    if (disabled.length > 0) {
+      return [{
+        layer: "workspace",
+        mode: "overview",
+        stepKey: "ws:disabled",
+        tourMode: mode,
+        level,
+        badge: "PROVIDERS UNAVAILABLE",
+        fileId: null,
+        filePath: null,
+        focusIds: [],
+        title: "Language providers not ready",
+        summary: `CircuitLens disabled ${disabled.length} language(s) because no working VS Code provider was active (${disabled.map((d) => d.label || d.language).join(", ")}).`,
+        details: disabled.map((d) => ({
+          label: d.label || d.language,
+          text: d.message || "Language provider missing or indexing.",
+        })),
+      }];
+    }
     return [];
   }
 
@@ -850,7 +885,7 @@ function buildWalkthrough(graph, options = {}) {
     seeds = [...files].sort((a, b) => scoreForTraversal(b) - scoreForTraversal(a)).slice(0, 1);
   }
 
-  const kindRank = { call: 0, data: 1, import: 2 };
+  const kindRank = { call: 0, data: 1, import: 2, type_import: 3 };
   const visited = new Set();
   const ordered = [];
   const queue = [];
@@ -904,11 +939,13 @@ function buildWalkthrough(graph, options = {}) {
   const hasPy = langs.includes("python");
   const hasCpp = langs.includes("cpp");
   const hasJs = langs.includes("javascript");
+  const hasTs = langs.includes("typescript");
+  const hasJava = langs.includes("java");
   const hasHtml = langs.includes("html");
   const hasCss = langs.includes("css");
-  const hasCode = hasPy || hasCpp || hasJs;
+  const hasCode = hasPy || hasCpp || hasJs || hasTs || hasJava;
   const hasWeb = hasHtml || hasCss;
-  const langNames = langs.map((l) => (l === "python" ? "Python" : l === "cpp" ? "C++" : l === "javascript" ? "JavaScript" : l.toUpperCase()));
+  const langNames = langs.map((l) => (l === "python" ? "Python" : l === "cpp" ? "C++" : l === "javascript" ? "JavaScript" : l === "typescript" ? "TypeScript" : l === "java" ? "Java" : l.toUpperCase()));
   const fileKindLabel = langNames.length > 1 ? `${langNames.join(" & ")} file` : `${langNames[0]} file`;
   const rootFolderName = (graph.workspaceRoot || "Workspace").split(/[\\/]/).filter(Boolean).pop() || "Workspace";
   const totalDiscovered = graph.totalDiscoveredFiles || graph.summary?.totalDiscoveredFiles || files.length;
@@ -936,7 +973,7 @@ function buildWalkthrough(graph, options = {}) {
           ? `${formatModuleLabel(primary.path).replace(/^t/, "T")} looks like where this project starts when run directly${begCallHint}.`
           : level === "expert"
           ? `${primary.path}:${ev.line || 1} (${ev.kind}; calls=[${ev.calls.join(", ")}]) — static/provider evidence only.`
-          : `${primary.path} (${ev.kind === "main_guard" ? `if __name__ == "__main__" at L${ev.line}` : ev.kind === "cpp_main" ? `main() at L${ev.line}` : "__main__.py"}) — verified entry evidence.`,
+          : `${primary.path} (${ev.kind === "main_guard" ? `if __name__ == "__main__" at L${ev.line}` : ev.kind === "cpp_main" || ev.kind === "java_main" ? `main() at L${ev.line}` : "__main__.py"}) — verified entry evidence.`,
       evidence: level === "beginner" ? `${primary.path}:${ev.line || 1}` : undefined,
       filePath: primary.path,
       line: ev.line || 1,
@@ -975,9 +1012,13 @@ function buildWalkthrough(graph, options = {}) {
       text:
         level === "beginner"
           ? "These files look like a toolkit of building blocks rather than a single standalone program, so there is no single start file."
-          : hasCpp && !hasPy && !hasJs
+          : hasCpp && !hasPy && !hasJs && !hasTs && !hasJava
           ? "No global main() found in scanned C++ files. These look like library/header files."
-          : hasJs && !hasPy && !hasCpp
+          : hasJava && !hasPy && !hasCpp && !hasJs && !hasTs
+          ? "No main() entry method found in scanned Java files. These look like library classes/interfaces."
+          : hasTs && !hasPy && !hasCpp && !hasJs && !hasJava
+          ? "No top-level execution block or require.main guard found in scanned TypeScript files. These look like library/declaration modules."
+          : hasJs && !hasPy && !hasCpp && !hasTs
           ? "No top-level execution block or require.main guard found in scanned JavaScript files. These look like library modules."
           : "No __main__ entry point, top-level script block, or C++ main() found. Execution start is unknown from static analysis.",
     });
@@ -1029,7 +1070,7 @@ function buildWalkthrough(graph, options = {}) {
   for (const notice of graph.providerNotices || []) {
     if (notice && notice.message) {
       overviewDetails.push({
-        label: "Provider Status",
+        label: notice.level === "warning" ? "Disabled / Provider Notice" : "Provider Status",
         text: notice.message,
       });
     }
@@ -1687,7 +1728,7 @@ function buildFileWalkthrough(file, dataFlowOrIndex = null, options = {}) {
     }
     if (stdlibInputs.length > 0) {
       details.push({
-        label: file.language === "cpp" ? "System / External Headers" : file.language === "javascript" ? "Built-ins & External Packages" : "Python Built-ins",
+        label: file.language === "cpp" ? "System / External Headers" : file.language === "java" ? "Java Standard Library" : file.language === "typescript" || file.language === "javascript" ? "Built-ins & External Packages" : "Python Built-ins",
         text: stdlibInputs.slice(0, 8).map((i) => i.module).join(", "),
         filePath: file.path,
         line: stdlibInputs[0].line || 1,
@@ -1734,6 +1775,10 @@ function buildFileWalkthrough(file, dataFlowOrIndex = null, options = {}) {
 
     const badgeMap = {
       class: "CLASS",
+      interface: "INTERFACE",
+      type_alias: "TYPE ALIAS",
+      enum: "ENUM",
+      declaration: "DECLARATION",
       function: "FUNCTION",
       data: "SHARED DATA",
       entrypoint: "POSSIBLE START",

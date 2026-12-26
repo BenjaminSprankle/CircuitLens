@@ -1023,7 +1023,7 @@ function linkPythonWebResourceRefs(pyGraph, webGraph) {
 }
 
 /**
- * Link explicit HTML <script src="..."> references to scanned local JS/MJS/CJS files.
+ * Link explicit HTML <script src="..."> references to scanned local JS/JSX/MJS/CJS/TS/TSX/MTS/CTS files.
  * Uses safe relative path resolution (no basename guesses, no external URLs, no runtime execution).
  */
 function linkHtmlScriptRefs(webGraph, jsGraph) {

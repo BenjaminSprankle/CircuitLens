@@ -1,5 +1,7 @@
 const fs = require("fs");
 const path = require("path");
+const { isTypeDeclarationFile } = require("./languageRouter");
+const { loadTypeScriptCompiler, parseWithTypeScriptAst } = require("./tsAstHelper");
 
 const MAX_JS_READ_BYTES = 2 * 1024 * 1024;
 const MAX_JS_TOKENS = 200000;
@@ -468,7 +470,7 @@ function resolvePackageExportsTarget(exportsField, subpathKey = ".") {
       return null;
     }
     if (typeof val === "object") {
-      for (const key of ["import", "module", "node", "require", "default"]) {
+      for (const key of ["import", "module", "node", "require", "default", "types"]) {
         if (Object.prototype.hasOwnProperty.call(val, key)) {
           const hit = pickCondition(val[key]);
           if (hit) return hit;
@@ -508,11 +510,66 @@ function resolvePackageExportsTarget(exportsField, subpathKey = ".") {
   return null;
 }
 
+function isWithinWorkspaceRoot(absPath, root) {
+  const rel = path.relative(path.resolve(root), path.resolve(absPath));
+  return Boolean(rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel)));
+}
+
+function readTsConfigMerged(absPath, root, visited = new Set(), depth = 0) {
+  if (depth > 6) return null;
+  const resolved = path.resolve(absPath);
+  if (!isWithinWorkspaceRoot(resolved, root)) return null;
+  const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  if (visited.has(key)) return null;
+  visited.add(key);
+
+  const raw = safeReadJson(resolved);
+  if (!raw || typeof raw !== "object") return null;
+
+  let mergedOpts = {};
+  const extList = typeof raw.extends === "string"
+    ? [raw.extends]
+    : Array.isArray(raw.extends)
+    ? raw.extends.filter((x) => typeof x === "string")
+    : [];
+
+  for (const extRef of extList) {
+    const trimmed = extRef.trim();
+    if (!trimmed || (!trimmed.startsWith(".") && !trimmed.startsWith("/"))) continue;
+    const baseDir = path.dirname(resolved);
+    const cand = trimmed.endsWith(".json") ? path.resolve(baseDir, trimmed) : path.resolve(baseDir, `${trimmed}.json`);
+    const parent = readTsConfigMerged(cand, root, visited, depth + 1);
+    if (parent && parent.compilerOptions) {
+      mergedOpts = {
+        ...mergedOpts,
+        ...parent.compilerOptions,
+        paths: {
+          ...(parent.compilerOptions.paths || {}),
+          ...(mergedOpts.paths || {}),
+        },
+      };
+    }
+  }
+
+  const ownOpts = raw.compilerOptions && typeof raw.compilerOptions === "object" ? raw.compilerOptions : {};
+  const finalOpts = {
+    ...mergedOpts,
+    ...ownOpts,
+    paths: ownOpts.paths
+      ? { ...(mergedOpts.paths || {}), ...ownOpts.paths }
+      : mergedOpts.paths,
+  };
+  return {
+    ...raw,
+    compilerOptions: finalOpts,
+  };
+}
+
 /**
- * Build a workspace-bounded JS/MJS/CJS module resolver supporting:
- * - Relative paths, extensionless JS/MJS/CJS, directory index files, and directory package.json
- * - package.json `#imports` subpath aliases and scoped package `"name"`/`"exports"` inside workspaceRoot
- * - jsconfig.json / tsconfig.json `compilerOptions.baseUrl` and `compilerOptions.paths`
+ * Build a workspace-bounded JS/TS module resolver supporting:
+ * - Relative paths, extensionless JS/TS/JSX/TSX/MJS/CJS/MTS/CTS/D.TS, directory index files, and TS ESM `.js`->`.ts` mapping
+ * - package.json `#imports` subpath aliases and scoped package `"name"`/`"exports"`/`"types"` inside workspaceRoot
+ * - jsconfig.json / tsconfig.json `extends`, `compilerOptions.baseUrl`, `compilerOptions.paths`, `references`, and `outDir`->`rootDir` mapping
  * - Honest external classification for Node builtins & unconfigured third-party packages
  */
 function buildJsModuleResolver(workspaceRoot, jsFiles) {
@@ -525,7 +582,7 @@ function buildJsModuleResolver(workspaceRoot, jsFiles) {
   const namedPkgs = [];
   const jsConfigsByDir = new Map();
 
-  // Discover package.json / jsconfig.json / tsconfig.json only in dirs relevant to scanned JS files + ancestors up to root
+  // Discover package.json / jsconfig.json / tsconfig.json in dirs relevant to scanned JS/TS files + ancestors + tsconfig references
   const dirSet = new Set([""]);
   for (const rel of jsFiles) {
     let cur = path.posix.dirname(rel);
@@ -537,8 +594,16 @@ function buildJsModuleResolver(workspaceRoot, jsFiles) {
     }
   }
 
-  for (const relDir of dirSet) {
+  const scannedConfigDirs = new Set();
+  const configQueue = Array.from(dirSet);
+  while (configQueue.length > 0 && scannedConfigDirs.size < 256) {
+    const relDir = configQueue.shift();
+    if (scannedConfigDirs.has(relDir)) continue;
+    scannedConfigDirs.add(relDir);
+
     const absDir = relDir ? path.join(root, relDir) : root;
+    if (!isWithinWorkspaceRoot(absDir, root)) continue;
+
     const pkg = safeReadJson(path.join(absDir, "package.json"));
     if (pkg && typeof pkg === "object") {
       pkgByDir.set(relDir, pkg);
@@ -546,9 +611,31 @@ function buildJsModuleResolver(workspaceRoot, jsFiles) {
         namedPkgs.push({ dir: relDir, name: pkg.name.trim(), pkg });
       }
     }
-    const jsCfg = safeReadJson(path.join(absDir, "jsconfig.json")) || safeReadJson(path.join(absDir, "tsconfig.json"));
-    if (jsCfg && typeof jsCfg === "object" && jsCfg.compilerOptions) {
-      jsConfigsByDir.set(relDir, jsCfg.compilerOptions);
+
+    const tsCfgPath = path.join(absDir, "tsconfig.json");
+    const jsCfgPath = path.join(absDir, "jsconfig.json");
+    const tsCfg = fs.existsSync(tsCfgPath) ? readTsConfigMerged(tsCfgPath, root) : null;
+    const jsCfg = tsCfg || (fs.existsSync(jsCfgPath) ? readTsConfigMerged(jsCfgPath, root) : null);
+    if (jsCfg && typeof jsCfg === "object") {
+      if (jsCfg.compilerOptions) {
+        jsConfigsByDir.set(relDir, jsCfg.compilerOptions);
+      }
+      if (Array.isArray(jsCfg.references)) {
+        for (const ref of jsCfg.references.slice(0, 32)) {
+          if (!ref || typeof ref.path !== "string") continue;
+          const refAbs = path.resolve(absDir, ref.path);
+          if (!isWithinWorkspaceRoot(refAbs, root)) continue;
+          const refDirAbs = refAbs.toLowerCase().endsWith(".json") ? path.dirname(refAbs) : refAbs;
+          const refRelDir = path.relative(root, refDirAbs).split(path.sep).join("/");
+          if (!scannedConfigDirs.has(refRelDir)) configQueue.push(refRelDir);
+          if (refAbs.toLowerCase().endsWith(".json") && fs.existsSync(refAbs)) {
+            const refCfg = readTsConfigMerged(refAbs, root);
+            if (refCfg && refCfg.compilerOptions && !jsConfigsByDir.has(refRelDir)) {
+              jsConfigsByDir.set(refRelDir, refCfg.compilerOptions);
+            }
+          }
+        }
+      }
     }
   }
   namedPkgs.sort((a, b) => b.name.length - a.name.length);
@@ -565,46 +652,112 @@ function buildJsModuleResolver(workspaceRoot, jsFiles) {
     return null;
   };
 
-  const matchScannedFile = (relCandidate) => {
+  const tsExtRewriteCandidates = (clean) => {
+    const out = [clean];
+    if (/\.js$/i.test(clean)) {
+      const stem = clean.slice(0, -3);
+      out.push(`${stem}.ts`, `${stem}.tsx`, `${stem}.d.ts`);
+    } else if (/\.jsx$/i.test(clean)) {
+      const stem = clean.slice(0, -4);
+      out.push(`${stem}.tsx`, `${stem}.d.ts`);
+    } else if (/\.mjs$/i.test(clean)) {
+      const stem = clean.slice(0, -4);
+      out.push(`${stem}.mts`, `${stem}.d.mts`);
+    } else if (/\.cjs$/i.test(clean)) {
+      const stem = clean.slice(0, -4);
+      out.push(`${stem}.cts`, `${stem}.d.cts`);
+    }
+    return out;
+  };
+
+  const tryOutDirToRootDir = (clean, cfgDir) => {
+    const cfg = jsConfigsByDir.get(cfgDir);
+    if (!cfg || !cfg.outDir) return null;
+    const outDirRel = path.posix.normalize(
+      path.posix.join(cfgDir || ".", String(cfg.outDir).replace(/\\/g, "/"))
+    ).replace(/^\.\//, "");
+    const rootDirRel = cfg.rootDir
+      ? path.posix.normalize(path.posix.join(cfgDir || ".", String(cfg.rootDir).replace(/\\/g, "/"))).replace(/^\.\//, "")
+      : cfgDir || "";
+    const outPrefix = outDirRel && outDirRel !== "." ? `${outDirRel}/` : "";
+    if (!outPrefix || !clean.startsWith(outPrefix)) return null;
+    const sub = clean.slice(outPrefix.length);
+    const remapped = rootDirRel && rootDirRel !== "." ? `${rootDirRel}/${sub}` : sub;
+    for (const v of tsExtRewriteCandidates(remapped)) {
+      if (fileSet.has(v)) return v;
+      const low = lowerMap.get(v.toLowerCase());
+      if (low) return low;
+    }
+    return null;
+  };
+
+  const matchScannedFile = (relCandidate, cfgDirHint = "") => {
     const clean = path.posix.normalize(String(relCandidate || "").replace(/\\/g, "/")).replace(/^\.\//, "");
     if (!clean || clean === "." || clean === ".." || clean.startsWith("../") || path.posix.isAbsolute(clean)) {
       return { escaped: clean === ".." || clean.startsWith("../"), hit: null };
     }
     const variants = [
-      clean,
+      ...tsExtRewriteCandidates(clean),
+      `${clean}.ts`,
+      `${clean}.tsx`,
+      `${clean}.mts`,
+      `${clean}.cts`,
       `${clean}.js`,
+      `${clean}.jsx`,
       `${clean}.mjs`,
       `${clean}.cjs`,
+      `${clean}.d.ts`,
+      `${clean}.d.mts`,
+      `${clean}.d.cts`,
+      `${clean}/index.ts`,
+      `${clean}/index.tsx`,
+      `${clean}/index.mts`,
+      `${clean}/index.cts`,
       `${clean}/index.js`,
+      `${clean}/index.jsx`,
       `${clean}/index.mjs`,
       `${clean}/index.cjs`,
+      `${clean}/index.d.ts`,
     ];
     for (const v of variants) {
       if (fileSet.has(v)) return { escaped: false, hit: v };
       const low = lowerMap.get(v.toLowerCase());
       if (low) return { escaped: false, hit: low };
     }
-    // Check dir/package.json main/exports inside workspace
+    if (cfgDirHint !== undefined) {
+      const remapped = tryOutDirToRootDir(clean, cfgDirHint);
+      if (remapped) return { escaped: false, hit: remapped };
+    }
+    // Check dir/package.json main/exports/types inside workspace
     if (pkgByDir.has(clean)) {
       const subPkg = pkgByDir.get(clean);
-      const entry = resolvePackageExportsTarget(subPkg.exports, ".") || subPkg.module || subPkg.main;
+      const entry =
+        resolvePackageExportsTarget(subPkg.exports, ".") ||
+        subPkg.module ||
+        subPkg.main ||
+        subPkg.types ||
+        subPkg.typings;
       if (typeof entry === "string" && entry.trim()) {
         const joined = path.posix.normalize(path.posix.join(clean, entry.trim().replace(/^\.\//, "")));
-        if (fileSet.has(joined)) return { escaped: false, hit: joined };
-        const low = lowerMap.get(joined.toLowerCase());
-        if (low) return { escaped: false, hit: low };
+        for (const v of tsExtRewriteCandidates(joined)) {
+          if (fileSet.has(v)) return { escaped: false, hit: v };
+          const low = lowerMap.get(v.toLowerCase());
+          if (low) return { escaped: false, hit: low };
+        }
+        const remapped = tryOutDirToRootDir(joined, clean);
+        if (remapped) return { escaped: false, hit: remapped };
       }
     }
     return { escaped: false, hit: null };
   };
 
-  const resolveFromBaseDir = (baseDir, relSpec) => {
+  const resolveFromBaseDir = (baseDir, relSpec, cfgDirHint = baseDir) => {
     const cleanSpec = String(relSpec || "").replace(/\\/g, "/");
     if (cleanSpec.startsWith("/")) {
-      return matchScannedFile(cleanSpec.replace(/^\/+/, ""));
+      return matchScannedFile(cleanSpec.replace(/^\/+/, ""), cfgDirHint);
     }
     const joined = baseDir ? path.posix.join(baseDir, cleanSpec) : cleanSpec;
-    return matchScannedFile(joined);
+    return matchScannedFile(joined, cfgDirHint);
   };
 
   return {
@@ -715,8 +868,8 @@ function buildJsModuleResolver(workspaceRoot, jsFiles) {
         if (spec === wp.name || spec.startsWith(wp.name + "/")) {
           const sub = spec === wp.name ? "." : `./${spec.slice(wp.name.length + 1)}`;
           const expTarget = resolvePackageExportsTarget(wp.pkg.exports, sub);
-          const candidateRel = expTarget || (sub === "." ? (wp.pkg.module || wp.pkg.main || "index.js") : sub.slice(2));
-          const res = resolveFromBaseDir(wp.dir, candidateRel);
+          const candidateRel = expTarget || (sub === "." ? (wp.pkg.module || wp.pkg.main || wp.pkg.types || wp.pkg.typings || "index") : sub.slice(2));
+          const res = resolveFromBaseDir(wp.dir, candidateRel, wp.dir);
           if (res.hit) {
             return { status: "resolved", targetFile: res.hit, reason: `Resolved workspace package ${spec} -> ${res.hit}` };
           }
@@ -731,11 +884,16 @@ function buildJsModuleResolver(workspaceRoot, jsFiles) {
 }
 
 /**
- * Parse a single JS/MJS/CJS file statically using bounded token scanning.
- * Extracts imports (ESM + CJS + dynamic), exports (ESM + CJS), classes, methods,
- * functions, arrow functions, nested functions, call sites, branches, and entry evidence.
+ * Parse a single JS/MJS/CJS/JSX/TS/TSX/MTS/CTS/D.TS file statically.
+ * Uses the TypeScript compiler syntax API when safely available (without loading workspace code),
+ * falling back to the bounded built-in token scanner.
  */
 function parseJsFile(fileRel, text, options = {}) {
+  const tsCompiler = loadTypeScriptCompiler(options);
+  if (tsCompiler) {
+    return parseWithTypeScriptAst(tsCompiler, fileRel, text, options);
+  }
+  const isDts = isTypeDeclarationFile(fileRel);
   const maxTokens = Number.isInteger(options.maxTokens) ? options.maxTokens : MAX_JS_TOKENS;
   const maxDefs = Number.isInteger(options.maxDefs) ? options.maxDefs : MAX_JS_DEFS;
   const { tokens, lineCount, tokensCapped, parseError } = tokenizeJs(text, maxTokens);
@@ -746,6 +904,7 @@ function parseJsFile(fileRel, text, options = {}) {
   const defsById = new Map();
   const topLevelCalls = [];
   const topLevelVars = new Map(); // name -> { kind, ... }
+  const pendingOverloads = new Map();
   let defsTruncated = false;
   let hasTopLevelEffects = false;
   let hasRequireMainGuard = false;
@@ -754,6 +913,64 @@ function parseJsFile(fileRel, text, options = {}) {
 
   const n = tokens.length;
   const tokAt = (idx) => (idx >= 0 && idx < n ? tokens[idx] : null);
+
+  function skipBalancedAngles(openIdx) {
+    if (tokAt(openIdx)?.value !== "<") return openIdx;
+    let depth = 0;
+    let paren = 0;
+    let brace = 0;
+    let bracket = 0;
+    for (let k = openIdx; k < n && k < openIdx + 128; k += 1) {
+      const v = tokens[k].value;
+      if (v === "(") paren += 1;
+      else if (v === ")" && paren > 0) paren -= 1;
+      else if (v === "{") brace += 1;
+      else if (v === "}" && brace > 0) brace -= 1;
+      else if (v === "[") bracket += 1;
+      else if (v === "]" && bracket > 0) bracket -= 1;
+      else if (v === ";" && paren === 0 && brace === 0 && bracket === 0) return openIdx;
+      else if (v === "<" && paren === 0 && brace === 0 && bracket === 0) depth += 1;
+      else if (v === ">" && paren === 0 && brace === 0 && bracket === 0) {
+        depth -= 1;
+        if (depth === 0) return k + 1;
+      } else if (v === ">>" && paren === 0 && brace === 0 && bracket === 0) {
+        depth -= 2;
+        if (depth <= 0) return k + 1;
+      }
+    }
+    return openIdx;
+  }
+
+  function skipTypeAnnotationUntil(startIdx, stopValues) {
+    let paren = 0;
+    let bracket = 0;
+    let brace = 0;
+    let angle = 0;
+    let k = startIdx;
+    while (k < n) {
+      const v = tokens[k].value;
+      if (paren === 0 && bracket === 0 && brace === 0 && angle === 0 && stopValues.has(v)) {
+        return k;
+      }
+      if (v === "(") paren += 1;
+      else if (v === ")") {
+        if (paren === 0 && stopValues.has(")")) return k;
+        if (paren > 0) paren -= 1;
+      } else if (v === "[") bracket += 1;
+      else if (v === "]" && bracket > 0) bracket -= 1;
+      else if (v === "{") brace += 1;
+      else if (v === "}") {
+        if (brace === 0 && stopValues.has("}")) return k;
+        if (brace > 0) brace -= 1;
+      } else if (v === "<") angle += 1;
+      else if (v === ">" && angle > 0) angle -= 1;
+      else if (v === "=>" && paren === 0 && bracket === 0 && brace === 0 && angle === 0) {
+        // Function type `(a: A) => B` inside type annotation — keep consuming return type
+      }
+      k += 1;
+    }
+    return k;
+  }
 
   function findMatchingClose(openIdx, openChar, closeChar) {
     let depth = 0;
@@ -804,15 +1021,32 @@ function parseJsFile(fileRel, text, options = {}) {
         if (depth > 0) depth -= 1;
         continue;
       }
+      if (depth === 0 && (t.value === "public" || t.value === "private" || t.value === "protected" || t.value === "readonly") && tokAt(k + 1)?.type === "ident") {
+        continue;
+      }
       if (t.type === "ident") {
         if (depth === 0 && !curName) {
-          curName = t.value;
-          params.push({ name: t.value });
-          boundNames.add(t.value);
+          if (t.value !== "this") {
+            curName = t.value;
+            params.push({ name: t.value });
+            boundNames.add(t.value);
+          } else {
+            curName = "this";
+          }
+          if (tokAt(k + 1)?.value === "?" && (tokAt(k + 2)?.value === ":" || tokAt(k + 2)?.value === "," || tokAt(k + 2)?.value === "=" || k + 2 === closeParenIdx)) {
+            k += 1;
+          }
+          continue;
         } else if (depth > 0 && tokAt(k + 1)?.value !== ":") {
           // Inside destructuring: skip property keys (`key: local`) and default values after `=`
           boundNames.add(t.value);
         }
+      }
+      if (depth === 0 && t.value === ":") {
+        // Skip TS parameter type annotation up to `=` or `,` or `)`
+        const nextStop = skipTypeAnnotationUntil(k + 1, new Set(["=", ",", ")"]));
+        k = nextStop - 1;
+        continue;
       }
       if (t.value === "=") {
         // Skip default value expression at current brace/bracket/paren depth
@@ -848,6 +1082,11 @@ function parseJsFile(fileRel, text, options = {}) {
       isAsync = true;
       k += 1;
     }
+    if (tokAt(k)?.value === "<") {
+      const afterGen = skipBalancedAngles(k);
+      if (afterGen === k) return null;
+      k = afterGen;
+    }
     const next = tokAt(k);
     if (!next) return null;
     if (next.type === "ident") {
@@ -865,15 +1104,19 @@ function parseJsFile(fileRel, text, options = {}) {
     }
     if (next.value === "(") {
       const closeP = findMatchingClose(k, "(", ")");
-      const arrow = tokAt(closeP + 1);
+      let afterP = closeP + 1;
+      if (tokAt(afterP)?.value === ":") {
+        afterP = skipTypeAnnotationUntil(afterP + 1, new Set(["=>", ";", "{", ",", ")", "}", "]"]));
+      }
+      const arrow = tokAt(afterP);
       if (arrow && arrow.value === "=>") {
         const { params, boundNames } = parseParamNames(k, closeP);
         return {
           isAsync,
           params,
           boundNames,
-          arrowIdx: closeP + 1,
-          bodyStartIdx: closeP + 2,
+          arrowIdx: afterP,
+          bodyStartIdx: afterP + 1,
         };
       }
     }
@@ -945,23 +1188,22 @@ function parseJsFile(fileRel, text, options = {}) {
     return null;
   }
 
-  function parseImportBindingsFromSpec(specStart, specEnd) {
-    // Handles:
-    // import def from "x"
-    // import * as ns from "x"
-    // import { a, b as c } from "x"
-    // import def, { a as b } from "x"
-    // import def, * as ns from "x"
+  function parseImportBindingsFromSpec(specStart, specEnd, clauseTypeOnly = false) {
+    // Handles ESM + TypeScript `import type` and inline `{ type Foo, bar }`
     const bindings = [];
     let k = specStart;
+    if (k <= specEnd && tokens[k].type === "ident" && tokens[k].value === "type" && tokAt(k + 1)?.value !== "from") {
+      clauseTypeOnly = true;
+      k += 1;
+    }
     if (k <= specEnd && tokens[k].type === "ident" && tokens[k].value !== "from") {
-      bindings.push({ local: tokens[k].value, imported: "default", kind: "default", line: tokens[k].line });
+      bindings.push({ local: tokens[k].value, imported: "default", kind: "default", isTypeOnly: clauseTypeOnly, line: tokens[k].line });
       k += 1;
       if (k <= specEnd && tokens[k].value === ",") k += 1;
     }
     if (k <= specEnd && tokens[k].value === "*") {
       if (tokAt(k + 1)?.value === "as" && tokAt(k + 2)?.type === "ident") {
-        bindings.push({ local: tokens[k + 2].value, imported: "*", kind: "namespace", line: tokens[k + 2].line });
+        bindings.push({ local: tokens[k + 2].value, imported: "*", kind: "namespace", isTypeOnly: clauseTypeOnly, line: tokens[k + 2].line });
       }
       return bindings;
     }
@@ -969,13 +1211,18 @@ function parseJsFile(fileRel, text, options = {}) {
       const closeB = findMatchingClose(k, "{", "}");
       let j = k + 1;
       while (j < closeB && j <= specEnd) {
+        let itemTypeOnly = clauseTypeOnly;
+        if (tokens[j].type === "ident" && tokens[j].value === "type" && tokAt(j + 1)?.type === "ident" && tokAt(j + 1)?.value !== "as") {
+          itemTypeOnly = true;
+          j += 1;
+        }
         if (tokens[j].type === "ident" || tokens[j].type === "string") {
           const orig = tokens[j].value;
           if (tokAt(j + 1)?.value === "as" && tokAt(j + 2)?.type === "ident") {
-            bindings.push({ local: tokens[j + 2].value, imported: orig, kind: "named", line: tokens[j + 2].line });
+            bindings.push({ local: tokens[j + 2].value, imported: orig, kind: "named", isTypeOnly: itemTypeOnly, line: tokens[j + 2].line });
             j += 3;
           } else {
-            bindings.push({ local: orig, imported: orig, kind: "named", line: tokens[j].line });
+            bindings.push({ local: orig, imported: orig, kind: "named", isTypeOnly: itemTypeOnly, line: tokens[j].line });
             j += 1;
           }
         } else {
@@ -986,12 +1233,13 @@ function parseJsFile(fileRel, text, options = {}) {
     return bindings;
   }
 
-  function recordImportStatement(rawSpec, specToken, kind, bindings, line, col) {
+  function recordImportStatement(rawSpec, specToken, kind, bindings, line, col, isTypeOnly = false) {
     const id = `imp:${fileRel}:${imports.length}:${line}`;
     imports.push({
       id,
       rawSpec,
       kind, // "esm" | "cjs" | "dynamic" | "reexport"
+      isTypeOnly: Boolean(isTypeOnly),
       bindings,
       line,
       column: col,
@@ -1262,7 +1510,7 @@ function parseJsFile(fileRel, text, options = {}) {
         continue;
       }
 
-      // `new ClassName(...)` or `new ns.ClassName(...)`
+      // `new ClassName<T>(...)` or `new ns.ClassName(...)`
       if (t.type === "ident" && t.value === "new" && tokAt(k + 1)?.type === "ident") {
         let ck = k + 1;
         const parts = [tokens[ck].value];
@@ -1272,8 +1520,10 @@ function parseJsFile(fileRel, text, options = {}) {
           targetTok = tokens[ck + 2];
           ck += 2;
         }
-        const openP = tokAt(ck + 1)?.value === "(" ? ck + 1 : -1;
-        const closeP = openP !== -1 ? findMatchingClose(openP, "(", ")") : ck;
+        let afterTypeArgs = ck + 1;
+        if (tokAt(afterTypeArgs)?.value === "<") afterTypeArgs = skipBalancedAngles(afterTypeArgs);
+        const openP = tokAt(afterTypeArgs)?.value === "(" ? afterTypeArgs : -1;
+        const closeP = openP !== -1 ? findMatchingClose(openP, "(", ")") : afterTypeArgs - 1;
         const fullTarget = parts.join(".");
         if (parts.length === 1 && parts[0] === "Function") {
           stepSink.push({
@@ -1305,6 +1555,69 @@ function parseJsFile(fileRel, text, options = {}) {
         continue;
       }
 
+      // JSX / TSX element `<Tag prop={...}>...</Tag>` or `<Tag />` (skip when `<` is generic or comparison)
+      if (
+        t.value === "<" &&
+        tokAt(k + 1)?.type === "ident" &&
+        /\.(?:jsx|tsx)$/i.test(fileRel) &&
+        (!tokAt(k - 1) ||
+          tokAt(k - 1).type !== "ident" ||
+          /^(?:return|yield|await|throw|else|case|default)$/.test(tokAt(k - 1).value))
+      ) {
+        let jk = k + 1;
+        const tagParts = [tokens[jk].value];
+        while (tokAt(jk + 1)?.value === "." && tokAt(jk + 2)?.type === "ident") {
+          tagParts.push(tokens[jk + 2].value);
+          jk += 2;
+        }
+        if (tokAt(jk + 1)?.value === "<") jk = skipBalancedAngles(jk + 1) - 1;
+        let scanPtr = jk + 1;
+        let selfClosed = false;
+        let validTagEnd = false;
+        while (scanPtr <= endIdx && scanPtr < n) {
+          const jt = tokens[scanPtr];
+          if (jt.value === "/" && tokAt(scanPtr + 1)?.value === ">") {
+            selfClosed = true;
+            validTagEnd = true;
+            scanPtr += 2;
+            break;
+          }
+          if (jt.value === ">") {
+            validTagEnd = true;
+            scanPtr += 1;
+            break;
+          }
+          if (jt.value === "{") {
+            const cb = findMatchingClose(scanPtr, "{", "}");
+            if (scanPtr + 1 <= cb - 1) {
+              scanCallAndExprTokens(scanPtr + 1, cb - 1, scope, stepSink, nestedDepth);
+            }
+            scanPtr = cb + 1;
+            continue;
+          }
+          scanPtr += 1;
+        }
+        if (validTagEnd) {
+          const isComp = tagParts.length > 1 || /^[A-Z]/.test(tagParts[0]);
+          if (isComp) {
+            const fullTag = tagParts.join(".");
+            stepSink.push({
+              kind: "call",
+              line: t.line,
+              column: tokens[k + 1].column,
+              target: fullTag,
+              parts: tagParts,
+              isJsxComponent: true,
+              expr: `<${fullTag} />`,
+              resolvedBinding: resolveInScope(scope, tagParts[0]),
+              classContext: scope.classDef ? scope.classDef.name : null,
+            });
+          }
+          k = scanPtr;
+          continue;
+        }
+      }
+
       // Computed bracket call `obj[expr](...)` -> dynamic call
       if (t.value === "]" && tokAt(k + 1)?.value === "(") {
         const closeP = findMatchingClose(k + 1, "(", ")");
@@ -1324,19 +1637,18 @@ function parseJsFile(fileRel, text, options = {}) {
         continue;
       }
 
-      // Call expression `callee(...)`
-      if (t.type === "ident" && tokAt(k + 1)?.value === "(") {
+      // Call expression `callee(...)` or generic `callee<T>(...)`
+      const afterCalleeGen = t.type === "ident" && tokAt(k + 1)?.value === "<" ? skipBalancedAngles(k + 1) : k + 1;
+      if (t.type === "ident" && tokAt(afterCalleeGen)?.value === "(") {
         const prev = tokAt(k - 1);
         const isAfterDot = prev && (prev.value === "." || prev.value === "?.");
-        // Ignore control-flow keywords like `if (...)`, `for (...)`, `while (...)`, `switch (...)`, `catch (...)`
         const isControlKeyword = !isAfterDot && (
           t.value === "if" || t.value === "for" || t.value === "while" ||
           t.value === "switch" || t.value === "catch" || t.value === "with" ||
           t.value === "super"
         );
-        const closeP = findMatchingClose(k + 1, "(", ")");
+        const closeP = findMatchingClose(afterCalleeGen, "(", ")");
         if (!isControlKeyword) {
-          // Walk backwards to capture receiver chain `a.b.c`
           const parts = [t.value];
           let bk = k - 1;
           while (bk >= startIdx + 1 && (tokens[bk].value === "." || tokens[bk].value === "?.") && tokens[bk - 1].type === "ident") {
@@ -1387,8 +1699,8 @@ function parseJsFile(fileRel, text, options = {}) {
             classContext: scope.classDef ? scope.classDef.name : null,
           });
         }
-        if (k + 2 <= closeP - 1) {
-          scanCallAndExprTokens(k + 2, closeP - 1, scope, stepSink, nestedDepth);
+        if (afterCalleeGen + 1 <= closeP - 1) {
+          scanCallAndExprTokens(afterCalleeGen + 1, closeP - 1, scope, stepSink, nestedDepth);
         }
         k = closeP + 1;
         continue;
@@ -1398,24 +1710,32 @@ function parseJsFile(fileRel, text, options = {}) {
     }
   }
 
-  function parseClassDeclaration(startIdx, isExported, scope, stepSink, nestedDepth) {
+  function parseClassDeclaration(startIdx, isExported, scope, stepSink, nestedDepth, isDeclare = false) {
     let k = startIdx + 1; // after 'class'
     let clsName = "<default>";
     let clsCol = tokens[startIdx].column;
-    if (tokAt(k)?.type === "ident" && tokAt(k).value !== "extends") {
+    if (tokAt(k)?.type === "ident" && tokAt(k).value !== "extends" && tokAt(k).value !== "implements") {
       clsName = tokens[k].value;
       clsCol = tokens[k].column;
       k += 1;
     }
+    if (tokAt(k)?.value === "<") k = skipBalancedAngles(k);
     let superName = null;
     if (tokAt(k)?.value === "extends") {
       k += 1;
       const superParts = [];
-      while (k < n && tokens[k].value !== "{") {
+      while (k < n && tokens[k].value !== "{" && tokens[k].value !== "implements") {
+        if (tokens[k].value === "<") {
+          k = skipBalancedAngles(k);
+          continue;
+        }
         if (tokens[k].type === "ident") superParts.push(tokens[k].value);
         k += 1;
       }
       if (superParts.length > 0) superName = superParts.join(".");
+    }
+    if (tokAt(k)?.value === "implements") {
+      while (k < n && tokens[k].value !== "{") k += 1;
     }
     const openBrace = tokAt(k)?.value === "{" ? k : -1;
     if (openBrace === -1) return { nextIdx: k, clsDef: null };
@@ -1431,7 +1751,8 @@ function parseJsFile(fileRel, text, options = {}) {
       endLine: tokens[closeBrace].line,
       selectionColumn: clsCol,
       superClass: superName,
-      signature: `class ${clsName}${superName ? ` extends ${superName}` : ""}`,
+      isDeclaration: Boolean(isDeclare || isDts),
+      signature: `${isDeclare || isDts ? "declare " : ""}class ${clsName}${superName ? ` extends ${superName}` : ""}`,
       methods: [],
       steps: [],
     });
@@ -1445,6 +1766,7 @@ function parseJsFile(fileRel, text, options = {}) {
 
     // Parse class body members
     let mIdx = openBrace + 1;
+    const methodOverloads = new Map();
     while (mIdx < closeBrace) {
       const mt = tokens[mIdx];
       if (mt.value === ";") {
@@ -1459,7 +1781,7 @@ function parseJsFile(fileRel, text, options = {}) {
         continue;
       }
 
-      // Skip modifiers: static, async, get, set
+      // Skip modifiers: static, async, get, set, public, private, protected, readonly, override, abstract
       let isStatic = false;
       let isAsync = false;
       let prefixKind = "";
@@ -1475,6 +1797,8 @@ function parseJsFile(fileRel, text, options = {}) {
         } else if ((v === "get" || v === "set") && tokAt(mk + 1)?.value !== "(" && tokAt(mk + 1)?.value !== "=") {
           prefixKind = v;
           mk += 1;
+        } else if ((v === "public" || v === "private" || v === "protected" || v === "readonly" || v === "override" || v === "abstract") && tokAt(mk + 1)?.value !== "(" && tokAt(mk + 1)?.value !== "=") {
+          mk += 1;
         } else {
           break;
         }
@@ -1486,14 +1810,23 @@ function parseJsFile(fileRel, text, options = {}) {
         continue;
       }
 
-      // Method: `name(...) { ... }`
-      if ((nameTok.type === "ident" || nameTok.type === "string") && tokAt(mk + 1)?.value === "(") {
-        const closeP = findMatchingClose(mk + 1, "(", ")");
-        if (tokAt(closeP + 1)?.value === "{") {
-          const closeB = findMatchingClose(closeP + 1, "{", "}");
-          const mName = nameTok.value;
-          const qual = `${clsName}.${mName}`;
-          const { params, boundNames } = parseParamNames(mk + 1, closeP);
+      let mAfterName = mk + 1;
+      if (tokAt(mAfterName)?.value === "<") mAfterName = skipBalancedAngles(mAfterName);
+
+      // Method: `name<T>(...): Ret { ... }` or overload `name(...): Ret;`
+      if ((nameTok.type === "ident" || nameTok.type === "string") && tokAt(mAfterName)?.value === "(") {
+        const closeP = findMatchingClose(mAfterName, "(", ")");
+        let afterP = closeP + 1;
+        if (tokAt(afterP)?.value === ":") {
+          afterP = skipTypeAnnotationUntil(afterP + 1, new Set(["{", ";", "}"]));
+        }
+        const mName = nameTok.value;
+        const qual = `${clsName}.${mName}`;
+        const { params, boundNames } = parseParamNames(mAfterName, closeP);
+        if (tokAt(afterP)?.value === "{") {
+          const closeB = findMatchingClose(afterP, "{", "}");
+          const ovs = methodOverloads.get(mName) || [];
+          if (ovs.length > 0) methodOverloads.delete(mName);
           const mId = `method:${fileRel}:${qual}@L${mt.line}`;
           const mDef = clsDef ? addDef({
             id: mId,
@@ -1508,6 +1841,8 @@ function parseJsFile(fileRel, text, options = {}) {
             isStatic,
             prefixKind,
             params,
+            overloads: ovs.length > 0 ? ovs : undefined,
+            overloadCount: ovs.length,
             ownerClass: clsName,
             parentId: clsDef.id,
             signature: `${isStatic ? "static " : ""}${isAsync ? "async " : ""}${qual}(${params.map((p) => p.name).join(", ")})`,
@@ -1518,17 +1853,51 @@ function parseJsFile(fileRel, text, options = {}) {
             clsDef.methods.push({ id: mDef.id, name: mName, line: mt.line });
             const mScope = makeScope(scope, mDef, clsDef);
             for (const bn of boundNames) mScope.bindings.set(bn, { kind: "param" });
-            scanBlockStatements(closeP + 2, closeB - 1, mScope, mDef.steps, nestedDepth + 1);
+            scanBlockStatements(afterP + 1, closeB - 1, mScope, mDef.steps, nestedDepth + 1);
           }
           mIdx = closeB + 1;
           continue;
         }
+        // Method overload signature or .d.ts method signature
+        const ovSig = `${isStatic ? "static " : ""}${qual}(${params.map((p) => p.name).join(", ")})`;
+        if (isDeclare || isDts) {
+          const mDef = clsDef ? addDef({
+            id: `method:${fileRel}:${qual}@L${mt.line}`,
+            file: fileRel,
+            kind: "method",
+            name: mName,
+            qualname: qual,
+            line: mt.line,
+            endLine: tokens[Math.min(afterP, closeBrace - 1)].line,
+            selectionColumn: nameTok.column,
+            isDeclaration: true,
+            isStatic,
+            params,
+            ownerClass: clsName,
+            parentId: clsDef.id,
+            signature: ovSig,
+            steps: [],
+            returns: [],
+          }) : null;
+          if (mDef && clsDef) clsDef.methods.push({ id: mDef.id, name: mName, line: mt.line });
+        } else {
+          const list = methodOverloads.get(mName) || [];
+          list.push({ line: mt.line, signature: ovSig });
+          methodOverloads.set(mName, list);
+        }
+        mIdx = tokAt(afterP)?.value === ";" ? afterP + 1 : afterP;
+        continue;
       }
 
-      // Class field arrow/function: `handler = (x) => { ... }`
-      if (nameTok.type === "ident" && tokAt(mk + 1)?.value === "=") {
-        const fEnd = findStatementEnd(mk + 2, closeBrace - 1);
-        const arr = isArrowAt(mk + 2);
+      // Class field with optional TS type annotation: `handler: Type = (x) => { ... }`
+      let fieldAfterName = mk + 1;
+      if (tokAt(fieldAfterName)?.value === "?" || tokAt(fieldAfterName)?.value === "!") fieldAfterName += 1;
+      if (tokAt(fieldAfterName)?.value === ":") {
+        fieldAfterName = skipTypeAnnotationUntil(fieldAfterName + 1, new Set(["=", ";", "}"]));
+      }
+      if (nameTok.type === "ident" && tokAt(fieldAfterName)?.value === "=") {
+        const fEnd = findStatementEnd(fieldAfterName + 1, closeBrace - 1);
+        const arr = isArrowAt(fieldAfterName + 1);
         if (arr && arr.bodyStartIdx <= fEnd) {
           const bodyEnd = tokens[arr.bodyStartIdx]?.value === "{"
             ? findMatchingClose(arr.bodyStartIdx, "{", "}")
@@ -1565,7 +1934,7 @@ function parseJsFile(fileRel, text, options = {}) {
           mIdx = bodyEnd + 1;
           continue;
         }
-        scanCallAndExprTokens(mk + 2, fEnd, scope, stepSink, nestedDepth);
+        scanCallAndExprTokens(fieldAfterName + 1, fEnd, scope, stepSink, nestedDepth);
         mIdx = fEnd + 1;
         continue;
       }
@@ -1596,9 +1965,34 @@ function parseJsFile(fileRel, text, options = {}) {
         continue;
       }
 
-      // ESM `import ...` (excluding dynamic `import(...)` and `import.meta`)
+      // ESM / TS `import ...` (excluding dynamic `import(...)` and `import.meta`)
       if (isTopLevel && t.type === "ident" && t.value === "import" && tokAt(k + 1)?.value !== "(" && tokAt(k + 1)?.value !== ".") {
         const stmtEnd = findStatementEnd(k, endIdx);
+        // TS `import x = require("./mod")`
+        if (tokAt(k + 1)?.type === "ident" && tokAt(k + 2)?.value === "=") {
+          const reqSpec = matchStaticRequire(k + 3, stmtEnd);
+          if (reqSpec) {
+            const impId = recordImportStatement(
+              reqSpec.spec,
+              reqSpec.specTok,
+              "cjs",
+              [{ local: tokens[k + 1].value, imported: "*", kind: "namespace", isTypeOnly: false, line: tokens[k + 1].line }],
+              t.line,
+              t.column,
+              false
+            );
+            scope.bindings.set(tokens[k + 1].value, {
+              kind: "ns_import",
+              importId: impId,
+              rawSpec: reqSpec.spec,
+              importedName: "*",
+              isTypeOnly: false,
+              line: tokens[k + 1].line,
+            });
+          }
+          k = stmtEnd + 1;
+          continue;
+        }
         let fromIdx = -1;
         for (let j = k + 1; j <= stmtEnd; j += 1) {
           if (tokens[j].type === "ident" && tokens[j].value === "from" && tokAt(j + 1)?.type === "string") {
@@ -1608,72 +2002,62 @@ function parseJsFile(fileRel, text, options = {}) {
         }
         if (fromIdx !== -1) {
           const specTok = tokens[fromIdx + 1];
-          const bindings = parseImportBindingsFromSpec(k + 1, fromIdx - 1);
-          const impId = recordImportStatement(specTok.value, specTok, "esm", bindings, t.line, t.column);
+          const clauseTypeOnly = tokAt(k + 1)?.value === "type" && fromIdx > k + 2;
+          const bindings = parseImportBindingsFromSpec(k + 1, fromIdx - 1, clauseTypeOnly);
+          const allTypeOnly = bindings.length > 0 && bindings.every((b) => b.isTypeOnly);
+          const impId = recordImportStatement(specTok.value, specTok, "esm", bindings, t.line, t.column, allTypeOnly);
           for (const b of bindings) {
             scope.bindings.set(b.local, {
               kind: b.kind === "namespace" ? "ns_import" : "import",
               importId: impId,
               rawSpec: specTok.value,
               importedName: b.imported,
+              isTypeOnly: Boolean(b.isTypeOnly),
               line: b.line,
             });
           }
         } else if (tokAt(k + 1)?.type === "string") {
           const specTok = tokens[k + 1];
-          recordImportStatement(specTok.value, specTok, "esm", [], t.line, t.column);
+          recordImportStatement(specTok.value, specTok, "esm", [], t.line, t.column, false);
         }
         k = stmtEnd + 1;
         continue;
       }
 
-      // ESM `export ...`
+      // TS Type declarations & ambient declarations (`interface`, `type`, `enum`, `declare`, `namespace`)
+      if (t.type === "ident" && (t.value === "interface" || t.value === "type" || t.value === "enum" || t.value === "declare" || t.value === "namespace")) {
+        const tsNext = parseTsDeclarationStmt(k, false, endIdx, scope, stepSink, nestedDepth);
+        if (tsNext !== -1) {
+          k = tsNext;
+          continue;
+        }
+      }
+
+      // ESM / TS `export ...`
       if (isTopLevel && t.type === "ident" && t.value === "export") {
         const nxt = tokAt(k + 1);
         if (!nxt) break;
+
+        // `export = expr;`
+        if (nxt.value === "=") {
+          const stmtEnd = findStatementEnd(k + 2, endIdx);
+          if (tokAt(k + 2)?.type === "ident" && k + 2 === stmtEnd) {
+            exportsList.push({ exported: "default", local: tokAt(k + 2).value, kind: "ref", line: t.line });
+          } else {
+            exportsList.push({ exported: "default", local: formatSliceText(k + 2, stmtEnd, 32), kind: "value", line: t.line });
+            scanCallAndExprTokens(k + 2, stmtEnd, scope, stepSink, nestedDepth);
+          }
+          k = stmtEnd + 1;
+          continue;
+        }
 
         // `export default ...`
         if (nxt.type === "ident" && nxt.value === "default") {
           const afterDef = tokAt(k + 2);
           if (afterDef && (afterDef.value === "function" || (afterDef.value === "async" && tokAt(k + 3)?.value === "function"))) {
-            const isAsync = afterDef.value === "async";
-            let fk = isAsync ? k + 3 : k + 2;
-            if (tokAt(fk + 1)?.value === "*") fk += 1;
-            const hasName = tokAt(fk + 1)?.type === "ident";
-            const fnName = hasName ? tokens[fk + 1].value : "default";
-            const pIdx = hasName ? fk + 2 : fk + 1;
-            if (tokAt(pIdx)?.value === "(") {
-              const closeP = findMatchingClose(pIdx, "(", ")");
-              if (tokAt(closeP + 1)?.value === "{") {
-                const closeB = findMatchingClose(closeP + 1, "{", "}");
-                const { params, boundNames } = parseParamNames(pIdx, closeP);
-                const defId = `fn:${fileRel}:${fnName}@L${t.line}`;
-                const fnDef = addDef({
-                  id: defId,
-                  file: fileRel,
-                  kind: "function",
-                  name: fnName,
-                  qualname: fnName,
-                  line: t.line,
-                  endLine: tokens[closeB].line,
-                  selectionColumn: hasName ? tokens[fk + 1].column : afterDef.column,
-                  isAsync,
-                  params,
-                  signature: `${isAsync ? "async " : ""}${fnName}(${params.map((p) => p.name).join(", ")})`,
-                  steps: [],
-                  returns: [],
-                });
-                if (fnDef) {
-                  if (hasName) scope.bindings.set(fnName, { kind: "local_def", defId: fnDef.id, line: fnDef.line });
-                  exportsList.push({ exported: "default", local: fnName, defId: fnDef.id, kind: "function", line: t.line });
-                  const fnScope = makeScope(scope, fnDef, null);
-                  for (const bn of boundNames) fnScope.bindings.set(bn, { kind: "param" });
-                  scanBlockStatements(closeP + 2, closeB - 1, fnScope, fnDef.steps, nestedDepth + 1);
-                }
-                k = closeB + 1;
-                continue;
-              }
-            }
+            const nextIdx = parseFunctionDecl(k + 2, true, scope, stepSink, nestedDepth, false, true);
+            k = nextIdx;
+            continue;
           }
           if (afterDef && afterDef.value === "class") {
             const { nextIdx, clsDef } = parseClassDeclaration(k + 2, false, scope, stepSink, nestedDepth);
@@ -1681,6 +2065,10 @@ function parseJsFile(fileRel, text, options = {}) {
               exportsList.push({ exported: "default", local: clsDef.name, defId: clsDef.id, kind: "class", line: t.line });
             }
             k = nextIdx;
+            continue;
+          }
+          if (afterDef && afterDef.value === "interface") {
+            k = parseTsDeclarationStmt(k + 2, true, endIdx, scope, stepSink, nestedDepth);
             continue;
           }
           const stmtEnd = findStatementEnd(k + 2, endIdx);
@@ -1725,11 +2113,16 @@ function parseJsFile(fileRel, text, options = {}) {
           continue;
         }
 
-        // `export * [as ns] from "spec"` or `export { a, b as c } [from "spec"]`
-        if (nxt.value === "*" || nxt.value === "{") {
-          const stmtEnd = findStatementEnd(k + 1, endIdx);
+        // `export type { ... } [from "..."]`, `export type * from "..."`, `export type Foo = ...`
+        const isExportTypePrefix = nxt.type === "ident" && nxt.value === "type";
+        const checkIdx = isExportTypePrefix ? k + 2 : k + 1;
+        const checkTok = tokAt(checkIdx);
+
+        // `export [type] * [as ns] from "spec"` or `export [type] { a, b as c } [from "spec"]`
+        if (checkTok && (checkTok.value === "*" || checkTok.value === "{")) {
+          const stmtEnd = findStatementEnd(checkIdx, endIdx);
           let fromIdx = -1;
-          for (let j = k + 1; j <= stmtEnd; j += 1) {
+          for (let j = checkIdx; j <= stmtEnd; j += 1) {
             if (tokens[j].type === "ident" && tokens[j].value === "from" && tokAt(j + 1)?.type === "string") {
               fromIdx = j;
               break;
@@ -1738,22 +2131,28 @@ function parseJsFile(fileRel, text, options = {}) {
           const sourceSpec = fromIdx !== -1 ? tokens[fromIdx + 1].value : null;
           let impId = null;
           if (sourceSpec) {
-            impId = recordImportStatement(sourceSpec, tokens[fromIdx + 1], "reexport", [], t.line, t.column);
+            impId = recordImportStatement(sourceSpec, tokens[fromIdx + 1], "reexport", [], t.line, t.column, isExportTypePrefix);
           }
-          if (nxt.value === "*") {
-            const nsAlias = tokAt(k + 2)?.value === "as" && tokAt(k + 3)?.type === "ident" ? tokens[k + 3].value : "*";
+          if (checkTok.value === "*") {
+            const nsAlias = tokAt(checkIdx + 1)?.value === "as" && tokAt(checkIdx + 2)?.type === "ident" ? tokens[checkIdx + 2].value : "*";
             exportsList.push({
               exported: nsAlias,
               local: "*",
               fromSpec: sourceSpec,
               importId: impId,
               kind: "reexport",
+              isTypeOnly: isExportTypePrefix,
               line: t.line,
             });
           } else {
-            const closeB = findMatchingClose(k + 1, "{", "}");
-            let j = k + 2;
+            const closeB = findMatchingClose(checkIdx, "{", "}");
+            let j = checkIdx + 1;
             while (j < closeB) {
+              let itemTypeOnly = isExportTypePrefix;
+              if (tokens[j].type === "ident" && tokens[j].value === "type" && tokAt(j + 1)?.type === "ident" && tokAt(j + 1)?.value !== "as") {
+                itemTypeOnly = true;
+                j += 1;
+              }
               if (tokens[j].type === "ident" || tokens[j].type === "string") {
                 const locName = tokens[j].value;
                 if (tokAt(j + 1)?.value === "as" && (tokAt(j + 2)?.type === "ident" || tokAt(j + 2)?.type === "string")) {
@@ -1763,6 +2162,7 @@ function parseJsFile(fileRel, text, options = {}) {
                     fromSpec: sourceSpec,
                     importId: impId,
                     kind: sourceSpec ? "reexport" : "ref",
+                    isTypeOnly: itemTypeOnly,
                     line: tokens[j].line,
                   });
                   j += 3;
@@ -1773,6 +2173,7 @@ function parseJsFile(fileRel, text, options = {}) {
                     fromSpec: sourceSpec,
                     importId: impId,
                     kind: sourceSpec ? "reexport" : "ref",
+                    isTypeOnly: itemTypeOnly,
                     line: tokens[j].line,
                   });
                   j += 1;
@@ -1786,10 +2187,17 @@ function parseJsFile(fileRel, text, options = {}) {
           continue;
         }
 
-        // `export function / async function / class / const / let / var` -> parse declaration as exported!
+        // `export [abstract] function / class / const / let / var / interface / type / enum / declare / namespace`
         k = k + 1;
-        // Mark next declaration as exported via flag passed below
+        if (tokAt(k)?.value === "abstract") k += 1;
         const nextTok = tokAt(k);
+        if (nextTok && (nextTok.value === "interface" || nextTok.value === "type" || nextTok.value === "enum" || nextTok.value === "declare" || nextTok.value === "namespace")) {
+          const tsNext = parseTsDeclarationStmt(k, true, endIdx, scope, stepSink, nestedDepth);
+          if (tsNext !== -1) {
+            k = tsNext;
+            continue;
+          }
+        }
         if (nextTok && (nextTok.value === "function" || (nextTok.value === "async" && tokAt(k + 1)?.value === "function"))) {
           k = parseFunctionDecl(k, true, scope, stepSink, nestedDepth);
           continue;
@@ -1803,6 +2211,12 @@ function parseJsFile(fileRel, text, options = {}) {
           k = parseVarDecl(k, true, scope, stepSink, nestedDepth);
           continue;
         }
+        continue;
+      }
+
+      if (t.type === "ident" && t.value === "abstract" && tokAt(k + 1)?.value === "class") {
+        const { nextIdx } = parseClassDeclaration(k + 1, false, scope, stepSink, nestedDepth);
+        k = nextIdx;
         continue;
       }
 
@@ -2068,7 +2482,167 @@ function parseJsFile(fileRel, text, options = {}) {
     }
   }
 
-  function parseFunctionDecl(startIdx, isExported, scope, stepSink, nestedDepth) {
+  function parseTsDeclarationStmt(startIdx, isExported, endIdx, scope, stepSink, nestedDepth) {
+    const t0 = tokAt(startIdx);
+    if (!t0) return -1;
+
+    if (t0.value === "declare") {
+      let dk = startIdx + 1;
+      if (tokAt(dk)?.value === "global" && tokAt(dk + 1)?.value === "{") {
+        const cb = findMatchingClose(dk + 1, "{", "}");
+        return cb + 1;
+      }
+      if (tokAt(dk)?.value === "abstract") dk += 1;
+      const dt = tokAt(dk);
+      if (!dt) return startIdx + 1;
+      if (dt.value === "function" || (dt.value === "async" && tokAt(dk + 1)?.value === "function")) {
+        return parseFunctionDecl(dk, isExported, scope, stepSink, nestedDepth, true);
+      }
+      if (dt.value === "class") {
+        const { nextIdx } = parseClassDeclaration(dk, isExported, scope, stepSink, nestedDepth, true);
+        return nextIdx;
+      }
+      if (dt.value === "const" || dt.value === "let" || dt.value === "var") {
+        const sEnd = findStatementEnd(dk, endIdx);
+        const nameTok = tokAt(dk + 1);
+        if (nameTok?.type === "ident") {
+          scope.bindings.set(nameTok.value, { kind: "local_var", line: nameTok.line, isDeclaration: true });
+          if (nestedDepth === 0) {
+            addDef({
+              id: `decl:${fileRel}:${nameTok.value}@L${t0.line}`,
+              file: fileRel,
+              kind: "declaration",
+              name: nameTok.value,
+              qualname: nameTok.value,
+              line: t0.line,
+              endLine: tokens[sEnd].line,
+              selectionColumn: nameTok.column,
+              isDeclaration: true,
+              signature: `declare ${formatSliceText(dk, sEnd, 64)}`,
+              steps: [],
+            });
+            if (isExported) {
+              exportsList.push({ exported: nameTok.value, local: nameTok.value, kind: "declaration", line: t0.line });
+            }
+          }
+        }
+        return sEnd + 1;
+      }
+      if (dt.value === "interface" || dt.value === "type" || dt.value === "enum" || dt.value === "namespace" || dt.value === "module") {
+        return parseTsDeclarationStmt(dk, isExported, endIdx, scope, stepSink, nestedDepth, true);
+      }
+      const sEnd = findStatementEnd(startIdx, endIdx);
+      return sEnd + 1;
+    }
+
+    if (t0.value === "interface" && tokAt(startIdx + 1)?.type === "ident") {
+      const nameTok = tokens[startIdx + 1];
+      let k = startIdx + 2;
+      if (tokAt(k)?.value === "<") k = skipBalancedAngles(k);
+      while (k <= endIdx && tokens[k].value !== "{") k += 1;
+      const closeB = tokAt(k)?.value === "{" ? findMatchingClose(k, "{", "}") : k;
+      const iDef = addDef({
+        id: `iface:${fileRel}:${nameTok.value}@L${t0.line}`,
+        file: fileRel,
+        kind: "interface",
+        name: nameTok.value,
+        qualname: nameTok.value,
+        line: t0.line,
+        endLine: tokens[Math.min(closeB, n - 1)].line,
+        selectionColumn: nameTok.column,
+        isDeclaration: true,
+        isTypeDeclaration: true,
+        signature: `interface ${nameTok.value}`,
+        steps: [],
+      });
+      if (iDef && isExported && nestedDepth === 0) {
+        exportsList.push({ exported: nameTok.value, local: nameTok.value, defId: iDef.id, kind: "interface", isTypeOnly: true, line: t0.line });
+      }
+      return Math.min(closeB + 1, endIdx + 1);
+    }
+
+    if (t0.value === "type" && tokAt(startIdx + 1)?.type === "ident") {
+      const nameTok = tokens[startIdx + 1];
+      let k = startIdx + 2;
+      if (tokAt(k)?.value === "<") k = skipBalancedAngles(k);
+      if (tokAt(k)?.value !== "=") return -1;
+      const sEnd = findStatementEnd(k + 1, endIdx);
+      const tDef = addDef({
+        id: `type:${fileRel}:${nameTok.value}@L${t0.line}`,
+        file: fileRel,
+        kind: "type_alias",
+        name: nameTok.value,
+        qualname: nameTok.value,
+        line: t0.line,
+        endLine: tokens[sEnd].line,
+        selectionColumn: nameTok.column,
+        isDeclaration: true,
+        isTypeDeclaration: true,
+        signature: `type ${nameTok.value} = ${formatSliceText(k + 1, sEnd, 44)}`,
+        steps: [],
+      });
+      if (tDef && isExported && nestedDepth === 0) {
+        exportsList.push({ exported: nameTok.value, local: nameTok.value, defId: tDef.id, kind: "type_alias", isTypeOnly: true, line: t0.line });
+      }
+      return sEnd + 1;
+    }
+
+    if (t0.value === "enum" && tokAt(startIdx + 1)?.type === "ident") {
+      const nameTok = tokens[startIdx + 1];
+      let k = startIdx + 2;
+      while (k <= endIdx && tokens[k].value !== "{") k += 1;
+      const closeB = tokAt(k)?.value === "{" ? findMatchingClose(k, "{", "}") : k;
+      const eDef = addDef({
+        id: `enum:${fileRel}:${nameTok.value}@L${t0.line}`,
+        file: fileRel,
+        kind: "enum",
+        name: nameTok.value,
+        qualname: nameTok.value,
+        line: t0.line,
+        endLine: tokens[Math.min(closeB, n - 1)].line,
+        selectionColumn: nameTok.column,
+        isDeclaration: isDts,
+        isTypeDeclaration: isDts,
+        signature: `${isDts ? "declare " : ""}enum ${nameTok.value}`,
+        steps: [],
+      });
+      if (eDef) {
+        scope.bindings.set(nameTok.value, { kind: "local_def", defId: eDef.id, line: eDef.line });
+        if (isExported && nestedDepth === 0) {
+          exportsList.push({ exported: nameTok.value, local: nameTok.value, defId: eDef.id, kind: "enum", isTypeOnly: isDts, line: t0.line });
+        }
+      }
+      return Math.min(closeB + 1, endIdx + 1);
+    }
+
+    if ((t0.value === "namespace" || t0.value === "module") && (tokAt(startIdx + 1)?.type === "ident" || tokAt(startIdx + 1)?.type === "string")) {
+      const nameTok = tokens[startIdx + 1];
+      let k = startIdx + 2;
+      while (k <= endIdx && tokens[k].value !== "{" && tokens[k].value !== ";") k += 1;
+      if (tokAt(k)?.value === "{") {
+        const closeB = findMatchingClose(k, "{", "}");
+        addDef({
+          id: `decl:${fileRel}:${nameTok.value}@L${t0.line}`,
+          file: fileRel,
+          kind: "declaration",
+          name: nameTok.value,
+          qualname: nameTok.value,
+          line: t0.line,
+          endLine: tokens[closeB].line,
+          selectionColumn: nameTok.column,
+          isDeclaration: true,
+          signature: `namespace ${nameTok.value}`,
+          steps: [],
+        });
+        return closeB + 1;
+      }
+      return k + 1;
+    }
+
+    return -1;
+  }
+
+  function parseFunctionDecl(startIdx, isExported, scope, stepSink, nestedDepth, isDeclare = false, isDefaultExport = false) {
     let fk = startIdx;
     let isAsync = false;
     if (tokens[fk].value === "async") {
@@ -2077,16 +2651,65 @@ function parseJsFile(fileRel, text, options = {}) {
     }
     fk += 1; // skip 'function'
     if (tokAt(fk)?.value === "*") fk += 1;
-    const nameTok = tokAt(fk);
-    if (!nameTok || nameTok.type !== "ident" || tokAt(fk + 1)?.value !== "(") {
+    let nameTok = tokAt(fk);
+    let fnName = isDefaultExport ? "default" : "<anonymous>";
+    let pIdx = fk;
+    if (nameTok && nameTok.type === "ident") {
+      fnName = nameTok.value;
+      pIdx = fk + 1;
+    }
+    if (tokAt(pIdx)?.value === "<") {
+      pIdx = skipBalancedAngles(pIdx);
+    }
+    if (tokAt(pIdx)?.value !== "(") {
       return startIdx + 1;
     }
-    const fnName = nameTok.value;
-    const closeP = findMatchingClose(fk + 1, "(", ")");
-    if (tokAt(closeP + 1)?.value !== "{") return closeP + 1;
-    const closeB = findMatchingClose(closeP + 1, "{", "}");
-    const { params, boundNames } = parseParamNames(fk + 1, closeP);
+    const closeP = findMatchingClose(pIdx, "(", ")");
+    let afterP = closeP + 1;
+    if (tokAt(afterP)?.value === ":") {
+      afterP = skipTypeAnnotationUntil(afterP + 1, new Set(["{", ";", "}"]));
+    }
+    const { params, boundNames } = parseParamNames(pIdx, closeP);
     const qual = scope.ownerDef ? `${scope.ownerDef.qualname}.${fnName}` : fnName;
+    const overloadKey = `${scope.ownerDef ? scope.ownerDef.id : "root"}::${fnName}`;
+
+    if (tokAt(afterP)?.value !== "{") {
+      const ovSig = `${isDeclare || isDts ? "declare " : ""}${fnName}(${params.map((p) => p.name).join(", ")})`;
+      if (isDeclare || isDts) {
+        const declDef = nestedDepth < MAX_JS_NESTED_DEPTH ? addDef({
+          id: `decl:${fileRel}:${qual}@L${tokens[startIdx].line}`,
+          file: fileRel,
+          kind: "declaration",
+          name: fnName,
+          qualname: qual,
+          line: tokens[startIdx].line,
+          endLine: tokens[Math.min(afterP, n - 1)].line,
+          selectionColumn: nameTok?.column || tokens[startIdx].column,
+          isAsync,
+          isDeclaration: true,
+          params,
+          parentId: scope.ownerDef ? scope.ownerDef.id : null,
+          signature: ovSig,
+          steps: [],
+          returns: [],
+        }) : null;
+        if (declDef && fnName !== "<anonymous>") {
+          scope.bindings.set(fnName, { kind: "local_def", defId: declDef.id, line: declDef.line, isDeclaration: true });
+          if (isExported && !scope.ownerDef) {
+            exportsList.push({ exported: isDefaultExport ? "default" : fnName, local: fnName, defId: declDef.id, kind: "declaration", line: declDef.line });
+          }
+        }
+      } else {
+        const list = pendingOverloads.get(overloadKey) || [];
+        list.push({ line: tokens[startIdx].line, signature: ovSig });
+        pendingOverloads.set(overloadKey, list);
+      }
+      return tokAt(afterP)?.value === ";" ? afterP + 1 : afterP;
+    }
+
+    const closeB = findMatchingClose(afterP, "{", "}");
+    const overloads = pendingOverloads.get(overloadKey) || [];
+    if (overloads.length > 0) pendingOverloads.delete(overloadKey);
     const kind = scope.ownerDef ? "nested_function" : "function";
     const defId = `fn:${fileRel}:${qual}@L${tokens[startIdx].line}`;
     const fnDef = nestedDepth < MAX_JS_NESTED_DEPTH ? addDef({
@@ -2097,9 +2720,11 @@ function parseJsFile(fileRel, text, options = {}) {
       qualname: qual,
       line: tokens[startIdx].line,
       endLine: tokens[closeB].line,
-      selectionColumn: nameTok.column,
+      selectionColumn: nameTok?.column || tokens[startIdx].column,
       isAsync,
       params,
+      overloads: overloads.length > 0 ? overloads : undefined,
+      overloadCount: overloads.length,
       parentId: scope.ownerDef ? scope.ownerDef.id : null,
       signature: `${isAsync ? "async " : ""}${qual}(${params.map((p) => p.name).join(", ")})`,
       steps: [],
@@ -2107,15 +2732,17 @@ function parseJsFile(fileRel, text, options = {}) {
     }) : null;
 
     if (fnDef) {
-      scope.bindings.set(fnName, { kind: "local_def", defId: fnDef.id, line: fnDef.line });
-      if (isExported && !scope.ownerDef) {
-        exportsList.push({ exported: fnName, local: fnName, defId: fnDef.id, kind: "function", line: fnDef.line });
+      if (fnName !== "default" && fnName !== "<anonymous>") {
+        scope.bindings.set(fnName, { kind: "local_def", defId: fnDef.id, line: fnDef.line });
+      }
+      if ((isExported || isDefaultExport) && !scope.ownerDef) {
+        exportsList.push({ exported: isDefaultExport ? "default" : fnName, local: fnName, defId: fnDef.id, kind: "function", line: fnDef.line });
       }
       const fnScope = makeScope(scope, fnDef, scope.classDef);
       for (const bn of boundNames) fnScope.bindings.set(bn, { kind: "param" });
-      scanBlockStatements(closeP + 2, closeB - 1, fnScope, fnDef.steps, nestedDepth + 1);
+      scanBlockStatements(afterP + 1, closeB - 1, fnScope, fnDef.steps, nestedDepth + 1);
     } else {
-      scanBlockStatements(closeP + 2, closeB - 1, makeScope(scope, scope.ownerDef, scope.classDef), stepSink, nestedDepth + 1);
+      scanBlockStatements(afterP + 1, closeB - 1, makeScope(scope, scope.ownerDef, scope.classDef), stepSink, nestedDepth + 1);
     }
     return closeB + 1;
   }
@@ -2180,8 +2807,12 @@ function parseJsFile(fileRel, text, options = {}) {
 
       if (lhsTok.type === "ident") {
         const varName = lhsTok.value;
-        if (tokAt(k + 1)?.value === "=") {
-          const rhsStart = k + 2;
+        let eqIdx = k + 1;
+        if (tokAt(eqIdx)?.value === ":") {
+          eqIdx = skipTypeAnnotationUntil(eqIdx + 1, new Set(["=", ",", ";"]));
+        }
+        if (tokAt(eqIdx)?.value === "=") {
+          const rhsStart = eqIdx + 1;
           const rhsEnd = findInitializerEnd(rhsStart, stmtEnd);
 
           // 1. `const mod = require("./x")`
@@ -2594,6 +3225,28 @@ function parseJsFile(fileRel, text, options = {}) {
   const rootScope = makeScope(null, null, null);
   scanBlockStatements(0, n - 1, rootScope, topLevelCalls, 0);
 
+  for (const [ovKey, list] of pendingOverloads.entries()) {
+    const fnName = ovKey.split("::").pop();
+    const first = list[0];
+    if (first && fnName) {
+      addDef({
+        id: `decl:${fileRel}:${fnName}@L${first.line}`,
+        file: fileRel,
+        kind: "declaration",
+        name: fnName,
+        qualname: fnName,
+        line: first.line,
+        endLine: first.line,
+        selectionColumn: 1,
+        isDeclaration: true,
+        overloads: list,
+        overloadCount: list.length,
+        signature: first.signature,
+        steps: [],
+      });
+    }
+  }
+
   // Resolve local ref exports to actual defIds in this file
   for (const exp of exportsList) {
     if (!exp.defId && exp.local && rootScope.bindings.has(exp.local)) {
@@ -2606,6 +3259,7 @@ function parseJsFile(fileRel, text, options = {}) {
         exp.importedName = b.importedName;
         exp.importId = b.importId;
         exp.kind = "reexport";
+        if (b.isTypeOnly) exp.isTypeOnly = true;
       }
     }
   }

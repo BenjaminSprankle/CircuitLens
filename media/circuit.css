@@ -735,6 +735,7 @@ body {
 }
 
 .wire-mode-detailed .wire-pulse.kind-import { stroke: var(--wire-import); }
+.wire-mode-detailed .wire-pulse.kind-type_import { stroke: #64748b; }
 .wire-mode-detailed .wire-pulse.kind-call { stroke: var(--wire-call); }
 .wire-mode-detailed .wire-pulse.kind-data,
 .wire-mode-detailed .wire-pulse.kind-inherits { stroke: var(--wire-data); }
@@ -915,6 +916,7 @@ body {
 }
 
 .wire-mode-detailed .wire-path.kind-import { stroke: var(--wire-import); }
+.wire-mode-detailed .wire-path.kind-type_import { stroke: #94a3b8; stroke-dasharray: 4 3; opacity: 0.78; }
 .wire-mode-detailed .wire-path.kind-call { stroke: var(--wire-call); }
 .wire-mode-detailed .wire-path.kind-data,
 .wire-mode-detailed .wire-path.kind-inherits { stroke: var(--wire-data); }
@@ -2719,6 +2721,18 @@ body {
   stroke-width: 0.9;
 }
 
+.chip-lang-pill.lang-typescript {
+  fill: rgba(59, 130, 246, 0.18);
+  stroke: rgba(96, 165, 250, 0.55);
+  stroke-width: 0.9;
+}
+
+.chip-lang-pill.lang-java {
+  fill: rgba(249, 115, 22, 0.18);
+  stroke: rgba(251, 146, 60, 0.55);
+  stroke-width: 0.9;
+}
+
 .chip-lang-text {
   font-family: var(--font-mono);
   font-size: 9px;
@@ -2745,6 +2759,14 @@ body {
 
 .chip-lang-text.lang-javascript {
   fill: #fde047;
+}
+
+.chip-lang-text.lang-typescript {
+  fill: #93c5fd;
+}
+
+.chip-lang-text.lang-java {
+  fill: #fdba74;
 }
 
 .wire-swatch.script-ref {

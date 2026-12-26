@@ -571,6 +571,7 @@ function parseCssText(cssText, options = {}) {
   const imports = [];
   const atRules = [];
   const rules = [];
+  const assetUrls = [];
   let rulesCapped = false;
   let totalRulesSeen = 0;
   let truncatedAtLine = null;
@@ -664,9 +665,20 @@ function parseCssText(cssText, options = {}) {
       const bodyItems = splitRuleBodyItems(clean, item.openBrace + 1, item.closeBrace);
       for (const bi of bodyItems) {
         if (bi.kind === "stmt") {
-          const parsed = parseDeclarations(clean.slice(bi.start, bi.end), lineStarts, bi.start, baseLine, baseCol);
+          const stmtText = clean.slice(bi.start, bi.end);
+          const parsed = parseDeclarations(stmtText, lineStarts, bi.start, baseLine, baseCol);
           for (const d of parsed) {
             if (ruleDecls.length < MAX_DECLS_PER_RULE) ruleDecls.push(d);
+            if (assetUrls.length < 160 && /url\(/i.test(d.value)) {
+              const urlRe = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/gi;
+              let um;
+              while ((um = urlRe.exec(d.value)) !== null) {
+                const rawTarget = (um[1] ?? um[2] ?? um[3] ?? "").trim();
+                if (rawTarget && assetUrls.length < 160) {
+                  assetUrls.push({ kind: "css_url", rawTarget, prop: d.prop, line: d.line, column: d.column });
+                }
+              }
+            }
           }
         }
       }
@@ -710,6 +722,7 @@ function parseCssText(cssText, options = {}) {
     imports,
     atRules,
     rules,
+    assetUrls,
     rulesCapped,
     rulesCapLimit: maxRules,
     totalRulesSeen,

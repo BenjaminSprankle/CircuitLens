@@ -10,10 +10,13 @@ const { NavigationState } = require("./src/navigationState");
 const { buildWebviewHtml } = require("./src/webviewHtml");
 const { buildWalkthrough, buildFileWalkthrough, buildFunctionWalkthrough } = require("./src/walkthrough");
 const { buildDataFlowIndex, normalizeLevel } = require("./media/dataflowTrace");
+const { ProviderRuntime } = require("./src/providerRuntime");
+const { isRelevantConfigChange, formatLanguageLabel } = require("./src/languageAdapters");
 
 const LEVEL_STATE_KEY = "circuitlens.experienceLevel";
 const WIRE_MODE_STATE_KEY = "circuitlens.wireMode";
 const MAX_DETAIL_CACHE_FILES = 12;
+const MAX_INDEXING_AUTO_RETRIES = 3;
 
 let currentPanel = null;
 let currentNav = null;
@@ -24,11 +27,38 @@ let currentCallableTarget = null;
 let scanSequence = 0;
 let panelRoot = null;
 let liveDiagManager = null;
+let providerRuntime = null;
+let currentDisabledLanguages = new Set();
+let autoRetryTimer = null;
+let autoRetryCount = 0;
+let recoveryDebounceTimer = null;
+let isScanningNow = false;
 let currentCacheFile = null;
 let cacheSeq = 0;
 let pendingActiveTarget = null;
 let panelDisposables = [];
 const fileDetailCache = new Map();
+
+function clearRecoveryTimers() {
+  if (autoRetryTimer) {
+    clearTimeout(autoRetryTimer);
+    autoRetryTimer = null;
+  }
+  if (recoveryDebounceTimer) {
+    clearTimeout(recoveryDebounceTimer);
+    recoveryDebounceTimer = null;
+  }
+}
+
+function scheduleRecoveryScan(context, delayMs = 450) {
+  if (!currentPanel || !panelRoot) return;
+  if (recoveryDebounceTimer) clearTimeout(recoveryDebounceTimer);
+  recoveryDebounceTimer = setTimeout(() => {
+    recoveryDebounceTimer = null;
+    if (!currentPanel || !panelRoot || isScanningNow) return;
+    scanAndRender(context);
+  }, delayMs);
+}
 
 function disposePanelListeners() {
   while (panelDisposables.length > 0) {
@@ -39,7 +69,7 @@ function disposePanelListeners() {
   }
 }
 
-const SUPPORTED_LANGUAGES = new Set(["python", "cpp", "javascript", "html", "css"]);
+const SUPPORTED_LANGUAGES = new Set(["python", "cpp", "javascript", "typescript", "java", "html", "css"]);
 
 function getActiveEditorTarget(root) {
   const ed = vscode.window.activeTextEditor;
@@ -49,7 +79,7 @@ function getActiveEditorTarget(root) {
     languageId: doc.languageId,
     hasCppContext: doc.languageId === "cpp",
   });
-  if (!SUPPORTED_LANGUAGES.has(lang)) return null;
+  if (!SUPPORTED_LANGUAGES.has(lang) || currentDisabledLanguages.has(lang)) return null;
   const rel = path.relative(root, doc.uri.fsPath);
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
   return { relPath: rel.split(path.sep).join("/"), language: lang };
@@ -121,6 +151,8 @@ async function ensureFileDetail(context, fileId, expectedScanId) {
     detail = await inspectWorkspaceFile(panelRoot, fileId, {
       extensionRoot: context.extensionPath,
       pythonPath,
+      providerRuntime,
+      disabledLanguages: currentDisabledLanguages,
     });
     if (expectedScanId !== scanSequence || !currentGraph) return null;
     if (detail && !detail.error) {
@@ -304,7 +336,7 @@ async function scanAndRender(context, initialFileRel) {
   if (!workspaceRoot) {
     currentPanel.webview.postMessage({
       type: "error",
-      message: "Open a folder or Python/C++/HTML/CSS file in VS Code first so CircuitLens has a workspace to scan.",
+      message: "Open a folder or Python/C++/JS/TS/Java/HTML/CSS file in VS Code first so CircuitLens has a workspace to scan.",
     });
     return;
   }
@@ -328,6 +360,8 @@ async function scanAndRender(context, initialFileRel) {
   pendingActiveTarget = null;
 
   // Release stale graph references early so GC can reclaim previous scan during Python execution.
+  clearRecoveryTimers();
+  isScanningNow = true;
   if (liveDiagManager) {
     liveDiagManager.setPanelInactive();
   }
@@ -343,6 +377,7 @@ async function scanAndRender(context, initialFileRel) {
     const graph = await analyzeWorkspace(workspaceRoot, {
       extensionRoot: context.extensionPath,
       vscode,
+      providerRuntime,
       pythonPath,
       maxFiles,
       mode: "auto",
@@ -358,6 +393,9 @@ async function scanAndRender(context, initialFileRel) {
     const level = readSavedLevel(context);
     const wireMode = readSavedWireMode(context);
     currentGraph = graph;
+    currentDisabledLanguages = new Set(
+      Array.isArray(graph?.disabledLanguages) ? graph.disabledLanguages.map((d) => d.language).filter(Boolean) : []
+    );
     currentDfIndex = graph && graph.dataFlow ? buildDataFlowIndex(graph.dataFlow) : null;
     currentNav = new NavigationState(graph);
 
@@ -378,8 +416,14 @@ async function scanAndRender(context, initialFileRel) {
       }
     }
 
-    // Rescan preserves the current view. An explicit null requests the whole map.
-    const targetFile = initialFileRel === undefined ? previousFileId : initialFileRel;
+    // Rescan preserves the current view (unless that language was disabled). An explicit null requests the whole map.
+    let targetFile = initialFileRel === undefined ? previousFileId : initialFileRel;
+    if (targetFile) {
+      const targetLang = detectFileLanguage(targetFile, { hasCppContext: true });
+      if (currentDisabledLanguages.has(targetLang)) {
+        targetFile = null;
+      }
+    }
     if (targetFile) {
       currentNav.openFile(targetFile);
       if (currentGraph.analysisProfile === "scalable-summary") {
@@ -404,12 +448,33 @@ async function scanAndRender(context, initialFileRel) {
         ? buildFileWalkthrough(activeFile, activeDf, { level, graph: currentGraph })
         : null,
     });
+
+    // Bounded automatic retry ONLY when a provider is actively indexing (never loop indefinitely)
+    const indexingLangs = (currentGraph.disabledLanguages || []).filter((d) => d.shouldAutoRetry);
+    if (indexingLangs.length > 0 && autoRetryCount < MAX_INDEXING_AUTO_RETRIES) {
+      const delayMs = 2000 * (2 ** autoRetryCount);
+      autoRetryCount += 1;
+      autoRetryTimer = setTimeout(() => {
+        autoRetryTimer = null;
+        if (panel !== currentPanel || scanId !== scanSequence || isScanningNow) return;
+        if (providerRuntime) {
+          for (const d of indexingLangs) providerRuntime.invalidateReadiness(d.language);
+        }
+        scanAndRender(context);
+      }, delayMs);
+    } else if (indexingLangs.length === 0) {
+      autoRetryCount = 0;
+    }
   } catch (err) {
     if (panel !== currentPanel || scanId !== scanSequence) return;
     currentPanel.webview.postMessage({
       type: "error",
       message: err instanceof Error ? err.message : String(err),
     });
+  } finally {
+    if (scanId === scanSequence) {
+      isScanningNow = false;
+    }
   }
 }
 
@@ -546,6 +611,9 @@ function openPanel(context, initialFileRel = null) {
 
   panelDisposables.push(
     panel.onDidDispose(() => {
+      clearRecoveryTimers();
+      isScanningNow = false;
+      autoRetryCount = 0;
       if (liveDiagManager) {
         liveDiagManager.setPanelInactive();
       }
@@ -574,6 +642,8 @@ function openPanel(context, initialFileRel = null) {
           await scanAndRender(context, initialFileRel);
           break;
         case "refresh":
+          autoRetryCount = 0;
+          if (providerRuntime) providerRuntime.invalidateReadiness();
           await scanAndRender(context);
           break;
         case "setWireMode":
@@ -757,6 +827,8 @@ function openPanel(context, initialFileRel = null) {
                 maxHtmlElements: 12000,
                 maxCssRules: 12000,
                 linkedCssFiles,
+                providerRuntime,
+                disabledLanguages: currentDisabledLanguages,
                 shouldCancel: () => panel !== currentPanel || scanIdAtReq !== scanSequence,
               });
               if (panel !== currentPanel || scanIdAtReq !== scanSequence || !currentGraph) break;
@@ -823,6 +895,8 @@ function openPanel(context, initialFileRel = null) {
                 forOmitted: true,
                 maxHtmlElements: 4000,
                 maxCssRules: 3000,
+                providerRuntime,
+                disabledLanguages: currentDisabledLanguages,
                 shouldCancel: () => panel !== currentPanel || scanIdAtReq !== scanSequence,
               });
               if (panel !== currentPanel || scanIdAtReq !== scanSequence) break;
@@ -867,6 +941,11 @@ function openPanel(context, initialFileRel = null) {
  * @param {vscode.ExtensionContext} context
  */
 function activate(context) {
+  providerRuntime = new ProviderRuntime({ vscode });
+  currentDisabledLanguages = new Set();
+  autoRetryCount = 0;
+  isScanningNow = false;
+
   liveDiagManager = new LiveDiagnosticsManager({
     vscode,
     onPatch: (patch) => {
@@ -911,7 +990,18 @@ function activate(context) {
     context.subscriptions.push(
       vscode.workspace.onDidChangeTextDocument((ev) => {
         if (ev && ev.document && ev.document.uri && Array.isArray(ev.contentChanges) && ev.contentChanges.length > 0) {
+          if (providerRuntime) providerRuntime.invalidateUri(ev.document.uri);
           liveDiagManager.markFileScopeStale(ev.document.uri);
+        }
+      })
+    );
+  }
+
+  if (vscode.workspace && typeof vscode.workspace.onDidSaveTextDocument === "function") {
+    context.subscriptions.push(
+      vscode.workspace.onDidSaveTextDocument((doc) => {
+        if (doc && doc.uri && providerRuntime) {
+          providerRuntime.invalidateUri(doc.uri);
         }
       })
     );
@@ -920,7 +1010,70 @@ function activate(context) {
   if (vscode.workspace && typeof vscode.workspace.onDidDeleteFiles === "function") {
     context.subscriptions.push(
       vscode.workspace.onDidDeleteFiles((ev) => {
+        if (providerRuntime && Array.isArray(ev?.files)) {
+          for (const uri of ev.files) providerRuntime.invalidateUri(uri);
+        }
         liveDiagManager.handleFilesDeleted(ev);
+      })
+    );
+  }
+
+  if (vscode.workspace && typeof vscode.workspace.onDidCreateFiles === "function") {
+    context.subscriptions.push(
+      vscode.workspace.onDidCreateFiles((ev) => {
+        if (providerRuntime && Array.isArray(ev?.files)) {
+          for (const uri of ev.files) providerRuntime.invalidateUri(uri);
+        }
+      })
+    );
+  }
+
+  if (vscode.workspace && typeof vscode.workspace.onDidRenameFiles === "function") {
+    context.subscriptions.push(
+      vscode.workspace.onDidRenameFiles((ev) => {
+        if (providerRuntime && Array.isArray(ev?.files)) {
+          for (const item of ev.files) {
+            if (item?.oldUri) providerRuntime.invalidateUri(item.oldUri);
+            if (item?.newUri) providerRuntime.invalidateUri(item.newUri);
+          }
+        }
+      })
+    );
+  }
+
+  if (vscode.extensions && typeof vscode.extensions.onDidChange === "function") {
+    context.subscriptions.push(
+      vscode.extensions.onDidChange(() => {
+        if (providerRuntime) providerRuntime.invalidateReadiness();
+        autoRetryCount = 0;
+        if (currentPanel && (currentDisabledLanguages.size > 0 || !currentGraph)) {
+          scheduleRecoveryScan(context, 600);
+        }
+      })
+    );
+  }
+
+  if (vscode.workspace && typeof vscode.workspace.onDidChangeConfiguration === "function") {
+    context.subscriptions.push(
+      vscode.workspace.onDidChangeConfiguration((ev) => {
+        if (!isRelevantConfigChange(ev)) return;
+        if (providerRuntime) providerRuntime.invalidateReadiness();
+        autoRetryCount = 0;
+        if (currentPanel) {
+          scheduleRecoveryScan(context, 450);
+        }
+      })
+    );
+  }
+
+  if (vscode.workspace && typeof vscode.workspace.onDidGrantWorkspaceTrust === "function") {
+    context.subscriptions.push(
+      vscode.workspace.onDidGrantWorkspaceTrust(() => {
+        if (providerRuntime) providerRuntime.invalidateAll();
+        autoRetryCount = 0;
+        if (currentPanel) {
+          scheduleRecoveryScan(context, 300);
+        }
       })
     );
   }
@@ -940,7 +1093,9 @@ function activate(context) {
       vscode.debug.registerDebugAdapterTrackerFactory("pwa-node", trackerFactory),
       vscode.debug.registerDebugAdapterTrackerFactory("pwa-chrome", trackerFactory),
       vscode.debug.registerDebugAdapterTrackerFactory("pwa-msedge", trackerFactory),
-      vscode.debug.registerDebugAdapterTrackerFactory("node-terminal", trackerFactory)
+      vscode.debug.registerDebugAdapterTrackerFactory("node-terminal", trackerFactory),
+      vscode.debug.registerDebugAdapterTrackerFactory("jdk", trackerFactory),
+      vscode.debug.registerDebugAdapterTrackerFactory("java", trackerFactory)
     );
   }
 
@@ -975,9 +1130,17 @@ function activate(context) {
           Boolean(currentGraph?.languages?.includes("cpp")),
       });
       if (SUPPORTED_LANGUAGES.has(lang)) {
-        const rel = path.relative(workspaceRoot, activeEditor.document.uri.fsPath);
-        if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
-          relPath = rel.split(path.sep).join("/");
+        if (currentDisabledLanguages.has(lang)) {
+          if (typeof vscode.window.showInformationMessage === "function") {
+            vscode.window.showInformationMessage(
+              `CircuitLens: ${formatLanguageLabel(lang)} is disabled because no working language provider is active.`
+            );
+          }
+        } else {
+          const rel = path.relative(workspaceRoot, activeEditor.document.uri.fsPath);
+          if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
+            relPath = rel.split(path.sep).join("/");
+          }
         }
       }
     }
@@ -994,9 +1157,17 @@ function activate(context) {
 }
 
 function deactivate() {
+  clearRecoveryTimers();
+  isScanningNow = false;
+  autoRetryCount = 0;
   disposePanelListeners();
   pendingActiveTarget = null;
   clearPass1CacheFile();
+  currentDisabledLanguages.clear();
+  if (providerRuntime) {
+    providerRuntime.invalidateAll();
+    providerRuntime = null;
+  }
   if (liveDiagManager) {
     liveDiagManager.setPanelInactive();
     liveDiagManager.debugSessions.clear();
