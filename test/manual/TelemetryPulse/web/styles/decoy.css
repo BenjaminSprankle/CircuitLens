@@ -1,0 +1,8 @@
+/* Unlinked CSS decoy: must never guess matches onto dashboard.html */
+.pulse-header {
+  color: red;
+}
+
+.metric-card {
+  background: magenta;
+}

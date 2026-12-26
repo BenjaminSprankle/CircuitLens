@@ -1393,37 +1393,37 @@ class _FileReferenceAnalyzer:
                     )
             elif res_kind == "binding":
                 b = payload
-                if b["id"] not in self.broken_import_ids:
-                    self._add_internal(
-                        b["id"], scope_id, "call", f"uses {root_name}()", b["status"], line,
-                        f"Calls imported symbol {root_name}() from {b['module']}",
+                mod_consts = self.file_info.get("constants", {})
+                shadowed_after = (
+                    self.scopes[0].bindings.get(root_name) is b
+                    and root_name in mod_consts
+                    and mod_consts[root_name].get("line", 0) > b.get("line", 0)
+                )
+                if shadowed_after:
+                    self._add_unknown_call(
+                        node,
+                        "dynamic",
+                        f"{root_name}()",
+                        f"Module variable '{root_name}' shadows an earlier import.",
                     )
-                if b["status"] == "resolved" and b.get("targetFile") and b["id"] not in self.broken_import_ids:
-                    target_info = self.all_files.get(b["targetFile"])
-                    sym_name = b["symbol"] or root_name
-                    is_class = bool(target_info and sym_name in target_info["classes"])
-                    self.cross_file_calls.append({
-                        "targetFile": b["targetFile"],
-                        "symbol": sym_name,
-                        "kind": "data" if is_class else "call",
-                        "label": f"instantiates {sym_name}" if is_class else f"calls {sym_name}()",
-                        "line": line,
-                    })
-                elif b["status"] == "unresolved":
-                    mod_consts = self.file_info.get("constants", {})
-                    shadowed_after = (
-                        self.scopes[0].bindings.get(root_name) is b
-                        and root_name in mod_consts
-                        and mod_consts[root_name].get("line", 0) > b.get("line", 0)
-                    )
-                    if shadowed_after:
-                        self._add_unknown_call(
-                            node,
-                            "dynamic",
-                            f"{root_name}()",
-                            f"Module variable '{root_name}' shadows an earlier import.",
+                else:
+                    if b["id"] not in self.broken_import_ids:
+                        self._add_internal(
+                            b["id"], scope_id, "call", f"uses {root_name}()", b["status"], line,
+                            f"Calls imported symbol {root_name}() from {b['module']}",
                         )
-                    else:
+                    if b["status"] == "resolved" and b.get("targetFile") and b["id"] not in self.broken_import_ids:
+                        target_info = self.all_files.get(b["targetFile"])
+                        sym_name = b["symbol"] or root_name
+                        is_class = bool(target_info and sym_name in target_info["classes"])
+                        self.cross_file_calls.append({
+                            "targetFile": b["targetFile"],
+                            "symbol": sym_name,
+                            "kind": "data" if is_class else "call",
+                            "label": f"instantiates {sym_name}" if is_class else f"calls {sym_name}()",
+                            "line": line,
+                        })
+                    elif b["status"] == "unresolved":
                         self._add_unknown_call(
                             node,
                             "unresolved",
@@ -1580,6 +1580,21 @@ class _FileReferenceAnalyzer:
                 self._add_unknown_call(node, "dynamic", f"{full_name}()", "Dynamic import via importlib.import_module().")
                 return
 
+            mod_consts = self.file_info.get("constants", {})
+            shadowed_after = (
+                self.scopes[0].bindings.get(root_name) is b
+                and root_name in mod_consts
+                and mod_consts[root_name].get("line", 0) > b.get("line", 0)
+            )
+            if shadowed_after:
+                self._add_unknown_call(
+                    node,
+                    "unresolved",
+                    f"{full_name}()",
+                    f"Receiver '{root_name}' was reassigned after import; target of '.{chain[1]}()' is unresolved.",
+                )
+                return
+
             target_file, attr_name, _ = self._resolve_module_attr_chain(chain)
             if (
                 target_file
@@ -1631,27 +1646,13 @@ class _FileReferenceAnalyzer:
                     "line": line,
                 })
             elif b["status"] == "unresolved":
-                mod_consts = self.file_info.get("constants", {})
-                shadowed_after = (
-                    self.scopes[0].bindings.get(root_name) is b
-                    and root_name in mod_consts
-                    and mod_consts[root_name].get("line", 0) > b.get("line", 0)
+                self._add_unknown_call(
+                    node,
+                    "unresolved",
+                    full_name,
+                    f"Call '{full_name}()' targets unresolved or foreign module '{b['module']}'.",
+                    binding_id=b["id"],
                 )
-                if shadowed_after:
-                    self._add_unknown_call(
-                        node,
-                        "unresolved",
-                        f"{full_name}()",
-                        f"Receiver '{root_name}' was reassigned after import; target of '.{chain[1]}()' is unresolved.",
-                    )
-                else:
-                    self._add_unknown_call(
-                        node,
-                        "unresolved",
-                        full_name,
-                        f"Call '{full_name}()' targets unresolved or foreign module '{b['module']}'.",
-                        binding_id=b["id"],
-                    )
         elif lookup_kind == "local_cls":
             cls_info = lookup_val
             if cls_info["id"] != scope_id:

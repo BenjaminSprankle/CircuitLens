@@ -1,8 +1,8 @@
 {
   "name": "circuitlens",
   "displayName": "CircuitLens",
-  "description": "CircuitLens v1 — Circuitry-style code map for Python, C++, HTML, and CSS workspaces together with animated drill-down into file internals.",
-  "version": "1.1.0",
+  "description": "CircuitLens v1.2 — Circuitry-style code map for Python, C++, JavaScript, HTML, and CSS workspaces together with animated drill-down into file internals.",
+  "version": "1.2.0",
   "publisher": "circuitlens-local",
   "license": "MIT",
   "engines": {
@@ -16,6 +16,10 @@
     "python",
     "cpp",
     "c++",
+    "javascript",
+    "js",
+    "mjs",
+    "cjs",
     "html",
     "css",
     "visualization",
@@ -29,9 +33,11 @@
     "onCommand:circuitlens.openActiveFileCircuit",
     "workspaceContains:**/*.py",
     "workspaceContains:**/*.{cpp,cc,cxx,hpp,hh,hxx}",
+    "workspaceContains:**/*.{js,mjs,cjs}",
     "workspaceContains:**/*.{htm,html,css}",
     "onLanguage:python",
     "onLanguage:cpp",
+    "onLanguage:javascript",
     "onLanguage:html",
     "onLanguage:css"
   ],
@@ -53,7 +59,7 @@
       "editor/title": [
         {
           "command": "circuitlens.openWorkspaceMap",
-          "when": "editorLangId == python || editorLangId == cpp || editorLangId == html || editorLangId == css || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .cpp || resourceExtname == .cc || resourceExtname == .cxx || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .htm || resourceExtname == .html || resourceExtname == .css",
+          "when": "editorLangId == python || editorLangId == cpp || editorLangId == javascript || editorLangId == html || editorLangId == css || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .cpp || resourceExtname == .cc || resourceExtname == .cxx || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .js || resourceExtname == .mjs || resourceExtname == .cjs || resourceExtname == .htm || resourceExtname == .html || resourceExtname == .css",
           "group": "navigation"
         }
       ]

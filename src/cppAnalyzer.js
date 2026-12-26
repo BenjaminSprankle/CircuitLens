@@ -360,14 +360,24 @@ function matchCallItemToDef(item, targetFile, defsByFile) {
   return nameMatches.length > 1 ? { status: "ambiguous" } : { status: "none" };
 }
 
-async function linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById, defBudget, shouldCancel) {
+async function linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById, defBudget, shouldCancel, providerWaitMs = 0) {
   const declToDefId = new Map();
   let queries = 0;
+  let checkedDeclWait = false;
   for (const def of allDefsById.values()) {
     if (shouldCancel()) throw new Error("Scan cancelled");
     if (!def.isDeclaration || def.kind === "class") continue;
     if (queries++ >= defBudget) break;
-    const res = await safeExec(vscode, "vscode.executeDefinitionProvider", fileInfos.get(def.file).uri, makePos(vscode, def.selectionLine - 1, def.selectionColumn - 1));
+    let res = await safeExec(vscode, "vscode.executeDefinitionProvider", fileInfos.get(def.file).uri, makePos(vscode, def.selectionLine - 1, def.selectionColumn - 1));
+    if (!checkedDeclWait && res.ok && (!res.result || (Array.isArray(res.result) && res.result.length === 0)) && providerWaitMs > 0) {
+      const deadline = Date.now() + Math.min(providerWaitMs, 2000);
+      while (Date.now() < deadline && !shouldCancel()) {
+        await new Promise((r) => setTimeout(r, 250));
+        res = await safeExec(vscode, "vscode.executeDefinitionProvider", fileInfos.get(def.file).uri, makePos(vscode, def.selectionLine - 1, def.selectionColumn - 1));
+        if (res.ok && ((Array.isArray(res.result) && res.result.length > 0) || (!Array.isArray(res.result) && res.result))) break;
+      }
+    }
+    checkedDeclWait = true;
     if (!res.ok || !res.result) continue;
     const locs = Array.isArray(res.result) ? res.result : [res.result];
     for (const loc of locs) {
@@ -656,6 +666,13 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
           let targetDef = match.def;
           if (targetDef.isDeclaration && declToDefId.has(targetDef.id)) {
             targetDef = allDefsById.get(declToDefId.get(targetDef.id)) || targetDef;
+          } else if (targetDef.isDeclaration) {
+            // If CallHierarchy returned a header declaration before DefinitionProvider linked it,
+            // resolve ONLY if there is a unique non-declaration definition with the exact signature.
+            const exactImpls = Array.from(allDefsById.values()).filter(
+              (d) => !d.isDeclaration && d.kind !== "class" && !d.inAnonymousNamespace && !d.isTuPrivate && d.qualname === targetDef.qualname
+            );
+            if (exactImpls.length === 1) targetDef = exactImpls[0];
           }
           steps.push({ kind: "call", line: callLine, column: callCol, label: targetDef.qualname, status: "resolved", targetDefId: targetDef.id, targetFile: targetDef.file, targetLine: targetDef.line, targetName: targetDef.qualname });
           if (targetDef.file !== def.file) {
@@ -899,7 +916,7 @@ async function analyzeCppWorkspace(workspaceRoot, cppFiles, options = {}) {
     for (const d of extracted) allDefsById.set(d.id, d);
   }
 
-  const { declToDefId, defBudgetHit } = await linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById, defBudget, shouldCancel);
+  const { declToDefId, defBudgetHit } = await linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById, defBudget, shouldCancel, providerWaitMs);
   const ch = await queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsById, declToDefId, callHierarchyBudget, providerWaitMs, shouldCancel, options);
 
   const incomingByFile = new Map();

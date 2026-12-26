@@ -147,7 +147,7 @@ test("language router handles supported extensions, .h C++ context vs C, ignored
   const tmpUnsup = makeTempDir("cl-unsup-");
   try {
     writeFiles(tmpC, { "legacy.c": "int f(void) { return 0; }\n", "legacy.h": "int f(void);\n" });
-    writeFiles(tmpUnsup, { "README.txt": "hello\n", "app.js": "console.log(1);\n" });
+    writeFiles(tmpUnsup, { "README.txt": "hello\n", "notes.md": "# notes\n" });
     assert.equal(discoverWorkspaceFiles(tmpC).mode, "unsupported");
     const dU = discoverWorkspaceFiles(tmpUnsup);
     assert.equal(dU.mode, "unsupported");
@@ -395,3 +395,92 @@ window.addEventListener("load", () => setTimeout(() => {
     }
   }
 );
+
+test("warm C++ provider resolves CallHierarchy header declaration via unique signature fallback without extra .cpp->.hpp call edge", async () => {
+  const dir = makeTempDir("cl-cpp-warm-decl-");
+  try {
+    writeFiles(dir, {
+      "widget.hpp": [
+        "#pragma once",
+        "class Widget {",
+        "public:",
+        "    void render(int px);",
+        "};",
+      ].join("\n"),
+      "widget.cpp": [
+        '#include "widget.hpp"',
+        "// implementation below",
+        "void Widget::render(int px) {",
+        "    (void)px;",
+        "}",
+        "void draw_scene() {",
+        "    Widget w;",
+        "    w.render(16);",
+        "}",
+      ].join("\n"),
+    });
+
+    const mkUri = (fsPath) => ({ scheme: "file", fsPath, toString: () => `file:///${fsPath.replace(/\\/g, "/")}` });
+    const byRel = (rel) => mkUri(path.join(dir, rel));
+    const normRel = (u) => path.relative(dir, u.fsPath).replace(/\\/g, "/");
+    const mkRange = (sl, sc, el, ec) => ({ start: { line: sl, character: sc }, end: { line: el, character: ec } });
+    const SK = { Function: 11, Method: 5, Class: 4, Namespace: 2 };
+    const drawItem = {
+      name: "draw_scene()", kind: SK.Function, uri: byRel("widget.cpp"),
+      range: mkRange(5, 0, 8, 1), selectionRange: mkRange(5, 5, 5, 15),
+    };
+    const renderDeclItem = {
+      name: "Widget::render(int)", kind: SK.Method, uri: byRel("widget.hpp"),
+      range: mkRange(3, 4, 3, 25), selectionRange: mkRange(3, 9, 3, 15),
+    };
+
+    const warmVscode = {
+      SymbolKind: SK,
+      Position: class { constructor(l, c) { this.line = l; this.character = c; } },
+      Uri: { file: mkUri },
+      extensions: { getExtension: (id) => (id === "ms-vscode.cpptools" ? { isActive: true } : undefined) },
+      workspace: { isTrusted: true, textDocuments: [] },
+      commands: {
+        executeCommand: async (cmd, arg1, arg2) => {
+          if (cmd === "vscode.executeDocumentSymbolProvider") {
+            const rel = normRel(arg1);
+            if (rel === "widget.hpp") {
+              return [{
+                name: "Widget", kind: SK.Class, range: mkRange(1, 0, 4, 1), selectionRange: mkRange(1, 6, 1, 12),
+                children: [{ name: "render", detail: "(int px)", kind: SK.Method, range: mkRange(3, 4, 3, 25), selectionRange: mkRange(3, 9, 3, 15), children: [] }],
+              }];
+            }
+            if (rel === "widget.cpp") {
+              return [
+                { name: "Widget::render", detail: "(int px)", kind: SK.Method, range: mkRange(2, 0, 4, 1), selectionRange: mkRange(2, 13, 2, 19), children: [] },
+                { name: "draw_scene", detail: "()", kind: SK.Function, range: mkRange(5, 0, 8, 1), selectionRange: mkRange(5, 5, 5, 15), children: [] },
+              ];
+            }
+          }
+          // Simulate DefinitionProvider returning empty on header declaration line while CallHierarchy points to header declaration
+          if (cmd === "vscode.executeDefinitionProvider") return [];
+          if (cmd === "vscode.prepareCallHierarchy" && normRel(arg1) === "widget.cpp" && arg2.line === 5) return [drawItem];
+          if (cmd === "vscode.provideOutgoingCalls" && arg1 === drawItem) {
+            return [{ to: renderDeclItem, fromRanges: [mkRange(7, 6, 7, 12)] }];
+          }
+          return [];
+        },
+      },
+    };
+
+    const graph = await analyzeWorkspace(dir, { extensionRoot: EXTENSION_ROOT, vscode: warmVscode });
+    const drawDef = graph.hierarchy.definitions.find((d) => d.file === "widget.cpp" && (d.name === "draw_scene" || d.name === "draw_scene()"));
+    assert.ok(drawDef);
+    assert.equal(drawDef.steps.length, 1);
+    assert.equal(drawDef.steps[0].status, "resolved");
+    assert.equal(drawDef.steps[0].targetFile, "widget.cpp", "Should remap header declaration to unique .cpp definition");
+    assert.equal(drawDef.steps[0].targetLine, 3);
+
+    const spuriousCppToHppCall = (graph.workspaceEdges || []).find(
+      (e) => e.source === "widget.cpp" && e.target === "widget.hpp" && e.kind === "call"
+    );
+    assert.equal(spuriousCppToHppCall, undefined, "Must not emit spurious .cpp -> .hpp call edge");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

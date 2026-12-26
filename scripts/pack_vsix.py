@@ -57,7 +57,7 @@ def build_manifest(pkg: dict) -> str:
     <Identity Language="en-US" Id="{name}" Version="{version}" Publisher="{publisher}"/>
     <DisplayName>{display_name}</DisplayName>
     <Description xml:space="preserve">{description}</Description>
-    <Tags>python,visualization,architecture,ast,circuit</Tags>
+    <Tags>python,cpp,javascript,html,css,visualization,architecture,ast,circuit</Tags>
     <Categories>Visualization,Programming Languages</Categories>
     <GalleryFlags>Public</GalleryFlags>
     <Properties>

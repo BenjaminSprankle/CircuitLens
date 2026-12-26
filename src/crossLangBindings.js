@@ -1,5 +1,6 @@
 const fs = require("fs");
 const path = require("path");
+const { resolveWebReference } = require("./webAnalyzer");
 
 const MAX_BINDING_READ_BYTES = 2 * 1024 * 1024;
 
@@ -1021,6 +1022,109 @@ function linkPythonWebResourceRefs(pyGraph, webGraph) {
   return { extraEdges, linkedResourceCount };
 }
 
+/**
+ * Link explicit HTML <script src="..."> references to scanned local JS/MJS/CJS files.
+ * Uses safe relative path resolution (no basename guesses, no external URLs, no runtime execution).
+ */
+function linkHtmlScriptRefs(webGraph, jsGraph) {
+  const jsFiles = jsGraph?.files || [];
+  if (jsFiles.length === 0) return { extraEdges: [], linkedScriptCount: 0 };
+
+  const jsFileMap = new Map(jsFiles.map((f) => [f.id, f]));
+  const jsFileSet = new Set(jsFiles.map((f) => f.id));
+  const lowerJsMap = new Map(jsFiles.map((f) => [f.id.toLowerCase(), f.id]));
+  const jsDefsByFile = new Map();
+  for (const d of jsGraph?.hierarchy?.definitions || []) {
+    if (!d || !d.file) continue;
+    if (!jsDefsByFile.has(d.file)) jsDefsByFile.set(d.file, []);
+    jsDefsByFile.get(d.file).push(d);
+  }
+  const htmlDocDefByFile = new Map(
+    (webGraph?.hierarchy?.definitions || [])
+      .filter((d) => d && d.kind === "html_document")
+      .map((d) => [d.file, d])
+  );
+
+  const buckets = new Map();
+  let linkedScriptCount = 0;
+
+  for (const htmlFile of webGraph?.files || []) {
+    if (!htmlFile || htmlFile.language !== "html") continue;
+    const inputs = htmlFile.internal?.inputs || [];
+    const docDef = htmlDocDefByFile.get(htmlFile.id) || null;
+
+    for (const inp of inputs) {
+      if (!inp || inp.webKind !== "script_ref") continue;
+      const res = resolveWebReference(htmlFile.id, inp.module, jsFileSet, lowerJsMap);
+      if (res.status !== "resolved" || !res.targetFile) continue;
+
+      const targetJs = jsFileMap.get(res.targetFile);
+      if (!targetJs) continue;
+
+      linkedScriptCount += 1;
+      inp.targetFile = targetJs.id;
+      inp.status = "resolved";
+      inp.detail = `HTML <script src="${inp.module}"> loads ${targetJs.id} (static reference, never executed)`;
+
+      targetJs.incomingFiles = Array.from(new Set([...(targetJs.incomingFiles || []), htmlFile.id])).sort();
+      targetJs.jsMeta = targetJs.jsMeta || {};
+      targetJs.jsMeta.linkedByHtml = Array.from(new Set([...(targetJs.jsMeta.linkedByHtml || []), htmlFile.id])).sort();
+
+      const jsDefs = jsDefsByFile.get(targetJs.id) || [];
+      const targetDef =
+        jsDefs.find((d) => d.kind === "entrypoint") ||
+        jsDefs.find((d) => d.kind !== "class") ||
+        jsDefs[0] ||
+        null;
+
+      if (docDef && Array.isArray(docDef.steps)) {
+        docDef.steps.push({
+          kind: "script_ref",
+          status: "resolved",
+          line: inp.line || 1,
+          column: inp.column || 1,
+          label: `script: ${targetJs.id}`,
+          targetDefId: targetDef ? targetDef.id : null,
+          targetFile: targetJs.id,
+          targetLine: targetDef ? targetDef.line : null,
+          targetColumn: targetDef ? targetDef.selectionColumn || 1 : null,
+          targetName: targetJs.id,
+          detail: inp.detail,
+        });
+      }
+
+      const key = `${htmlFile.id}->${targetJs.id}`;
+      if (!buckets.has(key)) {
+        buckets.set(key, {
+          id: `ws:web:script:${key}`,
+          source: htmlFile.id,
+          target: targetJs.id,
+          kind: "script_ref",
+          status: "resolved",
+          symbols: [],
+          lines: [],
+          isCrossLanguage: true,
+        });
+      }
+      const b = buckets.get(key);
+      if (inp.module && !b.symbols.includes(inp.module)) b.symbols.push(inp.module);
+      if (Number.isInteger(inp.line) && !b.lines.includes(inp.line)) b.lines.push(inp.line);
+    }
+  }
+
+  const extraEdges = Array.from(buckets.values()).map((b) => {
+    const preview = b.symbols.slice(0, 2).join(", ") + (b.symbols.length > 2 ? ` +${b.symbols.length - 2}` : "");
+    return {
+      ...b,
+      label: preview ? `script: ${preview}` : "script",
+      lines: b.lines.sort((a, c) => a - c),
+      detail: `HTML <script src> link from ${b.source} to ${b.target}${preview ? ` (${preview})` : ""}`,
+    };
+  });
+
+  return { extraEdges, linkedScriptCount };
+}
+
 module.exports = {
   ANON_NS_SEGMENT_RE,
   isAnonymousNsSegment,
@@ -1030,5 +1134,6 @@ module.exports = {
   extractCppPythonBindings,
   linkExplicitCrossLanguageBindings,
   linkPythonWebResourceRefs,
+  linkHtmlScriptRefs,
   applyPythonFileResourceOutputs,
 };

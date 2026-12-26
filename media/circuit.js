@@ -885,6 +885,11 @@
 
   function langShortLabel(lang, filePath = "") {
     if (lang === "cpp") return "C++";
+    if (lang === "javascript") {
+      if (/\.mjs$/i.test(String(filePath || ""))) return "MJS";
+      if (/\.cjs$/i.test(String(filePath || ""))) return "CJS";
+      return "JS";
+    }
     if (lang === "html") return /\.htm$/i.test(String(filePath || "")) ? "HTM" : "HTML";
     if (lang === "css") return "CSS";
     return "PY";
@@ -893,10 +898,10 @@
   function fileLanguageBadgeInfo(file) {
     const lang = file && file.language ? file.language : "python";
     const filePath = (file && (file.path || file.id || file.name)) || "";
-    const cleanLang = lang === "cpp" || lang === "html" || lang === "css" ? lang : "python";
+    const cleanLang = lang === "cpp" || lang === "javascript" || lang === "html" || lang === "css" ? lang : "python";
     const text = langShortLabel(cleanLang, filePath);
-    const width = text === "HTML" ? 34 : text === "C++" || text === "HTM" || text === "CSS" ? 28 : 24;
-    const fullName = cleanLang === "cpp" ? "C++" : cleanLang === "python" ? "Python" : text;
+    const width = text === "HTML" ? 34 : text === "C++" || text === "HTM" || text === "CSS" || text === "MJS" || text === "CJS" ? 28 : 24;
+    const fullName = cleanLang === "cpp" ? "C++" : cleanLang === "javascript" ? "JavaScript" : cleanLang === "python" ? "Python" : text;
     return { lang: cleanLang, text, width, fullName };
   }
 
@@ -918,9 +923,9 @@
 
   function appendChipLanguageBadge(g, lang, x, y, customText = null, customWidth = null) {
     if (!isMixedWorkspace()) return;
-    const cleanLang = lang === "cpp" || lang === "html" || lang === "css" ? lang : "python";
+    const cleanLang = lang === "cpp" || lang === "javascript" || lang === "html" || lang === "css" ? lang : "python";
     const text = customText || langShortLabel(cleanLang);
-    const w = customWidth || (text === "HTML" ? 34 : text === "C++" || text === "HTM" || text === "CSS" ? 28 : 24);
+    const w = customWidth || (text === "HTML" ? 34 : text === "C++" || text === "HTM" || text === "CSS" || text === "MJS" || text === "CJS" ? 28 : 24);
     g.appendChild(
       svgEl("rect", {
         x,
@@ -1209,6 +1214,7 @@
       { id: "arrow-css-import", color: "#38bdf8" },
       { id: "arrow-navigation", color: "#2dd4bf" },
       { id: "arrow-style-match", color: "#c084fc" },
+      { id: "arrow-script-ref", color: "#facc15" },
       { id: "arrow-resource", color: "#a3e635" },
       { id: "arrow-external", color: "#64748b" },
       { id: "arrow-unresolved", color: "#d97706" },
@@ -1269,6 +1275,7 @@
     if (edge.kind === "css_import") return "url(#arrow-css-import)";
     if (edge.kind === "navigation") return "url(#arrow-navigation)";
     if (edge.kind === "style_match") return "url(#arrow-style-match)";
+    if (edge.kind === "script_ref") return "url(#arrow-script-ref)";
     if (edge.kind === "resource") return "url(#arrow-resource)";
     return "url(#arrow-import)";
   }
@@ -1279,17 +1286,53 @@
       ? routeDanglingWires
       : (_specs, _pos, bounds) => ({ wires: [], bounds: bounds || { minX: 0, minY: 0, width: 1200, height: 800 } });
 
+  function debuggerSourceFallback(diag) {
+    const at = String(diag?.adapterType || "").toLowerCase();
+    if (at === "cppdbg" || at === "cppvsdbg" || at === "lldb" || at === "codelldb") return "C++ Debugger";
+    if (
+      at === "node" ||
+      at === "node2" ||
+      at === "pwa-node" ||
+      at === "pwa-chrome" ||
+      at === "pwa-msedge" ||
+      at === "node-terminal" ||
+      at === "chrome" ||
+      at === "msedge" ||
+      at === "extensionhost"
+    ) {
+      return "JavaScript Debugger";
+    }
+    if (at === "python" || at === "debugpy") return "Python Debugger";
+    return "Debugger";
+  }
+
   function diagnosticKindLabel(diagOrKind, level) {
     const lvl = level || state.experienceLevel;
     const isObj = diagOrKind && typeof diagOrKind === "object";
     const originKind = isObj ? diagOrKind.originKind : null;
     const severity = isObj ? diagOrKind.severity : null;
     if (originKind === "debugger") {
-      const isCppDbg = diagOrKind.adapterType === "cppdbg" || diagOrKind.adapterType === "cppvsdbg";
+      const at = String(diagOrKind.adapterType || "").toLowerCase();
+      const isCppDbg = at === "cppdbg" || at === "cppvsdbg" || at === "lldb" || at === "codelldb";
+      const isJsDbg =
+        at === "node" ||
+        at === "node2" ||
+        at === "pwa-node" ||
+        at === "pwa-chrome" ||
+        at === "pwa-msedge" ||
+        at === "node-terminal" ||
+        at === "chrome" ||
+        at === "msedge" ||
+        at === "extensionhost";
+      const isPyDbg = at === "python" || at === "debugpy";
       return lvl === "beginner"
         ? isCppDbg
           ? "C++ stopped on an exception"
-          : "Python stopped on an error"
+          : isJsDbg
+          ? "JavaScript stopped on an error"
+          : isPyDbg
+          ? "Python stopped on an error"
+          : "Stopped on an exception"
         : "Debugger Exception";
     }
     if (severity === "warning") {
@@ -1852,6 +1895,7 @@
           }));
     const webEdgesCappedFiles = Array.isArray(caps.webEdgesCappedFiles) ? caps.webEdgesCappedFiles : [];
     const webPropagationCappedFiles = Array.isArray(caps.webPropagationCappedFiles) ? caps.webPropagationCappedFiles : [];
+    const jsTokensCappedFiles = Array.isArray(caps.jsTokensCappedFiles) ? caps.jsTokensCappedFiles : [];
     const oversizedFiles = Array.isArray(caps.oversizedFiles) ? caps.oversizedFiles : [];
     const hierDomCapped = Boolean(hierModel && hierModel.domCapped);
     const hierDepthCapped = Boolean(hierModel && hierModel.depthCapped);
@@ -1875,6 +1919,7 @@
       cssRulesCappedFiles.length > 0 ||
       webEdgesCappedFiles.length > 0 ||
       webPropagationCappedFiles.length > 0 ||
+      jsTokensCappedFiles.length > 0 ||
       oversizedFiles.length > 0 ||
       hierDomCapped ||
       hierDepthCapped ||
@@ -1897,6 +1942,7 @@
       cssRulesCappedFiles,
       webEdgesCappedFiles,
       webPropagationCappedFiles,
+      jsTokensCappedFiles,
       oversizedFiles,
       hierDomCapped,
       hierDepthCapped,
@@ -1994,9 +2040,10 @@
       </div>`);
     }
 
-    if (capInfo.oversizedFiles.length > 0 || capInfo.webEdgesCappedFiles.length > 0 || capInfo.webPropagationCappedFiles.length > 0) {
+    if (capInfo.oversizedFiles.length > 0 || capInfo.webEdgesCappedFiles.length > 0 || capInfo.webPropagationCappedFiles.length > 0 || (capInfo.jsTokensCappedFiles && capInfo.jsTokensCappedFiles.length > 0)) {
       const extra = [
         ...capInfo.oversizedFiles.map((f) => `${f} skipped (file size limit)`),
+        ...(capInfo.jsTokensCappedFiles || []).map((f) => `${f} JS token parse limit reached`),
         ...capInfo.webEdgesCappedFiles.map((e) => `${e.file} internal style wires capped at ${e.limit}`),
         ...capInfo.webPropagationCappedFiles.map((e) => `${e.file} CSS @import propagation capped at ${e.limit} sheets`),
       ];
@@ -2288,10 +2335,12 @@
       } else if (langs.length === 2 && langs.includes("html") && langs.includes("css")) {
         els.locationHeading.textContent = "HTML + CSS · Static Web Analysis";
       } else if (langs.length > 1) {
-        const names = langs.map((l) => (l === "python" ? "Python" : l === "cpp" ? "C++" : l.toUpperCase()));
+        const names = langs.map((l) => (l === "python" ? "Python" : l === "cpp" ? "C++" : l === "javascript" ? "JavaScript" : l.toUpperCase()));
         els.locationHeading.textContent = `${names.join(" + ")} · Unified Static & Provider Analysis`;
       } else if (langs.includes("cpp")) {
         els.locationHeading.textContent = "C++ · Provider & Include Analysis";
+      } else if (langs.includes("javascript")) {
+        els.locationHeading.textContent = "JavaScript · Static & Provider Analysis";
       } else if (langs.includes("html")) {
         els.locationHeading.textContent = "HTML · Static Markup & Style Analysis";
       } else if (langs.includes("css")) {
@@ -2356,6 +2405,8 @@
           ? `Possible start: if __name__ == "__main__" at L${file.entryInfo.mainGuardLine || 1}`
           : entryKind === "main_module"
           ? "Possible start: __main__.py package entry"
+          : file.language === "javascript"
+          ? "Contains top-level JavaScript statements"
           : "Contains top-level Python statements";
       return {
         tag: entryKind === "main_guard" || entryKind === "main_module" || entryKind === "cpp_main" ? "START?" : "ENTRY",
@@ -2385,7 +2436,7 @@
       accent: null,
       pillBg: null,
       color: "#8b98ab",
-      desc: file.language === "cpp" ? "C++ source/header file in this workspace" : "Library / Python module in this workspace",
+      desc: file.language === "cpp" ? "C++ source/header file in this workspace" : file.language === "javascript" ? "JavaScript module in this workspace" : "Library / Python module in this workspace",
     };
   }
 
@@ -2876,7 +2927,7 @@
     const isScalable = graph.analysisProfile === "scalable-summary";
     const langSuffix =
       isMixedWorkspace() && state.langFilter !== "all"
-        ? ` (${state.langFilter === "cpp" ? "C++" : state.langFilter === "html" ? "HTML" : state.langFilter === "css" ? "CSS" : "Python"} filter)`
+        ? ` (${state.langFilter === "cpp" ? "C++" : state.langFilter === "javascript" ? "JavaScript" : state.langFilter === "html" ? "HTML" : state.langFilter === "css" ? "CSS" : "Python"} filter)`
         : "";
     const fileLabel = graph.truncated
       ? `${files.length}/${totalDiscovered} files${langSuffix} (limit ${graph.maxFiles || allFiles.length})`
@@ -2936,18 +2987,20 @@
     if (files.length === 0) {
       const langs = Array.isArray(graph.languages) ? graph.languages : [];
       const unsupportedNote = graph.unsupportedFilesCount > 0 ? ` (${graph.unsupportedFilesCount} unsupported file(s) ignored)` : "";
-      const filterName = state.langFilter === "cpp" ? "C++" : state.langFilter === "html" ? "HTML" : state.langFilter === "css" ? "CSS" : "Python";
+      const filterName = state.langFilter === "cpp" ? "C++" : state.langFilter === "javascript" ? "JavaScript" : state.langFilter === "html" ? "HTML" : state.langFilter === "css" ? "CSS" : "Python";
       els.emptyState.textContent =
         allFiles.length > 0 && state.langFilter !== "all"
           ? `No ${filterName} files match the active language filter.`
-          : langs.includes("cpp") && !langs.includes("python") && !langs.includes("html") && !langs.includes("css")
+          : langs.includes("cpp") && !langs.includes("python") && !langs.includes("javascript") && !langs.includes("html") && !langs.includes("css")
           ? `No C++ source or header files were found in this workspace.${unsupportedNote}`
+          : langs.includes("javascript") && langs.length === 1
+          ? `No JavaScript files were found in this workspace.${unsupportedNote}`
           : langs.includes("html") && langs.length === 1
           ? `No HTML files were found in this workspace.${unsupportedNote}`
           : langs.includes("css") && langs.length === 1
           ? `No CSS files were found in this workspace.${unsupportedNote}`
           : graph.analysisMode === "unsupported"
-          ? `No supported Python, C++, HTML, or CSS files were found in this workspace.${unsupportedNote}`
+          ? `No supported Python, C++, JavaScript, HTML, or CSS files were found in this workspace.${unsupportedNote}`
           : "No supported source files were found in this workspace.";
       els.emptyState.classList.remove("hidden");
       els.statusSummary.textContent = "0 supported files";
@@ -4279,7 +4332,7 @@
   function renderDiagListItemHtml(d, { idx = null, isActive = false, rowAttr = "", openPrefix = "diag", fullMessage = false } = {}) {
     const sev = d.severity === "warning" ? "warning" : "error";
     const sevLbl = sev === "warning" ? "Warning" : "Error";
-    const src = d.source || (d.originKind === "debugger" ? "Python Debugger" : "VS Code");
+    const src = d.source || (d.originKind === "debugger" ? debuggerSourceFallback(d) : "VS Code");
     const col = d.column || 1;
     const title = idx !== null ? `#${idx + 1} ${d.symbol || src}` : d.symbol || d.code || sevLbl;
     const msgBlock = fullMessage
@@ -4385,7 +4438,7 @@
       <div class="unknown-callout">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
           <span class="pill unknown-call">${escapeHtml(catLabel)}</span>
-          <span class="muted" style="font-size:11px">${escapeHtml(active.language === "cpp" ? "C++" : "Python")}</span>
+          <span class="muted" style="font-size:11px">${escapeHtml(active.language === "cpp" ? "C++" : active.language === "javascript" ? "JavaScript" : "Python")}</span>
         </div>
         <div>${escapeHtml(introText)}</div>
         <div class="diag-message-quote">${escapeHtml(active.expression || active.target)}</div>
@@ -4449,7 +4502,7 @@
     const sev = activeDiag.severity === "warning" ? "warning" : "error";
     const sevLabel = sev === "warning" ? "Warning" : "Error";
     const originKind = activeDiag.originKind === "debugger" ? "debugger" : "editor";
-    const sourceLabel = activeDiag.source || (originKind === "debugger" ? "Python Debugger" : "VS Code");
+    const sourceLabel = activeDiag.source || (originKind === "debugger" ? debuggerSourceFallback(activeDiag) : "VS Code");
     const kindLabel = diagnosticKindLabel(activeDiag, lvl);
     const colNum = activeDiag.column || 1;
     const locStr = `${activeDiag.file}:${activeDiag.line || 1}:${colNum}`;
@@ -5139,7 +5192,7 @@
         ? `css=${file.path} · rules=${m.rules || 0}, atRules=${m.atRules || 0}, imports=${m.imports || 0}, linkedHtml=${m.linkedByHtml || 0}, matchedEls=${m.matchedElements || 0}`
         : `module=${file.module || file.name} · entry=${file.entryInfo?.kind || "library"} · classes=${m.classes || 0}, fns=${m.functions || 0}, imports=${m.imports || 0}, unres=${(m.unresolvedRefs || 0) + (m.unresolvedImports || 0)}, dyn=${m.dynamicRefs || 0}`;
     } else {
-      plainDesc = file.docstring || (role ? role.desc : file.language === "cpp" ? "C++ file in this workspace." : file.language === "html" ? "HTML file in this workspace." : file.language === "css" ? "CSS stylesheet in this workspace." : "Python module in this workspace.");
+      plainDesc = file.docstring || (role ? role.desc : file.language === "cpp" ? "C++ file in this workspace." : file.language === "javascript" ? "JavaScript module in this workspace." : file.language === "html" ? "HTML file in this workspace." : file.language === "css" ? "CSS stylesheet in this workspace." : "Python module in this workspace.");
     }
     const fileValues = state.dfIndex ? (state.dfIndex.valuesByFile.get(file.id) || []) : [];
     const fileDiags = Array.isArray(file.diagnostics) ? file.diagnostics : [];
@@ -5446,7 +5499,7 @@
             .map((s, idx) => {
               const targetNote =
                 s.status === "resolved"
-                  ? `${s.targetName || s.label} (${s.targetFile}:L${s.targetLine})`
+                  ? `${s.targetName || s.label}${s.targetFile ? ` (${s.targetFile}${s.targetLine ? `:L${s.targetLine}` : ""})` : ""}`
                   : `${s.label} (${s.status}${s.detail ? ` — ${s.detail}` : ""})`;
               return `<li class="callable-step-item"><div class="callable-step-head"><span class="callable-step-num">Call ${idx + 1}</span><button type="button" class="btn-mini accent" data-callable-line="${s.line || callable.line}">L${s.line || callable.line}</button></div><div>${escapeHtml(targetNote)}</div></li>`;
             })
@@ -6273,6 +6326,59 @@
     }
 
     function buildStepNode(step, stepPathKey, srcFile, ancestryIds, ancestryLabels, depth, parentChildren) {
+      if (step.kind === "callback") {
+        const cbSteps = Array.isArray(step.steps) ? step.steps : [];
+        const expanded = cbSteps.length > 0 && state.hierarchyExpanded.has(stepPathKey);
+        const cbNode = registerNode(
+          {
+            type: "node",
+            pathKey: stepPathKey,
+            depth,
+            expandable: cbSteps.length > 0,
+            expanded,
+            kindBadge: "CALLBACK",
+            badgeClass: "branch",
+            label: step.label || "deferred callback",
+            subtitle: `${srcFile}:L${step.line || 1}`,
+            meta: `deferred · ${cbSteps.length} step${cbSteps.length === 1 ? "" : "s"} (runs when triggered)`,
+            filePath: srcFile,
+            line: step.line || 1,
+            ancestryLabels: [...ancestryLabels, step.label || "callback"],
+            diags: [],
+          },
+          parentChildren
+        );
+        if (cbNode && expanded) {
+          const limit = state.hierarchyPageLimits.get(stepPathKey) || hierPageSize;
+          for (let j = 0; j < Math.min(cbSteps.length, limit); j += 1) {
+            buildStepNode(
+              cbSteps[j],
+              `${stepPathKey}/s${j}`,
+              srcFile,
+              ancestryIds,
+              [...ancestryLabels, step.label || "callback"],
+              depth + 1,
+              cbNode.children
+            );
+          }
+          if (cbSteps.length > limit) {
+            pageCapped = true;
+            registerNode(
+              {
+                type: "more",
+                pathKey: `${stepPathKey}/more`,
+                depth: depth + 1,
+                pageKey: stepPathKey,
+                nextLimit: limit + hierPageSize,
+                remaining: cbSteps.length - limit,
+              },
+              cbNode.children
+            );
+          }
+        }
+        return;
+      }
+
       if (step.kind === "branch") {
         const branchCount = (step.branches || []).length;
         const expanded = branchCount > 0 && state.hierarchyExpanded.has(stepPathKey);
@@ -6325,6 +6431,7 @@
           : step.kind === "css_import" ? "@IMP"
           : step.kind === "navigation" ? "NAV"
           : step.kind === "style_match" ? "MATCH"
+          : step.kind === "script_ref" ? "SCRIPT"
           : targetDef.kind === "nested_function" ? "LOCAL"
           : targetDef.kind === "method" ? "METHOD"
           : targetDef.kind === "html_element" ? "EL"
@@ -6661,8 +6768,10 @@
       const noEntryText =
         langs.includes("css") && langs.length === 1
           ? "No HTML entry pages — showing CSS stylesheets in Library & Files"
-          : langs.includes("cpp") && !langs.includes("python") && !langs.includes("html")
+          : langs.includes("cpp") && !langs.includes("python") && !langs.includes("javascript") && !langs.includes("html")
           ? "No main() entry points — showing Library & Files"
+          : langs.includes("javascript") && langs.length === 1
+          ? "No top-level script entry points — showing Library & Files"
           : isMixedWorkspace()
           ? "No entry paths — showing Library & Files"
           : "No __main__ entry points — showing Library & Files";

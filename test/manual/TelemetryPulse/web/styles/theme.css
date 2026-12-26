@@ -1,0 +1,16 @@
+@import "tokens.css";
+
+.pulse-header {
+  display: flex;
+  justify-content: space-between;
+  padding: 12px 16px;
+}
+
+.metric-card {
+  border: 1px solid #334155;
+  padding: 12px;
+}
+
+.metric-card.alert {
+  border-color: #f59e0b;
+}

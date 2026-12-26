@@ -1,0 +1,7 @@
+@import url("tokens.css");
+
+@media (min-width: 900px) {
+  .dashboard-grid > .metric-card {
+    display: grid;
+  }
+}

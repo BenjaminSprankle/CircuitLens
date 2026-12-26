@@ -33,7 +33,7 @@ function formatModuleLabel(filePath) {
   if (fileName === "__main__.py") {
     return "the package startup file";
   }
-  const stem = fileName.replace(/\.(?:py|cpp|cc|cxx|hpp|hh|hxx|h|html?|css)$/i, "");
+  const stem = fileName.replace(/\.(?:py|cpp|cc|cxx|hpp|hh|hxx|h|js|mjs|cjs|html?|css)$/i, "");
   if (/\.html?$/i.test(fileName)) return `the ${formatReadableName(stem)} page`;
   if (/\.css$/i.test(fileName)) return `the ${formatReadableName(stem)} stylesheet`;
   return `the ${formatReadableName(stem)} module`;
@@ -51,7 +51,7 @@ function formatModuleShortName(filePath) {
   if (fileName === "__main__.py") {
     return "package startup";
   }
-  return formatReadableName(fileName.replace(/\.(?:py|cpp|cc|cxx|hpp|hh|hxx|h|html?|css)$/i, ""));
+  return formatReadableName(fileName.replace(/\.(?:py|cpp|cc|cxx|hpp|hh|hxx|h|js|mjs|cjs|html?|css)$/i, ""));
 }
 
 function formatBeginnerLimitsText(parseErrs, totalDyn, totalUnres) {
@@ -109,6 +109,7 @@ function getEntryEvidence(file) {
 function describeEntryPhrase(file, evidence, level) {
   const lvl = normalizeLevel(level);
   const isCpp = file && file.language === "cpp";
+  const isJs = file && file.language === "javascript";
   const isHtml = file && file.language === "html";
   const isCss = file && file.language === "css";
   if (isHtml) {
@@ -144,13 +145,15 @@ function describeEntryPhrase(file, evidence, level) {
     if (evidence.kind === "main_guard") {
       const calls = evidence.calls.slice(0, 2).map(formatReadableName);
       const callPart = calls.length > 0 ? ` and starts by running ${joinNaturalList(calls)}` : "";
-      return `Has a main startup block${callPart}, so this file can be run directly.`;
+      return isJs
+        ? `Has a direct-run check (require.main === module)${callPart}, so this script can run on its own.`
+        : `Has a main startup block${callPart}, so this file can be run directly.`;
     }
     if (evidence.kind === "main_module") {
       return "Acts as the startup file when this folder is launched as a program.";
     }
     if (evidence.kind === "top_level_effects") {
-      return "Runs steps immediately from top to bottom as soon as the file is opened or imported.";
+      return "Runs its top-level statements from top to bottom when run or imported.";
     }
     return "Provides reusable building blocks for other files (no automatic startup block of its own).";
   }
@@ -170,6 +173,8 @@ function describeEntryPhrase(file, evidence, level) {
     }
     return isCpp
       ? "entry=library (declarations/definitions only; no global main() found)"
+      : isJs
+      ? "entry=library (exports/definitions only; no top-level execution or main guard found)"
       : "entry=library (definitions only; no __main__ guard or top-level side effects)";
   }
 
@@ -179,7 +184,9 @@ function describeEntryPhrase(file, evidence, level) {
   }
   if (evidence.kind === "main_guard") {
     const callNote = evidence.calls.length > 0 ? ` calling ${evidence.calls.slice(0, 2).join(", ")}` : "";
-    return `Possible start: guarded if __name__ == "__main__" block at line ${evidence.line}${callNote}.`;
+    return isJs
+      ? `Possible start: require.main === module guard at line ${evidence.line}${callNote}.`
+      : `Possible start: guarded if __name__ == "__main__" block at line ${evidence.line}${callNote}.`;
   }
   if (evidence.kind === "main_module") {
     return `Possible start: __main__.py package entry module (line ${evidence.line}).`;
@@ -189,6 +196,8 @@ function describeEntryPhrase(file, evidence, level) {
   }
   return isCpp
     ? "Definitions/declarations only (no global main() in this file)."
+    : isJs
+    ? "Exports/definitions only (JavaScript module — no top-level execution found)."
     : "Definitions only (library module — no __main__ guard or top-level calls found).";
 }
 
@@ -894,11 +903,12 @@ function buildWalkthrough(graph, options = {}) {
   const langs = Array.isArray(graph.languages) && graph.languages.length > 0 ? graph.languages : ["python"];
   const hasPy = langs.includes("python");
   const hasCpp = langs.includes("cpp");
+  const hasJs = langs.includes("javascript");
   const hasHtml = langs.includes("html");
   const hasCss = langs.includes("css");
-  const hasCode = hasPy || hasCpp;
+  const hasCode = hasPy || hasCpp || hasJs;
   const hasWeb = hasHtml || hasCss;
-  const langNames = langs.map((l) => (l === "python" ? "Python" : l === "cpp" ? "C++" : l.toUpperCase()));
+  const langNames = langs.map((l) => (l === "python" ? "Python" : l === "cpp" ? "C++" : l === "javascript" ? "JavaScript" : l.toUpperCase()));
   const fileKindLabel = langNames.length > 1 ? `${langNames.join(" & ")} file` : `${langNames[0]} file`;
   const rootFolderName = (graph.workspaceRoot || "Workspace").split(/[\\/]/).filter(Boolean).pop() || "Workspace";
   const totalDiscovered = graph.totalDiscoveredFiles || graph.summary?.totalDiscoveredFiles || files.length;
@@ -938,7 +948,7 @@ function buildWalkthrough(graph, options = {}) {
       label: "Top-Level Statements",
       text:
         level === "beginner"
-          ? `There is no single startup block, though ${formatModuleLabel(primary.path)} runs steps immediately when opened or imported.`
+          ? `There is no single startup block, though ${formatModuleLabel(primary.path)} runs top-level steps when run or imported.`
           : `No entry guard found; ${primary.path} (L${ev.line}) runs top-level statements if invoked or imported.`,
       evidence: level === "beginner" ? `${primary.path}:${ev.line || 1}` : undefined,
       filePath: primary.path,
@@ -965,9 +975,11 @@ function buildWalkthrough(graph, options = {}) {
       text:
         level === "beginner"
           ? "These files look like a toolkit of building blocks rather than a single standalone program, so there is no single start file."
-          : hasCpp && !hasPy
+          : hasCpp && !hasPy && !hasJs
           ? "No global main() found in scanned C++ files. These look like library/header files."
-          : "No if __name__ == '__main__' guard, __main__.py, or C++ main() found. Execution start is unknown from static analysis.",
+          : hasJs && !hasPy && !hasCpp
+          ? "No top-level execution block or require.main guard found in scanned JavaScript files. These look like library modules."
+          : "No __main__ entry point, top-level script block, or C++ main() found. Execution start is unknown from static analysis.",
     });
   }
 
@@ -1675,7 +1687,7 @@ function buildFileWalkthrough(file, dataFlowOrIndex = null, options = {}) {
     }
     if (stdlibInputs.length > 0) {
       details.push({
-        label: file.language === "cpp" ? "System / External Headers" : "Python Built-ins",
+        label: file.language === "cpp" ? "System / External Headers" : file.language === "javascript" ? "Built-ins & External Packages" : "Python Built-ins",
         text: stdlibInputs.slice(0, 8).map((i) => i.module).join(", "),
         filePath: file.path,
         line: stdlibInputs[0].line || 1,
@@ -2001,7 +2013,7 @@ function buildCppFunctionWalkthrough(file, callable, graph, level) {
           label: `Call ${idx + 1}`,
           text:
             s.status === "resolved"
-              ? `Calls ${s.targetName || s.label} (${s.targetFile}:L${s.targetLine})`
+              ? `Calls ${s.targetName || s.label}${s.targetFile ? ` (${s.targetFile}${s.targetLine ? `:L${s.targetLine}` : ""})` : ""}`
               : `${s.label} (${s.status}: ${s.detail || "stopped"})`,
           filePath: file.path,
           line: s.line || callable.line,

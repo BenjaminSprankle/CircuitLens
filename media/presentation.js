@@ -279,7 +279,8 @@
     }
 
     if (callInfo.status === "external") {
-      const builtInLead = inText ? `Uses Python's built-in ${rawTgt} on ${inText}` : `Uses Python's built-in ${rawTgt}`;
+      const langTitle = opts.language === "javascript" ? "JavaScript" : opts.language === "cpp" ? "C++" : "Python";
+      const builtInLead = inText ? `Uses ${langTitle}'s built-in ${rawTgt} on ${inText}` : `Uses ${langTitle}'s built-in ${rawTgt}`;
       if (compact) {
         return outText ? `${builtInLead.toLowerCase()} for ${outText}` : builtInLead.toLowerCase();
       }
@@ -484,11 +485,37 @@
       return describeCallBeginner(step.call, inputs, "", { compact, journeyMode, inBranch: Boolean(step.inBranch) });
     }
 
+    if (kind === "callback") {
+      const lowerFirst = (str) => (str ? str.charAt(0).toLowerCase() + str.slice(1) : "");
+      const inner = (step.steps || [])
+        .map((sub) => describeOpBeginner(sub, { compact: true }))
+        .filter(Boolean)
+        .slice(0, 2);
+      const innerPhrase = inner.length
+        ? inner.map((s) => lowerFirst(s.replace(/\.+$/, ""))).join(", then ")
+        : "";
+      if (compact) {
+        return innerPhrase
+          ? `sets up a callback that runs later to ${innerPhrase}`
+          : "sets up a callback that runs later when triggered";
+      }
+      return innerPhrase
+        ? `Sets up a deferred callback (runs when triggered, not immediately) to ${innerPhrase}.`
+        : "Sets up a deferred callback (runs when triggered, exact timing depends on runtime events).";
+    }
+
     if (kind === "branch") {
       const lowerFirst = (str) => (str ? str.charAt(0).toLowerCase() + str.slice(1) : "");
       const joinClause = (arr) =>
         arr.map((s) => lowerFirst(s.replace(/\.+$/, ""))).join(", then ");
       const cond = humanizeCondition(step.condition);
+      if (Array.isArray(step.branches)) {
+        const count = step.branches.length;
+        if (step.branchKind === "try") {
+          return `Tries a step and catches errors if something fails (${count} paths).`;
+        }
+        return `Checks whether ${cond}${step.hasElse ? ", or handles the other case" : ""}.`;
+      }
       const thenList = (step.thenSteps || []).map((sub) => describeOpBeginner(sub, { compact: true })).filter(Boolean).slice(0, 2);
       const elseList = (step.elseSteps || []).map((sub) => describeOpBeginner(sub, { compact: true })).filter(Boolean).slice(0, 2);
       const thenClause = thenList.length ? joinClause(thenList) : "runs the guarded step";
@@ -560,7 +587,14 @@
     if (!step) return "";
     const ln = `L${step.line}`;
     if (step.kind === "nested_def") return `${ln}: defines nested ${step.name}()`;
+    if (step.kind === "callback") {
+      const inner = (step.steps || []).map((sub) => sub.call?.target || sub.expr || sub.kind).filter(Boolean).slice(0, 3);
+      return `${ln}: deferred callback (${(step.steps || []).length} step(s)${inner.length ? `: ${inner.join(", ")}` : ""}) — runs when triggered`;
+    }
     if (step.kind === "branch") {
+      if (Array.isArray(step.branches)) {
+        return `${ln}: ${step.condition || step.branchKind} (${step.branches.length} path(s))`;
+      }
       const elseTag = step.hasElse ? " / else" : "";
       return `${ln}: if ${step.condition}${elseTag}`;
     }
@@ -581,7 +615,25 @@
   function describeOpExpert(step) {
     if (!step) return "";
     const span = step.endLine && step.endLine !== step.line ? `L${step.line}-${step.endLine}` : `L${step.line}`;
+    if (step.kind === "callback") {
+      const inner = (step.steps || [])
+        .map((sub) => {
+          if (sub.call) {
+            const tLoc = sub.call.targetFile
+              ? ` -> ${sub.call.targetFile}${sub.call.targetLine ? `:${sub.call.targetLine}` : ""}`
+              : "";
+            return `${sub.call.target}() [${sub.call.status}]${tLoc}`;
+          }
+          return sub.expr || sub.kind;
+        })
+        .filter(Boolean)
+        .slice(0, 3);
+      return `${span} [callback · deferred]: runs when triggered -> ${(step.steps || []).length} op(s)${inner.length ? ` (${inner.join("; ")})` : ""}`;
+    }
     if (step.kind === "branch") {
+      if (Array.isArray(step.branches)) {
+        return `${span} [branch · possible]: ${step.condition || step.branchKind} -> ${step.branches.length} arm(s)`;
+      }
       const thenCount = (step.thenSteps || []).length;
       const elseCount = (step.elseSteps || []).length;
       return `${span} [branch · possible]: if (${step.condition}) -> ${thenCount} op(s)${step.hasElse ? `; else -> ${elseCount} op(s)` : ""}`;
@@ -595,7 +647,7 @@
     }
     if (step.call) {
       const binds = step.call.bindings && step.call.bindings.length ? ` bindings=[${step.call.bindings.join(", ")}]` : "";
-      const tgtLoc = step.call.targetFile ? ` -> ${step.call.targetFile}:${step.call.targetLine || 1}` : "";
+      const tgtLoc = step.call.targetFile ? ` -> ${step.call.targetFile}${step.call.targetLine ? `:${step.call.targetLine}` : ""}` : "";
       return `${span} [${step.kind} · ${step.call.status}]: ${step.target ? `${step.target} = ` : ""}${step.call.target}()${tgtLoc}${binds}`;
     }
     return `${span} [${step.kind}:${step.op || "op"}]: ${step.expr || step.target || ""}`;
@@ -604,9 +656,13 @@
   function collectCallSitesFromSteps(steps, out = []) {
     for (const s of steps || []) {
       if (s.call) out.push(s.call);
+      if (s.steps) collectCallSitesFromSteps(s.steps, out);
       if (s.thenSteps) collectCallSitesFromSteps(s.thenSteps, out);
       if (s.elseSteps) collectCallSitesFromSteps(s.elseSteps, out);
       if (s.bodySteps) collectCallSitesFromSteps(s.bodySteps, out);
+      if (Array.isArray(s.branches)) {
+        for (const arm of s.branches) collectCallSitesFromSteps(arm.steps, out);
+      }
     }
     return out;
   }
@@ -614,9 +670,13 @@
   function collectStepsFlat(steps, out = []) {
     for (const s of steps || []) {
       out.push(s);
+      if (s.steps) collectStepsFlat(s.steps, out);
       if (s.thenSteps) collectStepsFlat(s.thenSteps, out);
       if (s.elseSteps) collectStepsFlat(s.elseSteps, out);
       if (s.bodySteps) collectStepsFlat(s.bodySteps, out);
+      if (Array.isArray(s.branches)) {
+        for (const arm of s.branches) collectStepsFlat(arm.steps, out);
+      }
     }
     return out;
   }
@@ -782,11 +842,12 @@
         return `This part appears to turn ${params[0]} into ${outcomeNoun}${usingPart}${asyncNote}.`;
       }
 
+      const langTitle = file && file.language === "javascript" ? "JavaScript" : file && file.language === "cpp" ? "C++" : "Python";
       const usedNames = Array.from(
         new Set(
           steps
             .filter((s) => s.call)
-            .map((s) => s.call.status === "external" ? `Python's built-in ${s.call.target}` : formatTargetWords(s.call.target))
+            .map((s) => s.call.status === "external" ? `${langTitle}'s built-in ${s.call.target}` : formatTargetWords(s.call.target))
         )
       ).slice(0, 3);
       const startPart = params.length > 0
@@ -997,12 +1058,14 @@
 
       const numberedSteps = (callable.steps || []).slice(0, 12).map((s, idx) => ({
         number: idx + 1,
-        text: describeOpBeginner(s),
+        text: describeOpBeginner(s, { language: file && file.language }),
         evidence: `${s.target && s.expr && (s.kind === "assign" || s.kind === "attr_write") ? `${s.target} = ${s.expr}` : s.expr || s.condition || s.iterExpr || s.name || s.kind} · line ${s.line}`,
         filePath: file.path,
         line: s.line,
         targetCallableId: s.call?.targetCallableId || null,
         targetFile: s.call?.targetFile || null,
+        targetLine: s.call?.targetLine || null,
+        targetColumn: s.call?.targetColumn || null,
       }));
 
       const outputText = buildBeginnerOutputsSummary(callable);
@@ -1035,8 +1098,11 @@
     }
 
     if (level === "developer") {
+      const isJs = file && file.language === "javascript";
       const paramSig = params.map((p) => (p.default ? `${p.name}=${p.default}` : p.name)).join(", ");
-      const sig = `${callable.isAsync ? "async def " : "def "}${callable.qualname}(${paramSig})${callable.returns ? ` -> ${callable.returns}` : ""}`;
+      const sig = isJs
+        ? `${callable.isAsync ? "async " : ""}${callable.kind === "method" ? "" : "function "}${callable.qualname}(${paramSig})`
+        : `${callable.isAsync ? "async def " : "def "}${callable.qualname}(${paramSig})${callable.returns ? ` -> ${callable.returns}` : ""}`;
       const resolvedCalls = callSites.filter((c) => c.status === "resolved");
       const externalCalls = callSites.filter((c) => c.status === "external");
       const boundaryCalls = callSites.filter((c) => c.status === "dynamic" || c.status === "unresolved");
@@ -1049,6 +1115,8 @@
         line: s.line,
         targetCallableId: s.call?.targetCallableId || null,
         targetFile: s.call?.targetFile || null,
+        targetLine: s.call?.targetLine || null,
+        targetColumn: s.call?.targetColumn || null,
       }));
 
       const editPoints = [];
@@ -1067,8 +1135,8 @@
           returnsList.length > 0
             ? `Returns: ${returnsList.map((r) => `${r.expr} (L${r.line})`).join("; ")}`
             : (callable.writesFields || []).length > 0
-            ? `Mutates self fields: ${callable.writesFields.map((f) => `self.${f}`).join(", ")}`
-            : "Implicit None return",
+            ? `Mutates ${(file && file.language === "javascript") ? "this" : "self"} fields: ${callable.writesFields.map((f) => `${(file && file.language === "javascript") ? "this" : "self"}.${f}`).join(", ")}`
+            : `Implicit ${(file && file.language === "javascript") ? "undefined" : "None"} return`,
         collaboratorsSummary: [
           callers.length ? `Callers (${callers.length}): ${callers.slice(0, 4).map((c) => `${c.callerName} (${c.file}:${c.line})`).join(", ")}` : "Callers: none in scanned workspace",
           resolvedCalls.length ? `Calls: ${Array.from(new Set(resolvedCalls.map((c) => c.target))).slice(0, 5).join(", ")}` : "",
@@ -1103,7 +1171,7 @@
       purpose: `id=${callable.id} · kind=${callable.kind}${callable.isAsync ? " (async)" : ""} · range=${file.path}:${callable.line}-${callable.endLine}`,
       inputsSummary: `params=[${params.map((p) => `${p.name}${p.annotation ? `: ${p.annotation}` : ""}${p.default ? ` = ${p.default}` : ""}`).join(", ")}] · globals=[${(callable.readsGlobals || []).join(", ")}] · self.reads=[${(callable.readsFields || []).join(", ")}]`,
       numberedSteps,
-      outputsSummary: `returns=[${returnsList.map((r) => `L${r.line}:${r.expr}[${r.inBranch ? "possible" : "direct"}]`).join("; ") || "implicit None"}] · self.writes=[${(callable.writesFields || []).join(", ")}]`,
+      outputsSummary: `returns=[${returnsList.map((r) => `L${r.line}:${r.expr}[${r.inBranch ? "possible" : "direct"}]`).join("; ") || ((file && file.language === "javascript") ? "implicit undefined" : "implicit None")}] · ${(file && file.language === "javascript") ? "this" : "self"}.writes=[${(callable.writesFields || []).join(", ")}]`,
       bindingsSummary,
       branchesSummary: branches.map((b) => `L${b.line}: if (${b.condition}) -> ${b.hasElse ? "2 branches (possible)" : "1 branch + fallthrough (possible)"}`),
       limitsSummary: `unresolved=${limits.unresolvedCount || 0}, dynamic=${limits.dynamicCount || 0}, ops=${(callable.steps || []).length}/${limits.totalTopOps || (callable.steps || []).length}${limits.stepsTruncated ? " (truncated)" : ""}`,

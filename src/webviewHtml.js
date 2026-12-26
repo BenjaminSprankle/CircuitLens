@@ -151,6 +151,7 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
           <button type="button" class="lang-filter-btn active" data-lang-filter="all" aria-pressed="true">All</button>
           <button type="button" class="lang-filter-btn" data-lang-filter="python" aria-pressed="false">Python</button>
           <button type="button" class="lang-filter-btn" data-lang-filter="cpp" aria-pressed="false">C++</button>
+          <button type="button" class="lang-filter-btn" data-lang-filter="javascript" aria-pressed="false">JS</button>
           <button type="button" class="lang-filter-btn" data-lang-filter="html" aria-pressed="false">HTML</button>
           <button type="button" class="lang-filter-btn" data-lang-filter="css" aria-pressed="false">CSS</button>
         </div>
@@ -224,6 +225,7 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
             <span class="legend-item legend-web"><i class="wire-swatch stylesheet"></i>Stylesheet</span>
             <span class="legend-item legend-web"><i class="wire-swatch navigation"></i>Nav</span>
             <span class="legend-item legend-web"><i class="wire-swatch style-match"></i>Style Match</span>
+            <span class="legend-item legend-web"><i class="wire-swatch script-ref"></i>Script</span>
             <span class="legend-item legend-web"><i class="wire-swatch resource"></i>Resource</span>
             <span class="legend-item"><i class="wire-swatch unresolved"></i>Unresolved</span>
             <span class="legend-item"><i class="wire-swatch dynamic"></i>Dynamic</span>

@@ -125,10 +125,13 @@ def _collect_local_vars(node: ast.AST) -> set[str]:
         if node.args.kwarg:
             names.add(node.args.kwarg.arg)
 
+    include_defs = not isinstance(node, ast.Module)
+
     def walk_non_nested(stmts: list[ast.stmt]) -> None:
         for st in stmts:
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(st.name)
+                if include_defs:
+                    names.add(st.name)
                 continue
             for sub in ast.walk(st):
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub is not st:
@@ -271,6 +274,15 @@ def _build_raw_call_record(
                 "targetDefId": nested_defs[root],
                 "targetFile": rel,
             }
+        if root in local_vars:
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": f"{root}()",
+                "resolution": "dynamic",
+                "detail": f"Callback/local callable '{root}' resolved at runtime",
+            }
         if root in top_functions:
             return {
                 "kind": "call",
@@ -315,15 +327,6 @@ def _build_raw_call_record(
                 "resolution": "external",
                 "detail": f"Python builtin {root}()",
             }
-        if root in local_vars:
-            return {
-                "kind": "call",
-                "line": line,
-                "column": col,
-                "label": f"{root}()",
-                "resolution": "dynamic",
-                "detail": f"Callback/local callable '{root}' resolved at runtime",
-            }
         return {
             "kind": "call",
             "line": line,
@@ -356,28 +359,6 @@ def _build_raw_call_record(
             "methodName": chain[1],
             "chain": chain,
         }
-    if root in top_classes and len(chain) == 2:
-        return {
-            "kind": "call",
-            "line": line,
-            "column": col,
-            "label": full,
-            "resolution": "class_method",
-            "targetFile": rel,
-            "className": root,
-            "methodName": chain[1],
-        }
-    if root in bindings:
-        return {
-            "kind": "call",
-            "line": line,
-            "column": col,
-            "label": full,
-            "resolution": "binding_attr_call",
-            "bindingName": root,
-            "bindingId": bindings[root].get("id"),
-            "chain": chain,
-        }
     if root in var_types:
         vtype = var_types[root]
         if vtype == AMBIGUOUS_TYPE:
@@ -399,16 +380,38 @@ def _build_raw_call_record(
             "methodName": chain[1],
             "chain": chain,
         }
-    if chain[-1] in COMMON_VALUE_METHODS and root in local_vars:
-        return None
     if root in local_vars:
+        if chain[-1] in COMMON_VALUE_METHODS:
+            return None
         return {
             "kind": "call",
             "line": line,
             "column": col,
             "label": f"{full}()",
             "resolution": "unresolved",
-            "detail": f"Untyped receiver '{root}'; target of '.{chain[1]}()' is unknown statically",
+            "detail": f"Instance/local method call '{full}()' cannot be safely typed statically",
+        }
+    if root in top_classes and len(chain) == 2:
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": full,
+            "resolution": "class_method",
+            "targetFile": rel,
+            "className": root,
+            "methodName": chain[1],
+        }
+    if root in bindings:
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": full,
+            "resolution": "binding_attr_call",
+            "bindingName": root,
+            "bindingId": bindings[root].get("id"),
+            "chain": chain,
         }
     return {
         "kind": "call",

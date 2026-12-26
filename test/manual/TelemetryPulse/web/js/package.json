@@ -1,0 +1,7 @@
+{
+  "name": "telemetry-pulse-web",
+  "type": "module",
+  "imports": {
+    "#pulse-shared/*": "./shared/*.mjs"
+  }
+}

@@ -2,7 +2,7 @@
 
 **Explore an unfamiliar codebase inside VS Code.** CircuitLens draws a map of the files in a project, shows the connections it can identify, and lets you follow a path back to the source.
 
-It supports Python, C++, HTML, and CSS in the same workspace. Analysis runs locally. CircuitLens builds the map without executing the project or sending its source to an AI service.
+It supports Python, C++, JavaScript (`.js`, `.mjs`, `.cjs`), HTML, and CSS in the same workspace. Analysis runs locally. CircuitLens builds the map without executing the project or sending its source to an AI service.
 
 ![Circuit Map showing a Python entry point, four services, and their shared dependencies](docs/map-simple-preview.png)
 
@@ -52,17 +52,18 @@ A wire represents evidence in the source or information supplied by a language p
 | --- | --- | --- |
 | Python | Python's standard-library syntax tree, imports, call sites, and assignments | Dynamic dispatch, generated code, and values with several possible sources |
 | C++ | Include directives and symbols, definitions, and calls supplied by VS Code | Without a configured C++ provider, expect file-level includes and less symbol detail |
-| HTML | Local links, resources, stylesheet references, and document structure | Runtime-generated markup and remote resources |
+| JavaScript | Bounded static ESM/CJS/alias/class/call parsing plus VS Code JS provider symbols, definitions, and calls | Dynamic `import()`/`require()`, computed property dispatch, callback parameters, and unannotated factory types when no VS Code provider is active |
+| HTML | Local links, `<script src>` references, resources, stylesheet references, and document structure | Runtime-generated markup and remote resources |
 | CSS | Local imports and supported selectors on reachable stylesheets | Browser state, unsupported selectors, and runtime style changes |
 
-CircuitLens also looks for explicit Python-to-C++ registrations and local web resource references. A module import alone cannot establish which native function ran. An unknown destination stays unresolved. VS Code supplies live diagnostics and debugger stops. A clean map cannot establish that the program is error-free.
+CircuitLens also looks for explicit Python-to-C++ registrations, HTML `<script src>` links to local JS modules, and local web resource references. A module import alone cannot establish which native function ran. An unknown destination stays unresolved. VS Code supplies live diagnostics and debugger stops. A clean map cannot establish that the program is error-free.
 
 ### Configuration
 
 - `circuitlens.pythonPath` selects the Python interpreter. Leave it empty for automatic discovery. Python is only needed to analyze Python source.
 - `circuitlens.maxFiles` sets the workspace scan limit. The default is **250**. Select **Inspect Limits** to see which files or details were omitted. The list shows up to 50 omitted paths. You can inspect a file individually or open its source.
 
-Initial web scans read up to 4,000 elements per HTML file and 3,000 rules per CSS file. **Load More Detail** raises the limit for an individual file to 12,000. The hierarchy and the number of links drawn can still be limited. A partial map can omit a real connection.
+Initial web scans read up to 4,000 elements per HTML file and 3,000 rules per CSS file. **Load More Detail** raises the limit for an individual file to 12,000. JavaScript static scans read files up to 2 MiB and cap per-file tokenization at 200,000 tokens, definitions at 3,000, and VS Code JS provider lookups at bounded budgets (150 symbol files, 100 definition queries, 80 call-hierarchy items). The hierarchy and the number of links drawn can still be limited. A partial map can omit a real connection.
 
 ## Development
 
@@ -72,7 +73,7 @@ Run the regression suite with Node.js 22 and Python available on your path.
 npm test
 ```
 
-The [analyzers](src/) and [Python analysis modules](analyzer/) produce the graph. The [extension host](extension.js) connects it to VS Code, and the [webview](media/) handles layout, navigation, and presentation. The [tests](test/) include a [four-language workspace](test/manual/SignalFoundry/) for exploring cross-file behavior.
+The [analyzers](src/) and [Python analysis modules](analyzer/) produce the graph. The [extension host](extension.js) connects it to VS Code, and the [webview](media/) handles layout, navigation, and presentation. The [tests](test/) include a [four-language workspace](test/manual/SignalFoundry/) and a [five-language workspace](test/manual/TelemetryPulse/) (Python, C++, JavaScript/MJS/CJS, HTML, and CSS) for exploring cross-file behavior.
 
 ### Check a mixed workspace
 

@@ -39,7 +39,7 @@ function disposePanelListeners() {
   }
 }
 
-const SUPPORTED_LANGUAGES = new Set(["python", "cpp", "html", "css"]);
+const SUPPORTED_LANGUAGES = new Set(["python", "cpp", "javascript", "html", "css"]);
 
 function getActiveEditorTarget(root) {
   const ed = vscode.window.activeTextEditor;
@@ -935,7 +935,12 @@ function activate(context) {
       vscode.debug.registerDebugAdapterTrackerFactory("debugpy", trackerFactory),
       vscode.debug.registerDebugAdapterTrackerFactory("python", trackerFactory),
       vscode.debug.registerDebugAdapterTrackerFactory("cppdbg", trackerFactory),
-      vscode.debug.registerDebugAdapterTrackerFactory("cppvsdbg", trackerFactory)
+      vscode.debug.registerDebugAdapterTrackerFactory("cppvsdbg", trackerFactory),
+      vscode.debug.registerDebugAdapterTrackerFactory("node", trackerFactory),
+      vscode.debug.registerDebugAdapterTrackerFactory("pwa-node", trackerFactory),
+      vscode.debug.registerDebugAdapterTrackerFactory("pwa-chrome", trackerFactory),
+      vscode.debug.registerDebugAdapterTrackerFactory("pwa-msedge", trackerFactory),
+      vscode.debug.registerDebugAdapterTrackerFactory("node-terminal", trackerFactory)
     );
   }
 

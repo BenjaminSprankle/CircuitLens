@@ -156,6 +156,13 @@ def _resolve_call_target(
         return with_bindings({"line": line, "target": full, "status": "dynamic"})
 
     if len(chain) == 1:
+        # Local parameter or assignment shadows module-level definitions, classes, imports, and builtins
+        if root in local_vars:
+            return with_bindings({
+                "line": line,
+                "target": root,
+                "status": "dynamic",
+            })
         # Local definition in same file
         if (rel, root) in callable_index:
             meta = callable_index[(rel, root)]
@@ -213,7 +220,6 @@ def _resolve_call_target(
                     "target": root,
                     "status": "resolved",
                     "targetFile": tf,
-                    "targetLine": 1,
                 })
             return with_bindings({
                 "line": line,
@@ -225,12 +231,6 @@ def _resolve_call_target(
                 "line": line,
                 "target": root,
                 "status": "external",
-            })
-        if root in local_vars:
-            return with_bindings({
-                "line": line,
-                "target": root,
-                "status": "dynamic",
             })
         return with_bindings({"line": line, "target": root, "status": "unresolved"})
 
@@ -261,6 +261,11 @@ def _resolve_call_target(
                 "targetLine": meta["line"],
             }, meta.get("paramNames"))
 
+    if root in local_vars:
+        if chain[-1] in MUTATING_LIST_METHODS:
+            return with_bindings({"line": line, "target": full, "status": "external", "isMutation": True})
+        return with_bindings({"line": line, "target": full, "status": "unresolved"})
+
     if root in bindings:
         b = bindings[root]
         if b["status"] == "resolved" and b.get("targetFile"):
@@ -288,7 +293,6 @@ def _resolve_call_target(
                 "target": full,
                 "status": "resolved",
                 "targetFile": tf,
-                "targetLine": 1,
             })
         return with_bindings({"line": line, "target": full, "status": b["status"]})
 

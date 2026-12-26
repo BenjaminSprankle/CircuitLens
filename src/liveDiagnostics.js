@@ -5,6 +5,34 @@ const MAX_DIAGNOSTICS_PER_FILE = 200;
 const MAX_PENDING_REQUESTS_PER_SESSION = 200;
 const DEFAULT_COALESCE_MS = 35;
 
+const JS_DEBUG_ADAPTERS = new Set([
+  "node",
+  "pwa-node",
+  "node-terminal",
+  "pwa-chrome",
+  "pwa-msedge",
+  "chrome",
+  "msedge",
+  "node2",
+  "legacy-node",
+]);
+const CPP_DEBUG_ADAPTERS = new Set(["cppdbg", "cppvsdbg"]);
+const PY_DEBUG_ADAPTERS = new Set(["debugpy", "python"]);
+
+function classifyDebugAdapter(adapterType) {
+  const norm = String(adapterType || "").trim().toLowerCase();
+  if (CPP_DEBUG_ADAPTERS.has(norm)) {
+    return { family: "cpp", source: "C++ Debugger", defaultMessage: "C++ exception" };
+  }
+  if (JS_DEBUG_ADAPTERS.has(norm)) {
+    return { family: "javascript", source: "JavaScript Debugger", defaultMessage: "JavaScript exception" };
+  }
+  if (PY_DEBUG_ADAPTERS.has(norm)) {
+    return { family: "python", source: "Python Debugger", defaultMessage: "Python exception" };
+  }
+  return { family: "unknown", source: "Debugger", defaultMessage: "Debugger exception" };
+}
+
 /**
  * Strip control characters and collapse whitespace, keeping a safe bounded string.
  * @param {unknown} value
@@ -564,8 +592,8 @@ class LiveDiagnosticsManager {
         const file = this.fileIndex.get(exc.fileId);
         if (!file) continue;
 
-        const isCppSession = sessionState.sessionType === "cppdbg" || sessionState.sessionType === "cppvsdbg";
-        const defaultExcMsg = isCppSession ? "C++ exception" : "Python exception";
+        const adapterInfo = classifyDebugAdapter(sessionState.sessionType);
+        const defaultExcMsg = adapterInfo.defaultMessage;
         const excType = sanitizeBoundedText(exc.exceptionId, 80);
         const excDetail = sanitizeBoundedText(exc.excMessage || exc.text || exc.description, 240);
         let message;
@@ -593,7 +621,7 @@ class LiveDiagnosticsManager {
           endColumn: column,
           severity: "error",
           originKind: "debugger",
-          source: isCppSession ? "C++ Debugger" : "Python Debugger",
+          source: adapterInfo.source,
           adapterType: sessionState.sessionType,
           code: excType || "Exception",
           symbol: excType || "Exception",

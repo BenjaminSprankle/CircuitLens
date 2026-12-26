@@ -21,6 +21,7 @@
   --wire-css-import: #38bdf8;
   --wire-navigation: #2dd4bf;
   --wire-style-match: #c084fc;
+  --wire-script-ref: #facc15;
   --wire-resource: #a3e635;
   --wire-external: #64748b;
   --wire-unresolved: #d97706;
@@ -742,6 +743,7 @@ body {
 .wire-mode-detailed .wire-pulse.kind-css_import { stroke: var(--wire-css-import); }
 .wire-mode-detailed .wire-pulse.kind-navigation { stroke: var(--wire-navigation); }
 .wire-mode-detailed .wire-pulse.kind-style_match { stroke: var(--wire-style-match); }
+.wire-mode-detailed .wire-pulse.kind-script_ref { stroke: var(--wire-script-ref); }
 .wire-mode-detailed .wire-pulse.kind-resource { stroke: var(--wire-resource); }
 
 .flow-disabled .wire-pulse {
@@ -921,6 +923,7 @@ body {
 .wire-mode-detailed .wire-path.kind-css_import { stroke: var(--wire-css-import); }
 .wire-mode-detailed .wire-path.kind-navigation { stroke: var(--wire-navigation); }
 .wire-mode-detailed .wire-path.kind-style_match { stroke: var(--wire-style-match); }
+.wire-mode-detailed .wire-path.kind-script_ref { stroke: var(--wire-script-ref); }
 .wire-mode-detailed .wire-path.kind-resource { stroke: var(--wire-resource); stroke-dasharray: 7 3; }
 .wire-mode-detailed .wire-path.status-external { stroke: var(--wire-external); opacity: 0.65; }
 .wire-mode-detailed .wire-path.status-unresolved {
@@ -2710,6 +2713,12 @@ body {
   stroke-width: 0.9;
 }
 
+.chip-lang-pill.lang-javascript {
+  fill: rgba(250, 204, 21, 0.16);
+  stroke: rgba(250, 204, 21, 0.45);
+  stroke-width: 0.9;
+}
+
 .chip-lang-text {
   font-family: var(--font-mono);
   font-size: 9px;
@@ -2732,6 +2741,14 @@ body {
 
 .chip-lang-text.lang-css {
   fill: #f9a8d4;
+}
+
+.chip-lang-text.lang-javascript {
+  fill: #fde047;
+}
+
+.wire-swatch.script-ref {
+  background: var(--wire-script-ref);
 }
 
 .filter-chip.unknown-call input {

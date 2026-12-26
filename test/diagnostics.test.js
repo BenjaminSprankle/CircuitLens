@@ -829,3 +829,75 @@ test("webview renders Error red vs Warning amber wires, mixed groups, DAP DBG wi
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Python analyzer respects shadowed imports in functions and after module-level reassignment without inventing L1", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "circuitlens-py-shadow-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, "billing.py"),
+      [
+        "# billing module",
+        "def compute_fee(amount):",
+        "    return amount * 0.1",
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, "tax_calc.py"),
+      [
+        "# tax helper",
+        "def apply(v):",
+        "    return v",
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, "tasks.py"),
+      [
+        "from billing import compute_fee",
+        "import tax_calc",
+        "",
+        "def process_order(compute_fee, tax_calc):",
+        "    a = compute_fee(10)",
+        "    b = tax_calc.apply(a)",
+        "    return b",
+        "",
+        "def fake_tax():",
+        "    return None",
+        "",
+        "tax_calc = fake_tax()",
+        "tax_calc.apply(99)",
+        "compute_fee = fake_tax",
+        "compute_fee()",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const graph = await analyzeWorkspace(tmpDir, { extensionRoot: EXTENSION_ROOT });
+    const tasksFile = graph.files.find((f) => f.path === "tasks.py");
+    assert.ok(tasksFile);
+
+    const procFn = tasksFile.callables.find((c) => c.name === "process_order");
+    assert.ok(procFn);
+    const feeCall = procFn.steps[0]?.call;
+    const taxCall = procFn.steps[1]?.call;
+    assert.notEqual(feeCall?.status, "resolved", "Parameter shadowing imported function must not resolve to billing.py");
+    assert.equal(feeCall?.targetFile, undefined);
+    assert.notEqual(taxCall?.status, "resolved", "Parameter shadowing imported module must not resolve to tax_calc.py");
+    assert.equal(taxCall?.targetFile, undefined);
+
+    const procHier = graph.hierarchy.definitions.find((d) => d.id === procFn.id);
+    assert.equal(procHier.steps[0].status, "dynamic");
+    assert.equal(procHier.steps[0].targetFile, undefined);
+    assert.equal(procHier.steps[1].status, "unresolved");
+    assert.equal(procHier.steps[1].targetFile, undefined);
+
+    // Module-level calls after reassignment must NOT emit false resolved cross-file call edges
+    const resolvedCallEdges = (graph.workspaceEdges || []).filter(
+      (e) => e.source === "tasks.py" && (e.kind === "call" || (e.calls || []).length > 0)
+    );
+    assert.equal(resolvedCallEdges.length, 0, "Shadowed/reassigned module-level imports must not create cross-file call edges");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
