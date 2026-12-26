@@ -60,17 +60,23 @@ CircuitLens also looks for explicit Python-to-C++ registrations and local web re
 ### Configuration
 
 - `circuitlens.pythonPath` selects the Python interpreter. Leave it empty for automatic discovery. Python is only needed to analyze Python source.
-- `circuitlens.maxFiles` sets the workspace scan limit. The default is **250**. Larger projects can have a partial map.
+- `circuitlens.maxFiles` sets the workspace scan limit. The default is **250**. Select **Inspect Limits** to see which files or details were omitted. The list shows up to 50 omitted paths. You can inspect a file individually or open its source.
+
+Initial web scans read up to 4,000 elements per HTML file and 3,000 rules per CSS file. **Load More Detail** raises the limit for an individual file to 12,000. The hierarchy and the number of links drawn can still be limited. A partial map can omit a real connection.
 
 ## Development
 
-Run the regression suite with Node.js and Python available on your path.
+Run the regression suite with Node.js 22 and Python available on your path.
 
 ```sh
 npm test
 ```
 
 The [analyzers](src/) and [Python analysis modules](analyzer/) produce the graph. The [extension host](extension.js) connects it to VS Code, and the [webview](media/) handles layout, navigation, and presentation. The [tests](test/) include a [four-language workspace](test/manual/SignalFoundry/) for exploring cross-file behavior.
+
+### Check a mixed workspace
+
+Open [the four-language fixture](test/fixtures/v11-live/) in an Extension Development Host. With the C++ provider ready, expand `app.py` → `run_pipeline` in **Hierarchy**. The two targets are `work(int)` in `native/math_core.cpp` and `format_metric` in `py/helpers.py`. The CSS imports deliberately form a cycle. The separate `f5_exception_demo.py` raises a `ValueError` on purpose if you run it under a Python debugger.
 
 The Git history starts with the v1.0.0 source snapshot. Earlier prototypes were developed outside Git.
 

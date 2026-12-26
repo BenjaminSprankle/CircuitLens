@@ -23,3 +23,4 @@ Thumbs.db
 # Historical local QA notes include machine-specific paths
 /docs/*-qa.md
 /docs/v7-benchmarks.md
+/docs/broken-wire-preview.png

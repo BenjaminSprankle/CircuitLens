@@ -2,7 +2,7 @@
   "name": "circuitlens",
   "displayName": "CircuitLens",
   "description": "CircuitLens v1 — Circuitry-style code map for Python, C++, HTML, and CSS workspaces together with animated drill-down into file internals.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": "circuitlens-local",
   "license": "MIT",
   "engines": {
