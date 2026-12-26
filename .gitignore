@@ -24,3 +24,5 @@ Thumbs.db
 /docs/*-qa.md
 /docs/v7-benchmarks.md
 /docs/broken-wire-preview.png
+/.codex-attachments/
+/.codex/

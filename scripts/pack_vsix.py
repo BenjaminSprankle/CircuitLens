@@ -18,6 +18,9 @@ INCLUDE_FILES = [
     "package.json",
     "extension.js",
     "README.md",
+    "LICENSE",
+    "docs/map-simple-preview.png",
+    "docs/hierarchy-diagram-preview.png",
 ]
 
 INCLUDE_DIRS = [
@@ -33,7 +36,9 @@ CONTENT_TYPES_XML = """<?xml version="1.0" encoding="utf-8"?>
   <Default Extension=".css" ContentType="text/css"/>
   <Default Extension=".py" ContentType="text/plain"/>
   <Default Extension=".md" ContentType="text/markdown"/>
+  <Default Extension=".png" ContentType="image/png"/>
   <Default Extension=".vsixmanifest" ContentType="text/xml"/>
+  <Override PartName="/extension/LICENSE" ContentType="text/plain"/>
 </Types>
 """
 
@@ -70,6 +75,7 @@ def build_manifest(pkg: dict) -> str:
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/>
     <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true"/>
+    <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE" Addressable="true"/>
   </Assets>
 </PackageManifest>
 """
@@ -85,8 +91,9 @@ def pack() -> Path:
 
         for rel in INCLUDE_FILES:
             fp = ROOT / rel
-            if fp.exists():
-                zf.write(fp, arcname=f"extension/{rel}")
+            if not fp.exists():
+                raise FileNotFoundError(f"Required package file missing: {fp}")
+            zf.write(fp, arcname=f"extension/{rel}")
 
         for folder in INCLUDE_DIRS:
             base = ROOT / folder
