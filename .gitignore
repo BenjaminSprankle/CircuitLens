@@ -1,0 +1,25 @@
+# Local builds and tool caches
+*.vsix
+*.log
+*.py[cod]
+__pycache__/
+.venv/
+node_modules/
+.vscode-test/
+coverage/
+*.tsbuildinfo
+
+# User configuration and private environment files
+.vscode/*
+!.vscode/launch.json
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.DS_Store
+Thumbs.db
+
+# Historical local QA notes include machine-specific paths
+/docs/*-qa.md
+/docs/v7-benchmarks.md

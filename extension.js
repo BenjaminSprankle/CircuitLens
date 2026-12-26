@@ -1,0 +1,793 @@
+const vscode = require("vscode");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { analyzeWorkspace, inspectWorkspaceFile } = require("./src/analyzerRunner");
+const { applyPythonFileResourceOutputs } = require("./src/crossLangBindings");
+const { detectFileLanguage } = require("./src/languageRouter");
+const { LiveDiagnosticsManager } = require("./src/liveDiagnostics");
+const { NavigationState } = require("./src/navigationState");
+const { buildWebviewHtml } = require("./src/webviewHtml");
+const { buildWalkthrough, buildFileWalkthrough, buildFunctionWalkthrough } = require("./src/walkthrough");
+const { buildDataFlowIndex, normalizeLevel } = require("./media/dataflowTrace");
+
+const LEVEL_STATE_KEY = "circuitlens.experienceLevel";
+const WIRE_MODE_STATE_KEY = "circuitlens.wireMode";
+const MAX_DETAIL_CACHE_FILES = 12;
+
+let currentPanel = null;
+let currentNav = null;
+let currentGraph = null;
+let currentDfIndex = null;
+let currentWalkthroughMode = "quick";
+let currentCallableTarget = null;
+let scanSequence = 0;
+let panelRoot = null;
+let liveDiagManager = null;
+let currentCacheFile = null;
+let cacheSeq = 0;
+let pendingActiveTarget = null;
+const fileDetailCache = new Map();
+
+const SUPPORTED_LANGUAGES = new Set(["python", "cpp", "html", "css"]);
+
+function getActiveEditorTarget(root) {
+  const ed = vscode.window.activeTextEditor;
+  const doc = ed && ed.document;
+  if (!root || !doc || !doc.uri || doc.uri.scheme !== "file") return null;
+  const lang = detectFileLanguage(doc.uri.fsPath, {
+    languageId: doc.languageId,
+    hasCppContext: doc.languageId === "cpp",
+  });
+  if (!SUPPORTED_LANGUAGES.has(lang)) return null;
+  const rel = path.relative(root, doc.uri.fsPath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return { relPath: rel.split(path.sep).join("/"), language: lang };
+}
+
+function clearPass1CacheFile() {
+  if (currentCacheFile) {
+    try {
+      fs.rmSync(currentCacheFile, { force: true });
+    } catch (_) {}
+    currentCacheFile = null;
+  }
+}
+
+function ensurePass1CacheFile() {
+  if (!currentCacheFile) {
+    cacheSeq += 1;
+    const pid = typeof process !== "undefined" && process.pid ? process.pid : 0;
+    currentCacheFile = path.join(os.tmpdir(), `circuitlens-pass1-${pid}-${cacheSeq}.json.gz`);
+  }
+  return currentCacheFile;
+}
+
+function normalizeWireMode(raw) {
+  return raw === "detailed" ? "detailed" : "simple";
+}
+
+function readSavedWireMode(context) {
+  try {
+    const raw = context?.globalState?.get ? context.globalState.get(WIRE_MODE_STATE_KEY) : null;
+    return normalizeWireMode(raw || "simple");
+  } catch (_) {
+    return "simple";
+  }
+}
+
+async function saveWireMode(context, wireMode) {
+  const clean = normalizeWireMode(wireMode);
+  try {
+    if (context?.globalState?.update) {
+      await context.globalState.update(WIRE_MODE_STATE_KEY, clean);
+    }
+  } catch (_) {}
+  return clean;
+}
+
+function cacheFileDetail(fileId, detail) {
+  if (!fileId || !detail) return;
+  if (fileDetailCache.has(fileId)) {
+    fileDetailCache.delete(fileId);
+  } else if (fileDetailCache.size >= MAX_DETAIL_CACHE_FILES) {
+    const oldestKey = fileDetailCache.keys().next().value;
+    if (oldestKey !== undefined) fileDetailCache.delete(oldestKey);
+  }
+  fileDetailCache.set(fileId, detail);
+}
+
+async function ensureFileDetail(context, fileId, expectedScanId) {
+  if (!currentGraph || !currentNav || !panelRoot) return null;
+  const file = currentNav.fileIndex.get(fileId);
+  if (!file) return null;
+  if (file.internal && Array.isArray(file.internal.components)) {
+    return file;
+  }
+  let detail = fileDetailCache.get(fileId);
+  if (!detail && typeof inspectWorkspaceFile === "function") {
+    const config = vscode.workspace.getConfiguration("circuitlens");
+    const pythonPath = config.get("pythonPath", "");
+    detail = await inspectWorkspaceFile(panelRoot, fileId, {
+      extensionRoot: context.extensionPath,
+      pythonPath,
+    });
+    if (expectedScanId !== scanSequence || !currentGraph) return null;
+    if (detail && !detail.error) {
+      cacheFileDetail(fileId, detail);
+    }
+  }
+  if (detail && !detail.error) {
+    file.internal = detail.internal;
+    file.callables = detail.callables;
+    file.detailLoaded = true;
+    if (Array.isArray(detail.resourceRefs)) {
+      file.resourceRefs = detail.resourceRefs;
+    }
+    if (file.language === "python" && Array.isArray(file.resourceRefs) && file.resourceRefs.length > 0 && currentNav?.fileIndex) {
+      const webMap = new Map();
+      for (const [fid, fObj] of currentNav.fileIndex.entries()) {
+        if (fObj && (fObj.language === "html" || fObj.language === "css")) webMap.set(fid, fObj);
+      }
+      if (webMap.size > 0) applyPythonFileResourceOutputs(file, webMap);
+    }
+    if (detail.metrics) {
+      file.metrics = { ...(file.metrics || {}), ...detail.metrics };
+    }
+    if (detail.dataFlow && Array.isArray(detail.dataFlow.nodes) && detail.dataFlow.nodes.length > 0) {
+      file.localDataFlow = detail.dataFlow;
+    }
+  }
+  return file;
+}
+
+function readSavedLevel(context) {
+  try {
+    const raw = context?.globalState?.get ? context.globalState.get(LEVEL_STATE_KEY) : null;
+    return normalizeLevel(raw || "beginner");
+  } catch (_) {
+    return "beginner";
+  }
+}
+
+async function saveLevel(context, level) {
+  const clean = normalizeLevel(level);
+  try {
+    if (context?.globalState?.update) {
+      await context.globalState.update(LEVEL_STATE_KEY, clean);
+    }
+  } catch (_) {}
+  return clean;
+}
+
+/**
+ * Determine which workspace root directory to scan.
+ * @returns {string|null}
+ */
+async function ensureActiveFileContext(context, fileId, scanIdAtAction) {
+  if (currentGraph && currentGraph.analysisProfile === "scalable-summary" && fileId) {
+    try {
+      await ensureFileDetail(context, fileId, scanIdAtAction);
+    } catch (_) {}
+  }
+}
+
+function resolveFileDfIndex(file) {
+  return file && file.localDataFlow ? buildDataFlowIndex(file.localDataFlow) : currentDfIndex;
+}
+
+function serializeFileDetail(file) {
+  if (!file || !file.detailLoaded) return null;
+  return {
+    fileId: file.id,
+    internal: file.internal,
+    callables: file.callables,
+    metrics: file.metrics,
+    dataFlow: file.localDataFlow || null,
+  };
+}
+
+function resolveWorkspaceRoot() {
+  const folders = vscode.workspace.workspaceFolders;
+  if (folders && folders.length > 0) {
+    return folders[0].uri.fsPath;
+  }
+  const activeEditor = vscode.window.activeTextEditor;
+  if (activeEditor && activeEditor.document && activeEditor.document.uri.scheme === "file") {
+    return path.dirname(activeEditor.document.uri.fsPath);
+  }
+  return null;
+}
+
+/**
+ * Run static analysis and push data into the webview.
+ * Releases previous graph and index before storing the fresh scan.
+ * @param {vscode.ExtensionContext} context
+ * @param {string|null} [initialFileRel]
+ */
+async function scanAndRender(context, initialFileRel) {
+  if (!currentPanel) {
+    return;
+  }
+
+  const panel = currentPanel;
+  const scanId = ++scanSequence;
+  const workspaceRoot = panelRoot;
+  if (!workspaceRoot) {
+    currentPanel.webview.postMessage({
+      type: "error",
+      message: "Open a folder or Python/C++/HTML/CSS file in VS Code first so CircuitLens has a workspace to scan.",
+    });
+    return;
+  }
+
+  currentPanel.webview.postMessage({
+    type: "loading",
+    message: `Scanning workspace ${path.basename(workspaceRoot)}...`,
+  });
+
+  const config = vscode.workspace.getConfiguration("circuitlens");
+  const pythonPath = config.get("pythonPath", "");
+  const maxFiles = config.get("maxFiles", 250);
+  const previousFileId = currentNav?.activeFileId;
+  const isRescan = initialFileRel === undefined;
+  const previousLang = isRescan && previousFileId && currentNav?.fileIndex?.get(previousFileId)?.language
+    ? currentNav.fileIndex.get(previousFileId).language
+    : currentGraph?.languages?.[0] || null;
+  const activeTarget = initialFileRel
+    ? { relPath: initialFileRel, language: detectFileLanguage(initialFileRel, { hasCppContext: pendingActiveTarget?.language === "cpp" || true }) }
+    : pendingActiveTarget || getActiveEditorTarget(workspaceRoot);
+  pendingActiveTarget = null;
+
+  // Release stale graph references early so GC can reclaim previous scan during Python execution.
+  if (liveDiagManager) {
+    liveDiagManager.setPanelInactive();
+  }
+  fileDetailCache.clear();
+  currentGraph = null;
+  currentDfIndex = null;
+  currentNav = null;
+  currentCallableTarget = null;
+  currentWalkthroughMode = "quick";
+
+  try {
+    const cacheFile = ensurePass1CacheFile();
+    const graph = await analyzeWorkspace(workspaceRoot, {
+      extensionRoot: context.extensionPath,
+      vscode,
+      pythonPath,
+      maxFiles,
+      mode: "auto",
+      scalableThresholdFiles: maxFiles,
+      summaryMaxFiles: 100000,
+      cacheFile,
+      activeFileRel: isRescan ? previousFileId || activeTarget?.relPath || null : activeTarget?.relPath || null,
+      activeLanguage: isRescan ? previousLang : activeTarget?.language || null,
+      shouldCancel: () => panel !== currentPanel || scanId !== scanSequence,
+    });
+
+    if (panel !== currentPanel || scanId !== scanSequence) return;
+    const level = readSavedLevel(context);
+    const wireMode = readSavedWireMode(context);
+    currentGraph = graph;
+    currentDfIndex = graph && graph.dataFlow ? buildDataFlowIndex(graph.dataFlow) : null;
+    currentNav = new NavigationState(graph);
+
+    if (liveDiagManager) {
+      const diagState = liveDiagManager.attachGraph(currentGraph, currentNav, scanId);
+      currentGraph.diagnostics = diagState.diagnostics;
+      currentGraph.diagnosticsMeta = diagState.diagnosticsMeta;
+      currentGraph.summary = currentGraph.summary || {};
+      currentGraph.summary.diagnosticCount = diagState.diagnostics.length;
+      currentGraph.summary.errorCount = diagState.diagnosticsMeta.errorCount;
+      currentGraph.summary.warningCount = diagState.diagnosticsMeta.warningCount;
+      currentGraph.summary.debuggerCount = diagState.diagnosticsMeta.debuggerCount;
+      for (const file of currentGraph.files || []) {
+        const fDiags = diagState.byFile.get(file.id) || [];
+        file.diagnostics = fDiags;
+        file.metrics = file.metrics || {};
+        file.metrics.diagnosticCount = fDiags.length;
+      }
+    }
+
+    // Rescan preserves the current view. An explicit null requests the whole map.
+    const targetFile = initialFileRel === undefined ? previousFileId : initialFileRel;
+    if (targetFile) {
+      currentNav.openFile(targetFile);
+      if (currentGraph.analysisProfile === "scalable-summary") {
+        await ensureFileDetail(context, targetFile, scanId);
+      }
+    }
+
+    const activeFile = currentNav.getActiveFile();
+    const activeDf =
+      activeFile && activeFile.localDataFlow
+        ? buildDataFlowIndex(activeFile.localDataFlow)
+        : currentDfIndex;
+    currentPanel.webview.postMessage({
+      type: "graphData",
+      experienceLevel: level,
+      wireMode,
+      graph: currentGraph,
+      diagnosticsMeta: currentGraph.diagnosticsMeta || null,
+      navigation: currentNav.getSnapshot(),
+      walkthrough: buildWalkthrough(currentGraph, { mode: "quick", level, dfIndex: currentDfIndex }),
+      fileWalkthrough: activeFile
+        ? buildFileWalkthrough(activeFile, activeDf, { level, graph: currentGraph })
+        : null,
+    });
+  } catch (err) {
+    if (panel !== currentPanel || scanId !== scanSequence) return;
+    currentPanel.webview.postMessage({
+      type: "error",
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * Open a source file inside VS Code and jump to the requested 1-based line and column.
+ * @param {string} relPath
+ * @param {number} line
+ * @param {number} [column=1]
+ */
+async function openSourceInEditor(relPath, line, column = 1) {
+  if (!currentNav) {
+    return;
+  }
+  const resolved = currentNav.resolveSourceLocation(relPath, line, column);
+  if (!resolved.ok) {
+    vscode.window.showWarningMessage(`CircuitLens: ${resolved.error}`);
+    return;
+  }
+
+  try {
+    const uri = vscode.Uri.file(resolved.absolutePath);
+    const doc = await vscode.workspace.openTextDocument(uri);
+    const editor = await vscode.window.showTextDocument(doc, {
+      viewColumn: vscode.ViewColumn.One,
+      preserveFocus: false,
+    });
+    const zeroLine = Math.max(0, Math.min(resolved.line - 1, Math.max(0, (doc.lineCount || 1) - 1)));
+    const lineLen =
+      doc && typeof doc.lineAt === "function" && (doc.lineCount || 0) > zeroLine
+        ? doc.lineAt(zeroLine).text.length
+        : Number.MAX_SAFE_INTEGER;
+    const zeroCol = Math.max(0, Math.min((resolved.column || 1) - 1, lineLen));
+    const pos = new vscode.Position(zeroLine, zeroCol);
+    editor.selection = new vscode.Selection(pos, pos);
+    editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+  } catch (err) {
+    vscode.window.showErrorMessage(
+      `CircuitLens could not open ${relPath}: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+/**
+ * Create or reveal the CircuitLens webview panel.
+ * @param {vscode.ExtensionContext} context
+ * @param {string|null} [initialFileRel]
+ */
+function openPanel(context, initialFileRel = null) {
+  // Capture the folder and active source file before the webview takes focus.
+  const root = resolveWorkspaceRoot() || panelRoot;
+  pendingActiveTarget = getActiveEditorTarget(root);
+  if (currentPanel) {
+    currentPanel.reveal(currentPanel.viewColumn);
+    if (panelRoot !== root) {
+      if (liveDiagManager) {
+        liveDiagManager.setPanelInactive();
+      }
+      panelRoot = root;
+      clearPass1CacheFile();
+      fileDetailCache.clear();
+      currentNav = null;
+      currentGraph = null;
+      currentDfIndex = null;
+      currentCallableTarget = null;
+    }
+    if (initialFileRel && currentNav) {
+      const res = currentNav.openFile(initialFileRel);
+      if (res.ok) {
+        currentCallableTarget = null;
+        const scanIdAtOpen = scanSequence;
+        Promise.resolve(ensureActiveFileContext(context, initialFileRel, scanIdAtOpen)).then(() => {
+          if (!currentPanel || panelRoot !== root || scanIdAtOpen !== scanSequence || !currentNav) return;
+          const level = readSavedLevel(context);
+          const activeFile = currentNav.getActiveFile();
+          const activeDf = resolveFileDfIndex(activeFile);
+          currentPanel.webview.postMessage({
+            type: "navigationUpdate",
+            navigation: currentNav.getSnapshot(),
+            fileDetail: serializeFileDetail(activeFile),
+            fileWalkthrough:
+              activeFile && currentGraph
+                ? buildFileWalkthrough(activeFile, activeDf, { level, graph: currentGraph })
+                : null,
+          });
+        });
+        return;
+      }
+    }
+    scanAndRender(context, initialFileRel);
+    return;
+  }
+
+  const mediaRoot = vscode.Uri.file(path.join(context.extensionPath, "media"));
+  const panel = vscode.window.createWebviewPanel(
+    "circuitlens.board",
+    "CircuitLens",
+    vscode.ViewColumn.Beside,
+    {
+      enableScripts: true,
+      retainContextWhenHidden: true,
+      localResourceRoots: [mediaRoot],
+    }
+  );
+
+  currentPanel = panel;
+  panelRoot = root;
+
+  const styleUri = panel.webview.asWebviewUri(
+    vscode.Uri.file(path.join(context.extensionPath, "media", "circuit.css"))
+  );
+  const scriptUri = panel.webview.asWebviewUri(
+    vscode.Uri.file(path.join(context.extensionPath, "media", "circuit.js"))
+  );
+  const layoutUri = panel.webview.asWebviewUri(
+    vscode.Uri.file(path.join(context.extensionPath, "media", "layout.js"))
+  );
+  const traceUri = panel.webview.asWebviewUri(
+    vscode.Uri.file(path.join(context.extensionPath, "media", "dataflowTrace.js"))
+  );
+  const presentationUri = panel.webview.asWebviewUri(
+    vscode.Uri.file(path.join(context.extensionPath, "media", "presentation.js"))
+  );
+
+  panel.webview.html = buildWebviewHtml({
+    cspSource: panel.webview.cspSource,
+    styleUri: styleUri.toString(),
+    layoutUri: layoutUri.toString(),
+    traceUri: traceUri.toString(),
+    presentationUri: presentationUri.toString(),
+    scriptUri: scriptUri.toString(),
+  });
+
+  panel.onDidDispose(
+    () => {
+      if (liveDiagManager) {
+        liveDiagManager.setPanelInactive();
+      }
+      currentPanel = null;
+      panelRoot = null;
+      clearPass1CacheFile();
+      fileDetailCache.clear();
+      currentNav = null;
+      currentGraph = null;
+      currentDfIndex = null;
+      currentCallableTarget = null;
+    },
+    null,
+    context.subscriptions
+  );
+
+  panel.webview.onDidReceiveMessage(
+    async (msg) => {
+      if (!msg || typeof msg.type !== "string") {
+        return;
+      }
+
+      switch (msg.type) {
+        case "ready":
+          await scanAndRender(context, initialFileRel);
+          break;
+        case "refresh":
+          await scanAndRender(context);
+          break;
+        case "setWireMode":
+          await saveWireMode(context, msg.wireMode);
+          break;
+        case "requestFileDetail":
+          if (currentNav && typeof msg.fileId === "string") {
+            const scanIdAtReq = scanSequence;
+            try {
+              const detailedFile = await ensureFileDetail(context, msg.fileId, scanIdAtReq);
+              if (detailedFile && panel === currentPanel && scanIdAtReq === scanSequence) {
+                panel.webview.postMessage({
+                  type: "fileDetailData",
+                  fileId: msg.fileId,
+                  internal: detailedFile.internal || null,
+                  callables: detailedFile.callables || [],
+                  metrics: detailedFile.metrics || null,
+                  dataFlow: detailedFile.localDataFlow || null,
+                });
+              }
+            } catch (_) {}
+          }
+          break;
+        case "openFile":
+          if (currentNav && typeof msg.fileId === "string") {
+            const res = currentNav.openFile(msg.fileId);
+            if (res.ok) {
+              currentCallableTarget = null;
+              const scanIdAtOpen = scanSequence;
+              await ensureActiveFileContext(context, msg.fileId, scanIdAtOpen);
+              if (panel !== currentPanel || scanIdAtOpen !== scanSequence) break;
+              const level = readSavedLevel(context);
+              const activeFile = currentNav.getActiveFile();
+              const activeDf = resolveFileDfIndex(activeFile);
+              panel.webview.postMessage({
+                type: "navigationUpdate",
+                navigation: currentNav.getSnapshot(),
+                openWalkthrough: Boolean(msg.startWalkthrough),
+                fileDetail: serializeFileDetail(activeFile),
+                fileWalkthrough:
+                  activeFile && currentGraph
+                    ? buildFileWalkthrough(activeFile, activeDf, { level, graph: currentGraph })
+                    : null,
+              });
+            }
+          }
+          break;
+        case "goToWorkspace":
+          if (currentNav) {
+            currentCallableTarget = null;
+            currentNav.goToWorkspace();
+            panel.webview.postMessage({
+              type: "navigationUpdate",
+              navigation: currentNav.getSnapshot(),
+            });
+          }
+          break;
+        case "goBack":
+          if (currentNav) {
+            currentCallableTarget = null;
+            currentNav.goBack();
+            const scanIdAtBack = scanSequence;
+            const prevTargetId = currentNav.activeFileId;
+            await ensureActiveFileContext(context, prevTargetId, scanIdAtBack);
+            if (panel !== currentPanel || scanIdAtBack !== scanSequence) break;
+            const level = readSavedLevel(context);
+            const activeFile = currentNav.getActiveFile();
+            const activeDf = resolveFileDfIndex(activeFile);
+            panel.webview.postMessage({
+              type: "navigationUpdate",
+              navigation: currentNav.getSnapshot(),
+              fileDetail: serializeFileDetail(activeFile),
+              fileWalkthrough:
+                activeFile && currentGraph
+                  ? buildFileWalkthrough(activeFile, activeDf, { level, graph: currentGraph })
+                  : null,
+            });
+          }
+          break;
+        case "requestFullWalkthrough":
+          if (currentGraph) {
+            currentWalkthroughMode = "full";
+            const level = readSavedLevel(context);
+            panel.webview.postMessage({
+              type: "fullWalkthroughData",
+              steps: buildWalkthrough(currentGraph, { mode: "full", level, dfIndex: currentDfIndex }),
+            });
+          }
+          break;
+        case "requestFunctionWalkthrough":
+          if (currentNav && currentGraph && typeof msg.fileId === "string" && typeof msg.callableId === "string") {
+            const file = currentNav.fileIndex.get(msg.fileId);
+            if (!file) break;
+            if (msg.zoomToFile && currentNav.activeFileId !== msg.fileId) {
+              currentNav.openFile(msg.fileId);
+            }
+            const scanIdAtTour = scanSequence;
+            await ensureActiveFileContext(context, msg.fileId, scanIdAtTour);
+            if (panel !== currentPanel || scanIdAtTour !== scanSequence) break;
+            const level = readSavedLevel(context);
+            const fileDf = resolveFileDfIndex(file);
+            const steps = buildFunctionWalkthrough(file, msg.callableId, currentGraph, {
+              level,
+              dfIndex: fileDf,
+            });
+            if (steps.length > 0) {
+              currentCallableTarget = { fileId: msg.fileId, callableId: msg.callableId };
+              const activeFile = currentNav.getActiveFile();
+              panel.webview.postMessage({
+                type: "functionWalkthroughData",
+                fileId: msg.fileId,
+                callableId: msg.callableId,
+                navigation: currentNav.getSnapshot(),
+                steps,
+                fileWalkthrough: activeFile
+                  ? buildFileWalkthrough(activeFile, resolveFileDfIndex(activeFile), { level, graph: currentGraph })
+                  : null,
+              });
+            }
+          }
+          break;
+        case "clearFunctionWalkthrough":
+          currentCallableTarget = null;
+          break;
+        case "setExperienceLevel": {
+          const level = await saveLevel(context, msg.level);
+          const mode = msg.walkthroughMode === "full" ? "full" : "quick";
+          currentWalkthroughMode = mode;
+          if (!currentGraph) {
+            panel.webview.postMessage({ type: "levelData", level, walkthroughMode: mode });
+            break;
+          }
+          const activeFile = currentNav ? currentNav.getActiveFile() : null;
+          const activeDf = resolveFileDfIndex(activeFile);
+          const fnTarget = msg.callableTarget || currentCallableTarget;
+          let fnSteps = null;
+          if (fnTarget && fnTarget.fileId && fnTarget.callableId && currentNav) {
+            const tf = currentNav.fileIndex.get(fnTarget.fileId);
+            if (tf) {
+              fnSteps = buildFunctionWalkthrough(tf, fnTarget.callableId, currentGraph, {
+                level,
+                dfIndex: resolveFileDfIndex(tf),
+              });
+            }
+          }
+          panel.webview.postMessage({
+            type: "levelData",
+            level,
+            walkthroughMode: mode,
+            walkthrough: mode === "quick" ? buildWalkthrough(currentGraph, { mode: "quick", level, dfIndex: currentDfIndex }) : null,
+            walkthroughFull: mode === "full" ? buildWalkthrough(currentGraph, { mode: "full", level, dfIndex: currentDfIndex }) : null,
+            fileWalkthrough: activeFile
+              ? buildFileWalkthrough(activeFile, activeDf, { level, graph: currentGraph })
+              : null,
+            functionWalkthrough: fnSteps,
+          });
+          break;
+        }
+        case "openSource":
+          await openSourceInEditor(msg.filePath, msg.line || 1, msg.column || 1);
+          break;
+        default:
+          break;
+      }
+    },
+    null,
+    context.subscriptions
+  );
+}
+
+/**
+ * @param {vscode.ExtensionContext} context
+ */
+function activate(context) {
+  liveDiagManager = new LiveDiagnosticsManager({
+    vscode,
+    onPatch: (patch) => {
+      if (!currentPanel || !currentGraph || !patch) return;
+      const changed = patch.changedFiles || {};
+      for (const [fileId, items] of Object.entries(changed)) {
+        const file = currentNav && currentNav.fileIndex ? currentNav.fileIndex.get(fileId) : (currentGraph.files || []).find((f) => f.id === fileId);
+        if (file) {
+          file.diagnostics = items;
+          file.metrics = file.metrics || {};
+          file.metrics.diagnosticCount = items.length;
+        }
+      }
+      const allDiags = [];
+      for (const f of currentGraph.files || []) {
+        if (Array.isArray(f.diagnostics)) {
+          for (const d of f.diagnostics) allDiags.push(d);
+        }
+      }
+      currentGraph.diagnostics = allDiags;
+      currentGraph.summary = currentGraph.summary || {};
+      currentGraph.summary.diagnosticCount = allDiags.length;
+      if (patch.diagnosticsMeta) {
+        currentGraph.summary.errorCount = patch.diagnosticsMeta.errorCount;
+        currentGraph.summary.warningCount = patch.diagnosticsMeta.warningCount;
+        currentGraph.summary.debuggerCount = patch.diagnosticsMeta.debuggerCount;
+      }
+      currentGraph.diagnosticsMeta = patch.diagnosticsMeta || currentGraph.diagnosticsMeta;
+      currentPanel.webview.postMessage(patch);
+    },
+  });
+
+  if (vscode.languages && typeof vscode.languages.onDidChangeDiagnostics === "function") {
+    context.subscriptions.push(
+      vscode.languages.onDidChangeDiagnostics((ev) => {
+        liveDiagManager.handleDiagnosticsChange(ev);
+      })
+    );
+  }
+
+  if (vscode.workspace && typeof vscode.workspace.onDidChangeTextDocument === "function") {
+    context.subscriptions.push(
+      vscode.workspace.onDidChangeTextDocument((ev) => {
+        if (ev && ev.document && ev.document.uri && Array.isArray(ev.contentChanges) && ev.contentChanges.length > 0) {
+          liveDiagManager.markFileScopeStale(ev.document.uri);
+        }
+      })
+    );
+  }
+
+  if (vscode.workspace && typeof vscode.workspace.onDidDeleteFiles === "function") {
+    context.subscriptions.push(
+      vscode.workspace.onDidDeleteFiles((ev) => {
+        liveDiagManager.handleFilesDeleted(ev);
+      })
+    );
+  }
+
+  if (vscode.debug && typeof vscode.debug.registerDebugAdapterTrackerFactory === "function") {
+    const trackerFactory = {
+      createDebugAdapterTracker(session) {
+        return liveDiagManager.createTrackerForSession(session);
+      },
+    };
+    context.subscriptions.push(
+      vscode.debug.registerDebugAdapterTrackerFactory("debugpy", trackerFactory),
+      vscode.debug.registerDebugAdapterTrackerFactory("python", trackerFactory),
+      vscode.debug.registerDebugAdapterTrackerFactory("cppdbg", trackerFactory),
+      vscode.debug.registerDebugAdapterTrackerFactory("cppvsdbg", trackerFactory)
+    );
+  }
+
+  if (vscode.debug && typeof vscode.debug.onDidTerminateDebugSession === "function") {
+    context.subscriptions.push(
+      vscode.debug.onDidTerminateDebugSession((session) => {
+        if (session && session.id) {
+          liveDiagManager.clearDebugSession(session.id);
+        }
+      })
+    );
+  }
+
+  const openMapCmd = vscode.commands.registerCommand("circuitlens.openWorkspaceMap", () => {
+    openPanel(context, null);
+  });
+
+  const openActiveFileCmd = vscode.commands.registerCommand("circuitlens.openActiveFileCircuit", () => {
+    const workspaceRoot = resolveWorkspaceRoot();
+    const activeEditor = vscode.window.activeTextEditor;
+    let relPath = null;
+    if (
+      workspaceRoot &&
+      activeEditor &&
+      activeEditor.document &&
+      activeEditor.document.uri.scheme === "file"
+    ) {
+      const lang = detectFileLanguage(activeEditor.document.uri.fsPath, {
+        languageId: activeEditor.document.languageId,
+        hasCppContext:
+          activeEditor.document.languageId === "cpp" ||
+          Boolean(currentGraph?.languages?.includes("cpp")),
+      });
+      if (SUPPORTED_LANGUAGES.has(lang)) {
+        const rel = path.relative(workspaceRoot, activeEditor.document.uri.fsPath);
+        if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
+          relPath = rel.split(path.sep).join("/");
+        }
+      }
+    }
+    openPanel(context, relPath);
+  });
+
+  const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  statusBarItem.text = "$(circuit-board) CircuitLens";
+  statusBarItem.tooltip = "Open CircuitLens Workspace Circuit Map";
+  statusBarItem.command = "circuitlens.openWorkspaceMap";
+  statusBarItem.show();
+
+  context.subscriptions.push(openMapCmd, openActiveFileCmd, statusBarItem);
+}
+
+function deactivate() {
+  clearPass1CacheFile();
+  if (liveDiagManager) {
+    liveDiagManager.setPanelInactive();
+    liveDiagManager.debugSessions.clear();
+    liveDiagManager = null;
+  }
+}
+
+module.exports = {
+  activate,
+  deactivate,
+};

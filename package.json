@@ -1,0 +1,81 @@
+{
+  "name": "circuitlens",
+  "displayName": "CircuitLens",
+  "description": "CircuitLens v1 — Circuitry-style code map for Python, C++, HTML, and CSS workspaces together with animated drill-down into file internals.",
+  "version": "1.0.0",
+  "publisher": "circuitlens-local",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Programming Languages"
+  ],
+  "keywords": [
+    "python",
+    "cpp",
+    "c++",
+    "html",
+    "css",
+    "visualization",
+    "architecture",
+    "ast",
+    "circuit",
+    "code-map"
+  ],
+  "activationEvents": [
+    "onCommand:circuitlens.openWorkspaceMap",
+    "onCommand:circuitlens.openActiveFileCircuit",
+    "workspaceContains:**/*.py",
+    "workspaceContains:**/*.{cpp,cc,cxx,hpp,hh,hxx}",
+    "workspaceContains:**/*.{htm,html,css}",
+    "onLanguage:python",
+    "onLanguage:cpp",
+    "onLanguage:html",
+    "onLanguage:css"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "circuitlens.openWorkspaceMap",
+        "title": "CircuitLens: Open Workspace Circuit Map",
+        "icon": "$(circuit-board)"
+      },
+      {
+        "command": "circuitlens.openActiveFileCircuit",
+        "title": "CircuitLens: Inspect Active File",
+        "icon": "$(circuit-board)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "circuitlens.openWorkspaceMap",
+          "when": "editorLangId == python || editorLangId == cpp || editorLangId == html || editorLangId == css || resourceExtname == .h || resourceExtname == .hpp || resourceExtname == .cpp || resourceExtname == .cc || resourceExtname == .cxx || resourceExtname == .hh || resourceExtname == .hxx || resourceExtname == .htm || resourceExtname == .html || resourceExtname == .css",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "CircuitLens",
+      "properties": {
+        "circuitlens.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to a Python 3 executable used to run the bundled static AST analyzer. Leave blank to auto-detect."
+        },
+        "circuitlens.maxFiles": {
+          "type": "number",
+          "default": 250,
+          "description": "Maximum number of supported source files to scan in a workspace."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "analyze:sample": "python -I analyzer/analyze_python.py sample-project"
+  }
+}

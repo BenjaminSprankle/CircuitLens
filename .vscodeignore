@@ -1,0 +1,6 @@
+.vscode/**
+test/**
+sample-project/**
+*.vsix
+.git/**
+__pycache__/**

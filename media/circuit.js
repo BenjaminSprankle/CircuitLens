@@ -1,0 +1,7467 @@
+(function () {
+  const vscode = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : null;
+  const dfApi =
+    (typeof window !== "undefined" && window.CircuitDataFlow) || {
+      normalizeLevel: (l) => (l === "developer" || l === "expert" ? l : "beginner"),
+      humanizeName: (n) => String(n || "value").replace(/[_]+/g, " ").trim(),
+      describeTraceStep: (s) => (s && s.summary) || "",
+      buildDataFlowIndex: () => ({
+        nodeById: new Map(),
+        valuesByFile: new Map(),
+        valuesByScope: new Map(),
+        valuesByQualScope: new Map(),
+        searchableValues: [],
+      }),
+      traceValue: () => ({
+        startNode: null,
+        backward: [],
+        forward: [],
+        truncated: false,
+        truncationReason: "",
+        recursionDetected: false,
+        boundaries: [],
+        touchedFiles: [],
+        touchedScopeIds: [],
+        fileTransitions: [],
+      }),
+    };
+  const presApi =
+    (typeof window !== "undefined" && window.CircuitPresentation) || {
+      EXPERIENCE_LEVELS: ["beginner", "developer", "expert"],
+      formatReadableName: (n) => String(n || "value").replace(/[_]+/g, " ").trim(),
+      presentCallable: () => null,
+    };
+
+  const savedWebviewState = vscode && typeof vscode.getState === "function" ? vscode.getState() : null;
+
+  const state = {
+    experienceLevel: dfApi.normalizeLevel(savedWebviewState && savedWebviewState.experienceLevel),
+    graph: null,
+    dfIndex: null,
+    searchIndex: null,
+    navigation: {
+      view: "workspace",
+      activeFileId: null,
+      breadcrumbs: [{ label: "Workspace Map", view: "workspace", fileId: null }],
+    },
+    walkthrough: [],
+    walkthroughFull: null,
+    walkthroughMode: "quick",
+    activeFileWalkthrough: null,
+    activeFunctionWalkthrough: null,
+    walkthroughActive: false,
+    walkthroughIndex: 0,
+    lastWalkthroughLayerKey: null,
+    filters: {
+      resolved: true,
+      external: true,
+      unresolved: true,
+      dynamic: true,
+      unknownCall: true,
+      broken: true,
+    },
+    langFilter: "all",
+    activeTab: "circuit",
+    wireMode: savedWebviewState && savedWebviewState.wireMode === "detailed" ? "detailed" : "simple",
+    flowEnabled: false,
+    minimapEnabled: false,
+    inspectorOpen: false,
+    selectedId: null,
+    lastSelectionContext: null,
+    diagnostics: [],
+    diagnosticsMeta: null,
+    activeDiagId: null,
+    activeWireGroupDiags: null,
+    pendingFocusDiagId: null,
+    activeUnknownCallId: null,
+    activeUnknownGroupCalls: null,
+    unknownRenderInfo: { total: 0, rendered: 0, capped: false },
+    activeTrace: null,
+    traceHistory: [],
+    preserveTraceOnNav: false,
+    pendingFocusFileId: null,
+    pendingFocusNodeId: null,
+    pendingTourStart: false,
+    openSourceTarget: null,
+    transform: { x: 0, y: 0, scale: 1 },
+    userTransformed: false,
+    contentBounds: { minX: 0, minY: 0, width: 1200, height: 800 },
+    currentPositions: new Map(),
+    currentVisibleEdges: [],
+    currentDanglingWires: [],
+    currentUnknownWires: [],
+    isTransitioning: false,
+    sharedIndex: null,
+    workspaceColorTable: null,
+    fileColorTables: new Map(),
+    srcDefsEl: null,
+    seenSrcMarkers: new Set(),
+    fileDetailLru: [],
+    pendingFileDetailId: null,
+    virtualMap: null,
+    webFilePage: new Map(),
+    webPagingContext: null,
+    hierarchyExpanded: new Set(),
+    hierarchyPageLimits: new Map(),
+    hierarchySelectedPathKey: null,
+    hierarchySelectedItem: null,
+    hierarchyFocusedRoot: null,
+    hierarchyHistory: [],
+    hierarchyNeedsRender: true,
+    hierHasOpenBranch: false,
+    hierTransform: { x: 0, y: 0, scale: 1 },
+    hierBounds: { minX: 0, minY: 0, width: 800, height: 600 },
+    hierPositions: new Map(),
+    hierUserTransformed: false,
+  };
+
+  const els = {
+    viewport: document.getElementById("board-viewport"),
+    panelCircuitMap: document.getElementById("panel-circuit-map"),
+    panelHierarchy: document.getElementById("panel-hierarchy"),
+    tabCircuitMap: document.getElementById("tab-circuit-map"),
+    tabHierarchy: document.getElementById("tab-hierarchy"),
+    viewTabs: document.getElementById("view-tabs"),
+    hierarchyTree: document.getElementById("hierarchy-tree"),
+    hierarchyTreeScroll: document.getElementById("hierarchy-tree-scroll"),
+    hierarchyZoomLayer: document.getElementById("hierarchy-zoom-layer"),
+    hierarchyDetail: document.getElementById("hierarchy-detail"),
+    hierarchyDetailBody: document.getElementById("hierarchy-detail-body"),
+    hierarchyBreadcrumbs: document.getElementById("hierarchy-breadcrumbs"),
+    hierarchyCapsBanner: document.getElementById("hierarchy-caps-banner"),
+    btnHierBack: document.getElementById("btn-hier-back"),
+    btnHierCollapseAll: document.getElementById("btn-hier-collapse-all"),
+    btnHierDetailClose: document.getElementById("btn-hier-detail-close"),
+    btnHierZoomIn: document.getElementById("btn-hier-zoom-in"),
+    btnHierZoomOut: document.getElementById("btn-hier-zoom-out"),
+    btnHierFit: document.getElementById("btn-hier-fit"),
+    hierZoomReadout: document.getElementById("hier-zoom-readout"),
+    legend: document.querySelector(".legend"),
+    zoomLayer: document.getElementById("zoom-layer"),
+    svg: document.getElementById("circuit-svg"),
+    levelSwitch: document.getElementById("level-switch"),
+    btnBack: document.getElementById("btn-back"),
+    btnWalkthrough: document.getElementById("btn-walkthrough"),
+    btnView: document.getElementById("btn-view"),
+    viewPopover: document.getElementById("view-popover"),
+    btnWireMode: document.getElementById("btn-wire-mode"),
+    btnFlow: document.getElementById("btn-flow"),
+    btnMinimap: document.getElementById("btn-minimap"),
+    btnFit: document.getElementById("btn-fit"),
+    webPageControls: document.getElementById("web-page-controls"),
+    btnWebPrevPage: document.getElementById("btn-web-prev-page"),
+    webPageReadout: document.getElementById("web-page-readout"),
+    btnWebNextPage: document.getElementById("btn-web-next-page"),
+    btnRefresh: document.getElementById("btn-refresh"),
+    btnOpenSource: document.getElementById("btn-open-source"),
+    btnInspectorClose: document.getElementById("btn-inspector-close"),
+    btnZoomIn: document.getElementById("btn-zoom-in"),
+    btnZoomOut: document.getElementById("btn-zoom-out"),
+    zoomReadout: document.getElementById("zoom-readout"),
+    searchInput: document.getElementById("search-input"),
+    searchResults: document.getElementById("search-results"),
+    walkthroughCard: document.getElementById("walkthrough-card"),
+    wtBadge: document.getElementById("wt-badge"),
+    wtProgress: document.getElementById("wt-progress"),
+    btnWtMode: document.getElementById("btn-wt-mode"),
+    btnWtReturn: document.getElementById("btn-wt-return"),
+    wtTitle: document.getElementById("wt-title"),
+    wtSummary: document.getElementById("wt-summary"),
+    wtDetails: document.getElementById("wt-details"),
+    btnWtPrev: document.getElementById("btn-wt-prev"),
+    btnWtNext: document.getElementById("btn-wt-next"),
+    btnWtInside: document.getElementById("btn-wt-inside"),
+    btnWtClose: document.getElementById("btn-wt-close"),
+    minimapSvg: document.getElementById("minimap-svg"),
+    minimapContainer: document.getElementById("minimap-container"),
+    locationBanner: document.getElementById("location-banner"),
+    locationHeading: document.getElementById("location-heading"),
+    langFilterBar: document.getElementById("lang-filter-bar"),
+    providerNotice: document.getElementById("provider-notice"),
+    breadcrumbs: document.getElementById("breadcrumbs"),
+    issuesNav: document.getElementById("issues-nav"),
+    btnIssuesList: document.getElementById("btn-issues-list"),
+    issuesIcon: document.getElementById("issues-icon"),
+    issuesCount: document.getElementById("issues-count"),
+    issuesCursor: document.getElementById("issues-cursor"),
+    btnIssuePrev: document.getElementById("btn-issue-prev"),
+    btnIssueNext: document.getElementById("btn-issue-next"),
+    inspector: document.getElementById("inspector"),
+    inspectorTitle: document.getElementById("inspector-title"),
+    inspectorBody: document.getElementById("inspector-body"),
+    statusSummary: document.getElementById("status-summary"),
+    emptyState: document.getElementById("empty-state"),
+  };
+
+  let ensureVisibleTimer = null;
+  let panAnimFrame = null;
+
+  function post(message) {
+    if (vscode) {
+      vscode.postMessage(message);
+    }
+  }
+
+  function svgEl(tag, attrs = {}, text = null) {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      el.setAttribute(k, String(v));
+    }
+    if (text !== null) {
+      el.textContent = text;
+    }
+    return el;
+  }
+
+  function truncate(str, max) {
+    if (!str) return "";
+    return str.length > max ? str.slice(0, max - 1) + "…" : str;
+  }
+
+  function truncateStart(str, max) {
+    if (!str) return "";
+    return str.length > max ? "…" + str.slice(-(max - 1)) : str;
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function edgeVisible(edge) {
+    const status = edge.status || "resolved";
+    return Boolean(state.filters[status]);
+  }
+
+  function plainKindName(kind) {
+    const map = {
+      class: "Class",
+      function: "Function",
+      data: "Module Data",
+      entrypoint: "Entrypoint",
+      input_import: "Import",
+      output_export: "Export",
+      output_nav: "Navigation Target",
+      output_styled: "Styled Document",
+      output_resource: "Resource Reference",
+      html_element: "HTML Element",
+      style_block: "Embedded <style>",
+      css_rule: "CSS Rule",
+      css_atrule: "CSS At-Rule",
+      dynamic_sink: "Dynamic Ref",
+      unresolved_sink: "Unresolved Ref",
+      syntax_error_anchor: "Syntax Error",
+      file_diag_anchor: "File Issues",
+    };
+    return map[kind] || kind;
+  }
+
+  function setTogglePill(btn, label, active) {
+    if (!btn) return;
+    const pill = btn.querySelector('[data-role="value"]');
+    if (pill) pill.textContent = label;
+    btn.classList.toggle("active", Boolean(active));
+  }
+
+  function openInspector() {
+    state.inspectorOpen = true;
+    els.inspector.classList.remove("closed");
+    els.viewport.classList.add("inspector-open");
+  }
+
+  function closeInspector() {
+    cancelEnsureNodeVisible();
+    state.inspectorOpen = false;
+    state.selectedId = null;
+    state.activeDiagId = null;
+    state.activeWireGroupDiags = null;
+    state.activeUnknownCallId = null;
+    state.activeUnknownGroupCalls = null;
+    state.activeTrace = null;
+    state.traceHistory = [];
+    state.lastSelectionContext = null;
+    els.inspector.classList.add("closed");
+    els.viewport.classList.remove("inspector-open");
+    clearTraceHighlight();
+    updateSelectionClasses();
+    updateIssuesNav();
+  }
+
+  function cancelEnsureNodeVisible() {
+    if (ensureVisibleTimer) {
+      clearTimeout(ensureVisibleTimer);
+      ensureVisibleTimer = null;
+    }
+    els.inspector.classList.remove("pending");
+  }
+
+  function scheduleEnsureNodeVisible(nodeId) {
+    cancelEnsureNodeVisible();
+    // Leave the original click target exposed until a possible second click.
+    els.inspector.classList.add("pending");
+    ensureVisibleTimer = setTimeout(() => {
+      ensureVisibleTimer = null;
+      els.inspector.classList.remove("pending");
+      ensureNodeVisible(nodeId);
+    }, 320);
+  }
+
+  /**
+   * Compute the unobstructed canvas viewport bounds in client coordinates,
+   * accounting for the bottom HUD and open inspector (desktop side drawer or narrow bottom sheet).
+   */
+  function getCanvasSafeRect(vpEl, sideDrawerEl, isDrawerOpen, bottomPad = 52) {
+    const vp = vpEl ? vpEl.getBoundingClientRect() : { left: 0, top: 0, right: 1200, bottom: 800, width: 1200, height: 800 };
+    const safe = {
+      left: vp.left + 20,
+      top: vp.top + 20,
+      right: vp.right - 20,
+      bottom: vp.bottom - bottomPad,
+    };
+
+    if (isDrawerOpen && sideDrawerEl && !sideDrawerEl.classList.contains("closed")) {
+      const ins = sideDrawerEl.getBoundingClientRect();
+      if (ins.width > 0 && ins.height > 0) {
+        if (ins.height > vp.height * 0.5 && ins.left > vp.left + vp.width * 0.3) {
+          safe.right = Math.min(safe.right, ins.left - 18);
+        } else if (ins.top > vp.top + vp.height * 0.3 && ins.width > vp.width * 0.55) {
+          safe.bottom = Math.min(safe.bottom, ins.top - 18);
+        }
+      }
+    }
+
+    return {
+      vp,
+      left: safe.left,
+      top: safe.top,
+      right: Math.max(safe.left + 120, safe.right),
+      bottom: Math.max(safe.top + 100, safe.bottom),
+    };
+  }
+
+  function getSafeViewportRect() {
+    return getCanvasSafeRect(els.viewport, els.inspector, state.inspectorOpen, 52);
+  }
+
+  function computeVisiblePanDelta(pos, transform, safe) {
+    const s = transform.scale;
+    const nodeLeft = safe.vp.left + transform.x + pos.x * s;
+    const nodeTop = safe.vp.top + transform.y + pos.y * s;
+    const nodeRight = nodeLeft + pos.w * s;
+    const nodeBottom = nodeTop + pos.h * s;
+
+    let dx = 0;
+    let dy = 0;
+    const safeW = safe.right - safe.left;
+    const safeH = safe.bottom - safe.top;
+
+    if (nodeRight - nodeLeft > safeW) {
+      dx = (safe.left + safe.right) / 2 - (nodeLeft + nodeRight) / 2;
+    } else if (nodeRight > safe.right) {
+      dx = safe.right - nodeRight;
+    } else if (nodeLeft < safe.left) {
+      dx = safe.left - nodeLeft;
+    }
+
+    if (nodeBottom - nodeTop > safeH) {
+      dy = (safe.top + safe.bottom) / 2 - (nodeTop + nodeBottom) / 2;
+    } else if (nodeBottom > safe.bottom) {
+      dy = safe.bottom - nodeBottom;
+    } else if (nodeTop < safe.top) {
+      dy = safe.top - nodeTop;
+    }
+
+    return { dx, dy };
+  }
+
+  function animateTransformTo(targetX, targetY) {
+    if (panAnimFrame) {
+      cancelAnimationFrame(panAnimFrame);
+      panAnimFrame = null;
+    }
+    const startX = state.transform.x;
+    const startY = state.transform.y;
+    const dx = targetX - startX;
+    const dy = targetY - startY;
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) {
+      state.transform.x = targetX;
+      state.transform.y = targetY;
+      applyViewportTransform();
+      return;
+    }
+    const startTime = performance.now();
+    const duration = 180;
+
+    function step(now) {
+      const t = Math.min(1, (now - startTime) / duration);
+      const ease = 1 - Math.pow(1 - t, 3);
+      state.transform.x = startX + dx * ease;
+      state.transform.y = startY + dy * ease;
+      applyViewportTransform();
+      if (t < 1) {
+        panAnimFrame = requestAnimationFrame(step);
+      } else {
+        panAnimFrame = null;
+      }
+    }
+    panAnimFrame = requestAnimationFrame(step);
+  }
+
+  /**
+   * Ensure the selected node is never hidden behind the inspector or clipped off-screen.
+   */
+  function ensureNodeVisible(nodeId) {
+    const pos = state.currentPositions.get(nodeId);
+    if (!pos) return;
+    const safe = getSafeViewportRect();
+    const { dx, dy } = computeVisiblePanDelta(pos, state.transform, safe);
+    if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+      animateTransformTo(state.transform.x + dx, state.transform.y + dy);
+    }
+  }
+
+  let virtualSyncFrame = null;
+
+  function scheduleVirtualSync() {
+    if (!state.virtualMap || virtualSyncFrame !== null) return;
+    virtualSyncFrame = requestAnimationFrame(() => {
+      virtualSyncFrame = null;
+      syncVirtualizedMapDom();
+    });
+  }
+
+  function applyWorldTransform(svgElNode, worldSelector, transform, readoutEl) {
+    const world = svgElNode && svgElNode.querySelector(worldSelector);
+    if (!world) return;
+    world.setAttribute(
+      "transform",
+      `translate(${transform.x.toFixed(1)}, ${transform.y.toFixed(1)}) scale(${transform.scale.toFixed(3)})`
+    );
+    if (readoutEl) {
+      readoutEl.textContent = `${Math.round(transform.scale * 100)}%`;
+    }
+  }
+
+  function applyViewportTransform() {
+    applyWorldTransform(els.svg, "#circuit-world", state.transform, els.zoomReadout);
+    updateMinimapViewport();
+    if (state.virtualMap) {
+      scheduleVirtualSync();
+    }
+  }
+
+  function zoomTransformAt(vpEl, transform, factor, cx = null, cy = null) {
+    const rect = vpEl ? vpEl.getBoundingClientRect() : { width: 1200, height: 800 };
+    const px = cx !== null ? cx : rect.width / 2;
+    const py = cy !== null ? cy : rect.height / 2;
+    const newScale = Math.min(2.4, Math.max(Math.min(0.05, transform.scale), transform.scale * factor));
+    const ratio = newScale / transform.scale;
+    transform.x = px - (px - transform.x) * ratio;
+    transform.y = py - (py - transform.y) * ratio;
+    transform.scale = newScale;
+  }
+
+  function zoomByFactor(factor) {
+    state.userTransformed = true;
+    zoomTransformAt(els.viewport, state.transform, factor);
+    applyViewportTransform();
+  }
+
+  function centerOnNode(nodeId, minScale = 0.85, maxScale = 1.2) {
+    const pos = state.currentPositions.get(nodeId);
+    if (!pos) return;
+    const safe = getSafeViewportRect();
+    const targetScale = Math.max(state.transform.scale, minScale);
+    state.transform.scale = Math.min(maxScale, targetScale);
+    const cx = pos.x + pos.w / 2;
+    const cy = pos.y + pos.h / 2;
+    const targetCenterX = (safe.left + safe.right) / 2 - safe.vp.left;
+    const targetCenterY = (safe.top + safe.bottom) / 2 - safe.vp.top;
+    state.transform.x = targetCenterX - cx * state.transform.scale;
+    state.transform.y = targetCenterY - cy * state.transform.scale;
+    applyViewportTransform();
+  }
+
+  function pickReadableAutoFocusNodeId() {
+    const positions = state.currentPositions;
+    if (!positions || positions.size === 0) return null;
+    if (state.selectedId && positions.has(state.selectedId)) return state.selectedId;
+
+    if (state.navigation.view === "file") {
+      const file = (state.graph?.files || []).find((f) => f.id === state.navigation.activeFileId);
+      const comps = file?.internal?.components || [];
+      const entryComp = comps.find((c) => c.kind === "entrypoint" && positions.has(c.id));
+      if (entryComp) return entryComp.id;
+      const firstComp = comps.find((c) => positions.has(c.id));
+      if (firstComp) return firstComp.id;
+      for (const edge of file?.internal?.edges || []) {
+        if (edge?.source && positions.has(edge.source)) return edge.source;
+        if (edge?.target && positions.has(edge.target)) return edge.target;
+      }
+      return positions.keys().next().value || null;
+    }
+
+    const visibleFiles = (state.graph?.files || []).filter(isFileVisibleByLanguage);
+    const entryKinds = new Set(["main_guard", "main_module", "cpp_main", "html_document"]);
+    const entryFile = visibleFiles.find((f) => entryKinds.has(f.entryInfo?.kind) && positions.has(f.id));
+    if (entryFile) return entryFile.id;
+    const connectedIds = new Set();
+    for (const e of state.currentVisibleEdges || []) {
+      connectedIds.add(e.source);
+      connectedIds.add(e.target);
+    }
+    const connectedFile = visibleFiles.find((f) => connectedIds.has(f.id) && positions.has(f.id));
+    if (connectedFile) return connectedFile.id;
+    const firstFile = visibleFiles.find((f) => positions.has(f.id));
+    return firstFile ? firstFile.id : positions.keys().next().value || null;
+  }
+
+  function fitBoundsToTransform(safe, bounds, transform, maxScale = 1.25, minScale = 0) {
+    const availW = Math.max(1, safe.right - safe.left);
+    const availH = Math.max(1, safe.bottom - safe.top);
+    const minX = bounds.minX || 0;
+    const minY = bounds.minY || 0;
+    const boxW = Math.max(1, bounds.width);
+    const boxH = Math.max(1, bounds.height);
+    const rawScale = Math.min(maxScale, availW / boxW, availH / boxH);
+    const scale = Math.max(minScale, rawScale);
+    transform.scale = scale;
+    const centerX = (safe.left + safe.right) / 2 - safe.vp.left;
+    const centerY = (safe.top + safe.bottom) / 2 - safe.vp.top;
+    transform.x =
+      boxW * scale > availW
+        ? Math.max(16, safe.left - safe.vp.left) - minX * scale
+        : centerX - (minX + boxW / 2) * scale;
+    transform.y = Math.max(16 - minY * scale, centerY - (minY + boxH / 2) * scale);
+  }
+
+  function fitToViewport(opts = {}) {
+    const overview = Boolean(opts && opts.overview);
+    const safe = getSafeViewportRect();
+    const bounds = state.contentBounds || { minX: 0, minY: 0, width: 1200, height: 800 };
+    if (overview) {
+      fitBoundsToTransform(safe, bounds, state.transform, 1.25, 0);
+      applyViewportTransform();
+      return;
+    }
+
+    const availW = Math.max(1, safe.right - safe.left);
+    const availH = Math.max(1, safe.bottom - safe.top);
+    const boxW = Math.max(1, bounds.width);
+    const boxH = Math.max(1, bounds.height);
+    const rawScale = Math.min(1.25, availW / boxW, availH / boxH);
+
+    let refChipW = 220;
+    const positions = state.currentPositions;
+    if (positions && positions.size > 0) {
+      const firstPos = positions.values().next().value;
+      if (firstPos && firstPos.w > 0) refChipW = firstPos.w;
+    }
+    const readableMin = availW < refChipW * 0.9 ? Math.max(0.5, (availW - 8) / refChipW) : 0.82;
+
+    if (rawScale >= readableMin) {
+      fitBoundsToTransform(safe, bounds, state.transform, 1.25, 0);
+      applyViewportTransform();
+      return;
+    }
+
+    const anchorId = pickReadableAutoFocusNodeId();
+    if (anchorId && positions && positions.has(anchorId)) {
+      const targetScale = Math.min(0.9, readableMin);
+      state.transform.scale = targetScale;
+      centerOnNode(anchorId, targetScale, 0.9);
+      return;
+    }
+
+    fitBoundsToTransform(safe, bounds, state.transform, 0.9, readableMin);
+    applyViewportTransform();
+  }
+
+  function applyHierarchyTransform() {
+    applyWorldTransform(els.hierarchyTree, "#hierarchy-world", state.hierTransform, els.hierZoomReadout);
+  }
+
+  function fitHierarchyViewport(overview = false) {
+    const safe = getCanvasSafeRect(els.hierarchyTreeScroll, els.hierarchyDetail, Boolean(state.hierarchySelectedItem), 20);
+    const availW = Math.max(1, safe.right - safe.left);
+    const autoMin = availW < 228 ? Math.max(0.55, (availW - 8) / 228) : 0.9;
+    const minScale = overview ? 0.55 : autoMin;
+    fitBoundsToTransform(safe, state.hierBounds, state.hierTransform, 1.05, minScale);
+    applyHierarchyTransform();
+  }
+
+  function ensureHierNodeVisible(pathKey) {
+    const pos = pathKey ? state.hierPositions.get(pathKey) : null;
+    if (!pos || !els.hierarchyTreeScroll) return;
+    const safe = getCanvasSafeRect(els.hierarchyTreeScroll, els.hierarchyDetail, Boolean(state.hierarchySelectedItem), 20);
+    const { dx, dy } = computeVisiblePanDelta(pos, state.hierTransform, safe);
+    if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+      state.hierTransform.x += dx;
+      state.hierTransform.y += dy;
+      applyHierarchyTransform();
+    }
+  }
+
+  /**
+   * Render optional corner minimap showing all chips on the current board + live viewport box.
+   */
+  function renderMinimap() {
+    if (!els.minimapSvg) return;
+    els.minimapSvg.innerHTML = "";
+    const positions = state.currentPositions;
+    if (!state.minimapEnabled || !positions || positions.size === 0) {
+      els.minimapContainer.classList.add("hidden");
+      return;
+    }
+    els.minimapContainer.classList.remove("hidden");
+
+    const mapW = 180;
+    const mapH = 104;
+    const pad = 6;
+    const minX = state.contentBounds.minX || 0;
+    const minY = state.contentBounds.minY || 0;
+    const boxW = Math.max(1, state.contentBounds.width);
+    const boxH = Math.max(1, state.contentBounds.height);
+    const scale = Math.min(
+      (mapW - pad * 2) / boxW,
+      (mapH - pad * 2) / boxH
+    );
+    const offsetX = (mapW - boxW * scale) / 2 - minX * scale;
+    const offsetY = (mapH - boxH * scale) / 2 - minY * scale;
+
+    els.minimapSvg.dataset.scale = String(scale);
+    els.minimapSvg.dataset.offsetX = String(offsetX);
+    els.minimapSvg.dataset.offsetY = String(offsetY);
+
+    const entries = Array.from(positions.entries());
+    const maxMiniNodes = 600;
+    const step = entries.length > maxMiniNodes ? Math.ceil(entries.length / maxMiniNodes) : 1;
+    const drawnMini = new Set();
+    const appendMini = (id, pos) => {
+      if (drawnMini.has(id)) return;
+      drawnMini.add(id);
+      els.minimapSvg.appendChild(
+        svgEl("rect", {
+          x: offsetX + pos.x * scale,
+          y: offsetY + pos.y * scale,
+          width: Math.max(4, pos.w * scale),
+          height: Math.max(3, pos.h * scale),
+          rx: 1.5,
+          class: `minimap-node${id === state.selectedId ? " active" : ""}`,
+          "data-mini-id": id,
+        })
+      );
+    };
+    if (state.selectedId && positions.has(state.selectedId)) {
+      appendMini(state.selectedId, positions.get(state.selectedId));
+    }
+    for (let i = 0; i < entries.length; i += step) {
+      appendMini(entries[i][0], entries[i][1]);
+    }
+
+    els.minimapSvg.appendChild(svgEl("rect", { id: "minimap-viewport-rect", class: "minimap-viewport", rx: 2 }));
+    updateMinimapViewport();
+  }
+
+  function updateMinimapViewport() {
+    if (!state.minimapEnabled) return;
+    const vpRectEl = els.minimapSvg && els.minimapSvg.querySelector("#minimap-viewport-rect");
+    if (!vpRectEl) return;
+    const scale = parseFloat(els.minimapSvg.dataset.scale || "0.1");
+    const offsetX = parseFloat(els.minimapSvg.dataset.offsetX || "0");
+    const offsetY = parseFloat(els.minimapSvg.dataset.offsetY || "0");
+    const rect = els.viewport.getBoundingClientRect();
+
+    const worldLeft = -state.transform.x / state.transform.scale;
+    const worldTop = -state.transform.y / state.transform.scale;
+    const worldW = rect.width / state.transform.scale;
+    const worldH = rect.height / state.transform.scale;
+
+    vpRectEl.setAttribute("x", String(offsetX + worldLeft * scale));
+    vpRectEl.setAttribute("y", String(offsetY + worldTop * scale));
+    vpRectEl.setAttribute("width", String(Math.max(10, worldW * scale)));
+    vpRectEl.setAttribute("height", String(Math.max(8, worldH * scale)));
+
+    els.minimapSvg.querySelectorAll(".minimap-node").forEach((n) => {
+      n.classList.toggle("active", n.dataset.miniId === state.selectedId);
+    });
+  }
+
+  function panFromMinimapEvent(ev) {
+    const mapRect = els.minimapSvg.getBoundingClientRect();
+    const scale = parseFloat(els.minimapSvg.dataset.scale || "0.1");
+    const offsetX = parseFloat(els.minimapSvg.dataset.offsetX || "0");
+    const offsetY = parseFloat(els.minimapSvg.dataset.offsetY || "0");
+    const worldX = (ev.clientX - mapRect.left - offsetX) / scale;
+    const worldY = (ev.clientY - mapRect.top - offsetY) / scale;
+    const vp = els.viewport.getBoundingClientRect();
+    state.transform.x = vp.width / 2 - worldX * state.transform.scale;
+    state.transform.y = vp.height / 2 - worldY * state.transform.scale;
+    applyViewportTransform();
+  }
+
+  const PROBLEM_ERROR_COLOR = "#ef4444";
+  const PROBLEM_WARNING_COLOR = "#f59e0b";
+
+  function getRuntimeOpts() {
+    const tOpts = (typeof window !== "undefined" && window.__CIRCUITLENS_TEST_OPTS__) || {};
+    const g = state.graph || {};
+    return {
+      virtualizeThreshold: Number.isInteger(tOpts.virtualizeThreshold)
+        ? tOpts.virtualizeThreshold
+        : Number.isInteger(g.virtualizeThreshold)
+        ? g.virtualizeThreshold
+        : 60,
+      maxVisibleWires: Number.isInteger(tOpts.maxVisibleWires)
+        ? tOpts.maxVisibleWires
+        : Number.isInteger(g.maxVisibleWires)
+        ? g.maxVisibleWires
+        : 400,
+      maxVisibleChips: Number.isInteger(tOpts.maxVisibleChips)
+        ? tOpts.maxVisibleChips
+        : Number.isInteger(g.maxVisibleChips)
+        ? g.maxVisibleChips
+        : 240,
+      hierPageSize: Number.isInteger(tOpts.hierPageSize) ? tOpts.hierPageSize : 50,
+      hierDomCap: Number.isInteger(tOpts.hierDomCap) ? tOpts.hierDomCap : 300,
+      hierMaxDepth: Number.isInteger(tOpts.hierMaxDepth) ? tOpts.hierMaxDepth : 24,
+      maxFileDetailCache: Number.isInteger(tOpts.maxFileDetailCache) ? tOpts.maxFileDetailCache : 10,
+    };
+  }
+
+  function hashStringFNV1a(str) {
+    let h = 2166136261;
+    const s = String(str || "");
+    for (let i = 0; i < s.length; i += 1) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function buildColorTableForIds(sourceIds, edges) {
+    if (presApi && typeof presApi.assignGraphSourceColors === "function") {
+      return presApi.assignGraphSourceColors(sourceIds, edges);
+    }
+    const colorById = new Map();
+    const slotById = new Map();
+    const sorted = Array.from(new Set(sourceIds)).sort();
+    sorted.forEach((id, idx) => {
+      const h = (idx * 137.508) % 248 + 104;
+      colorById.set(id, `hsl(${h.toFixed(1)}, 70%, 62%)`);
+      slotById.set(id, idx);
+    });
+    return { colorById, slotById };
+  }
+
+  function getActiveSourceColorTable() {
+    if (!state.graph) return null;
+    if (state.navigation.view === "file" && state.navigation.activeFileId) {
+      const fid = state.navigation.activeFileId;
+      if (state.fileColorTables.has(fid)) {
+        return state.fileColorTables.get(fid);
+      }
+      const file = state.sharedIndex
+        ? state.sharedIndex.fileById.get(fid)
+        : (state.graph.files || []).find((f) => f.id === fid);
+      if (!file || !file.internal) return null;
+      const internal = file.internal;
+      const nodeIds = [];
+      for (const inp of internal.inputs || []) nodeIds.push(inp.id);
+      for (const comp of internal.components || []) nodeIds.push(comp.id);
+      for (const out of internal.outputs || []) nodeIds.push(out.id);
+      const table = buildColorTableForIds(nodeIds, internal.edges || []);
+      state.fileColorTables.set(fid, table);
+      return table;
+    }
+    if (!state.workspaceColorTable) {
+      const fileIds = (state.graph.files || []).map((f) => f.id);
+      state.workspaceColorTable = buildColorTableForIds(fileIds, state.graph.workspaceEdges || []);
+    }
+    return state.workspaceColorTable;
+  }
+
+  function getSourceColorSlot(sourceId) {
+    const table = getActiveSourceColorTable();
+    if (table && table.slotById && table.slotById.has(sourceId)) {
+      return table.slotById.get(sourceId);
+    }
+    return hashStringFNV1a(sourceId);
+  }
+
+  function getSourceColor(sourceId) {
+    const table = getActiveSourceColorTable();
+    if (table && table.colorById && table.colorById.has(sourceId)) {
+      return table.colorById.get(sourceId);
+    }
+    if (presApi && typeof presApi.candidateSourceColorAtSlot === "function") {
+      return presApi.candidateSourceColorAtSlot(hashStringFNV1a(sourceId) % 256).hex;
+    }
+    return "#38bdf8";
+  }
+
+  function isMixedWorkspace() {
+    const langs = Array.isArray(state.graph?.languages) ? state.graph.languages : [];
+    return langs.length > 1;
+  }
+
+  function isFileVisibleByLanguage(file) {
+    if (!file || state.langFilter === "all" || !isMixedWorkspace()) return true;
+    const lang = file.language || "python";
+    return lang === state.langFilter;
+  }
+
+  function langShortLabel(lang, filePath = "") {
+    if (lang === "cpp") return "C++";
+    if (lang === "html") return /\.htm$/i.test(String(filePath || "")) ? "HTM" : "HTML";
+    if (lang === "css") return "CSS";
+    return "PY";
+  }
+
+  function fileLanguageBadgeInfo(file) {
+    const lang = file && file.language ? file.language : "python";
+    const filePath = (file && (file.path || file.id || file.name)) || "";
+    const cleanLang = lang === "cpp" || lang === "html" || lang === "css" ? lang : "python";
+    const text = langShortLabel(cleanLang, filePath);
+    const width = text === "HTML" ? 34 : text === "C++" || text === "HTM" || text === "CSS" ? 28 : 24;
+    const fullName = cleanLang === "cpp" ? "C++" : cleanLang === "python" ? "Python" : text;
+    return { lang: cleanLang, text, width, fullName };
+  }
+
+  function renderLanguageFilterBar() {
+    if (!els.langFilterBar) return;
+    const langs = Array.isArray(state.graph?.languages) ? state.graph.languages : [];
+    const mixed = langs.length > 1;
+    els.langFilterBar.classList.toggle("hidden", !mixed);
+    if (!mixed) return;
+    els.langFilterBar.querySelectorAll("[data-lang-filter]").forEach((btn) => {
+      const val = btn.dataset.langFilter;
+      const visible = val === "all" || langs.includes(val);
+      btn.classList.toggle("hidden", !visible);
+      const active = state.langFilter === val;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  function appendChipLanguageBadge(g, lang, x, y, customText = null, customWidth = null) {
+    if (!isMixedWorkspace()) return;
+    const cleanLang = lang === "cpp" || lang === "html" || lang === "css" ? lang : "python";
+    const text = customText || langShortLabel(cleanLang);
+    const w = customWidth || (text === "HTML" ? 34 : text === "C++" || text === "HTM" || text === "CSS" ? 28 : 24);
+    g.appendChild(
+      svgEl("rect", {
+        x,
+        y,
+        width: w,
+        height: 15,
+        class: `chip-lang-pill lang-${cleanLang}`,
+      })
+    );
+    g.appendChild(
+      svgEl(
+        "text",
+        {
+          x: x + w / 2,
+          y: y + 10.5,
+          "text-anchor": "middle",
+          class: `chip-lang-text lang-${cleanLang}`,
+        },
+        text
+      )
+    );
+  }
+
+  function syncWebPageControls(info) {
+    if (!els.webPageControls) return;
+    if (!info || !info.active) {
+      state.webPagingContext = null;
+      els.webPageControls.classList.add("hidden");
+      if (els.viewport) {
+        els.viewport.classList.remove("has-web-paging");
+      }
+      return;
+    }
+    state.webPagingContext = info;
+    els.webPageControls.classList.remove("hidden");
+    if (els.viewport) {
+      els.viewport.classList.add("has-web-paging");
+    }
+    if (els.webPageReadout) {
+      const capTag = info.parseCapped ? " (parse cap)" : "";
+      els.webPageReadout.textContent = `${info.startNum}–${info.endNum} of ${info.total}${capTag} · Page ${info.pageIdx + 1}/${info.totalPages}`;
+    }
+    if (els.btnWebPrevPage) {
+      els.btnWebPrevPage.disabled = info.pageIdx <= 0;
+    }
+    if (els.btnWebNextPage) {
+      els.btnWebNextPage.disabled = info.pageIdx >= info.totalPages - 1;
+    }
+  }
+
+  function syncWireModeUi() {
+    const isSimple = state.wireMode !== "detailed";
+    const langs = Array.isArray(state.graph?.languages) ? state.graph.languages : [];
+    const hasWeb = langs.includes("html") || langs.includes("css");
+    setTogglePill(els.btnWireMode, isSimple ? "Simple" : "Detailed", !isSimple);
+    if (els.viewport) {
+      els.viewport.classList.toggle("wire-mode-simple", isSimple);
+      els.viewport.classList.toggle("wire-mode-detailed", !isSimple);
+      els.viewport.classList.toggle("no-web-files", !hasWeb);
+    }
+    if (els.legend) {
+      els.legend.setAttribute("aria-hidden", isSimple ? "true" : "false");
+    }
+    const ukChip = document.querySelector(".filter-chip.unknown-call");
+    if (ukChip) {
+      ukChip.classList.toggle("hidden", isSimple);
+    }
+  }
+
+  function persistUiState() {
+    if (vscode && typeof vscode.setState === "function") {
+      vscode.setState({
+        experienceLevel: state.experienceLevel,
+        wireMode: state.wireMode,
+      });
+    }
+  }
+
+  function buildSharedIndex(graph) {
+    const fileById = new Map();
+    const defById = new Map();
+    const defsByFile = new Map();
+    const outEdgesByFile = new Map();
+    const inEdgesByFile = new Map();
+    const diagsByFile = new Map();
+    const diagsByDef = new Map();
+    const fileLevelDiagsByFile = new Map();
+    const entrySeeds = [];
+
+    if (!graph) {
+      return {
+        fileById,
+        defById,
+        defsByFile,
+        outEdgesByFile,
+        inEdgesByFile,
+        diagsByFile,
+        diagsByDef,
+        fileLevelDiagsByFile,
+        entrySeeds,
+        folderRoot: { name: "", path: "", folders: new Map(), files: [] },
+      };
+    }
+
+    for (const file of graph.files || []) {
+      fileById.set(file.id, file);
+      defsByFile.set(file.id, []);
+      outEdgesByFile.set(file.id, []);
+      inEdgesByFile.set(file.id, []);
+    }
+
+    for (const edge of graph.workspaceEdges || []) {
+      if (outEdgesByFile.has(edge.source)) {
+        outEdgesByFile.get(edge.source).push(edge);
+      }
+      if (inEdgesByFile.has(edge.target)) {
+        inEdgesByFile.get(edge.target).push(edge);
+      }
+    }
+
+    const hDefs = graph.hierarchy && Array.isArray(graph.hierarchy.definitions) ? graph.hierarchy.definitions : null;
+    if (hDefs) {
+      for (const d of hDefs) {
+        defById.set(d.id, d);
+        if (!defsByFile.has(d.file)) defsByFile.set(d.file, []);
+        defsByFile.get(d.file).push(d);
+      }
+      const seeds = graph.hierarchy && Array.isArray(graph.hierarchy.entrySeeds) ? graph.hierarchy.entrySeeds : [];
+      for (const s of seeds) entrySeeds.push(s);
+    } else {
+      // Fallback synthesis for lightweight/mock test graphs without hierarchy payload
+      for (const file of graph.files || []) {
+        for (const c of file.callables || []) {
+          const rec = {
+            id: c.id,
+            file: file.id,
+            kind: c.kind || "function",
+            name: c.name,
+            qualname: c.qualname || c.name,
+            line: c.line || 1,
+            endLine: c.endLine || c.line || 1,
+            parentId: c.parentId || "",
+            ownerClass: c.ownerClass || "",
+            steps: [],
+          };
+          defById.set(rec.id, rec);
+          defsByFile.get(file.id).push(rec);
+        }
+        for (const comp of file.internal?.components || []) {
+          if (defById.has(comp.id) || comp.kind === "dynamic_sink" || comp.kind === "unresolved_sink") continue;
+          const rec = {
+            id: comp.id,
+            file: file.id,
+            kind: comp.kind || "component",
+            name: comp.name,
+            qualname: comp.name,
+            line: comp.line || 1,
+            endLine: comp.endLine || comp.line || 1,
+            steps: [],
+          };
+          defById.set(rec.id, rec);
+          defsByFile.get(file.id).push(rec);
+          if (comp.kind === "entrypoint" && (file.entryInfo?.kind === "main_guard" || file.entryInfo?.kind === "main_module")) {
+            entrySeeds.push({
+              defId: rec.id,
+              file: file.id,
+              entryKind: file.entryInfo.kind,
+              label: `${file.id} :: ${rec.name}`,
+              line: rec.line,
+              endLine: rec.endLine,
+            });
+          }
+        }
+      }
+    }
+
+    // Build deterministic folder tree once in O(F * depth)
+    const folderRoot = { name: "", path: "", folders: new Map(), files: [] };
+    const sortedFiles = (graph.files || []).slice().sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    for (const file of sortedFiles) {
+      const parts = String(file.path || file.id).split("/").filter(Boolean);
+      let cur = folderRoot;
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        const seg = parts[i];
+        const nextPath = cur.path ? `${cur.path}/${seg}` : seg;
+        if (!cur.folders.has(seg)) {
+          cur.folders.set(seg, { name: seg, path: nextPath, folders: new Map(), files: [] });
+        }
+        cur = cur.folders.get(seg);
+      }
+      cur.files.push(file);
+    }
+
+    const idx = {
+      fileById,
+      defById,
+      defsByFile,
+      outEdgesByFile,
+      inEdgesByFile,
+      diagsByFile,
+      diagsByDef,
+      fileLevelDiagsByFile,
+      entrySeeds,
+      folderRoot,
+    };
+    reindexSharedDiagnostics(idx, graph);
+    return idx;
+  }
+
+  function reindexSharedDiagnostics(idx, graph) {
+    if (!idx || !graph) return;
+    idx.diagsByFile.clear();
+    idx.diagsByDef.clear();
+    idx.fileLevelDiagsByFile.clear();
+
+    const all = Array.isArray(graph.diagnostics) ? graph.diagnostics : [];
+    for (const d of all) {
+      if (!d || !d.file) continue;
+      if (!idx.diagsByFile.has(d.file)) idx.diagsByFile.set(d.file, []);
+      idx.diagsByFile.get(d.file).push(d);
+
+      const origin = d.origin;
+      let ownerDefId = null;
+      if (origin && origin.type !== "file" && !origin.staleScope) {
+        if (origin.id && idx.defById.has(origin.id)) {
+          ownerDefId = origin.id;
+        } else if (origin.chipId && idx.defById.has(origin.chipId)) {
+          ownerDefId = origin.chipId;
+        } else if (origin.type === "module" && origin.id && origin.id.startsWith("entry:")) {
+          const altMainId = origin.id.replace(":__module__", ":__main__");
+          if (idx.defById.has(altMainId)) ownerDefId = altMainId;
+        }
+      }
+      if (ownerDefId) {
+        if (!idx.diagsByDef.has(ownerDefId)) idx.diagsByDef.set(ownerDefId, []);
+        idx.diagsByDef.get(ownerDefId).push(d);
+      } else {
+        // Fallback to owning file when no reliable block owner exists
+        if (!idx.fileLevelDiagsByFile.has(d.file)) idx.fileLevelDiagsByFile.set(d.file, []);
+        idx.fileLevelDiagsByFile.get(d.file).push(d);
+      }
+    }
+  }
+
+  function recordFileDetailInLru(fileId) {
+    if (!fileId || !state.sharedIndex) return;
+    const { maxFileDetailCache } = getRuntimeOpts();
+    state.fileDetailLru = state.fileDetailLru.filter((id) => id !== fileId);
+    state.fileDetailLru.push(fileId);
+    while (state.fileDetailLru.length > maxFileDetailCache) {
+      const oldest = state.fileDetailLru.shift();
+      if (!oldest || oldest === state.navigation.activeFileId) continue;
+      const oldFile = state.sharedIndex.fileById.get(oldest);
+      if (oldFile && state.graph && state.graph.analysisProfile === "scalable-summary") {
+        oldFile.internal = null;
+        oldFile.callables = null;
+        oldFile.localDataFlow = null;
+        oldFile.detailLoaded = false;
+        state.fileColorTables.delete(oldest);
+      }
+    }
+  }
+
+  function applyFileDetailPayload(detail) {
+    if (!detail || !detail.fileId || !state.sharedIndex) return;
+    const file = state.sharedIndex.fileById.get(detail.fileId);
+    if (!file) return;
+    if (detail.internal) file.internal = detail.internal;
+    if (Array.isArray(detail.callables)) file.callables = detail.callables;
+    if (detail.metrics) file.metrics = { ...(file.metrics || {}), ...detail.metrics };
+    if (detail.dataFlow) file.localDataFlow = detail.dataFlow;
+    file.detailLoaded = true;
+    state.fileColorTables.delete(file.id);
+    recordFileDetailInLru(file.id);
+    rebuildSearchIndex();
+  }
+
+  function renderDefs() {
+    const defs = svgEl("defs");
+    const markers = [
+      { id: "arrow-import", color: "#60a5fa" },
+      { id: "arrow-call", color: "#4ade80" },
+      { id: "arrow-data", color: "#f59e0b" },
+      { id: "arrow-export", color: "#5eead4" },
+      { id: "arrow-stylesheet", color: "#f472b6" },
+      { id: "arrow-css-import", color: "#38bdf8" },
+      { id: "arrow-navigation", color: "#2dd4bf" },
+      { id: "arrow-style-match", color: "#c084fc" },
+      { id: "arrow-resource", color: "#a3e635" },
+      { id: "arrow-external", color: "#64748b" },
+      { id: "arrow-unresolved", color: "#d97706" },
+      { id: "arrow-dynamic", color: "#fb7185" },
+    ];
+    for (const m of markers) {
+      const marker = svgEl("marker", {
+        id: m.id,
+        viewBox: "0 0 10 10",
+        refX: 8,
+        refY: 5,
+        markerWidth: 6,
+        markerHeight: 6,
+        orient: "auto-start-reverse",
+      });
+      marker.appendChild(svgEl("path", { d: "M 0 1.5 L 9 5 L 0 8.5 z", fill: m.color }));
+      defs.appendChild(marker);
+    }
+    const srcDefs = svgEl("defs", { id: "circuit-src-defs" });
+    defs.appendChild(srcDefs);
+    state.srcDefsEl = srcDefs;
+    state.seenSrcMarkers = new Set();
+    return defs;
+  }
+
+  function ensureSimpleSourceMarker(sourceId, sourceColor) {
+    const slot = getSourceColorSlot(sourceId);
+    const markerId = `arrow-src-${slot}`;
+    if (state.srcDefsEl && !state.seenSrcMarkers.has(markerId)) {
+      state.seenSrcMarkers.add(markerId);
+      const marker = svgEl("marker", {
+        id: markerId,
+        viewBox: "0 0 10 10",
+        refX: 8,
+        refY: 5,
+        markerWidth: 6,
+        markerHeight: 6,
+        orient: "auto-start-reverse",
+      });
+      marker.appendChild(svgEl("path", { d: "M 0 1.5 L 9 5 L 0 8.5 z", fill: sourceColor }));
+      state.srcDefsEl.appendChild(marker);
+    }
+    return `url(#${markerId})`;
+  }
+
+  function markerForEdge(edge, sourceColor = null) {
+    if (state.wireMode !== "detailed") {
+      const col = sourceColor || getSourceColor(edge.source);
+      return ensureSimpleSourceMarker(edge.source, col);
+    }
+    if (edge.status === "dynamic") return "url(#arrow-dynamic)";
+    if (edge.status === "unresolved") return "url(#arrow-unresolved)";
+    if (edge.status === "external") return "url(#arrow-external)";
+    if (edge.kind === "call") return "url(#arrow-call)";
+    if (edge.kind === "data" || edge.kind === "inherits") return "url(#arrow-data)";
+    if (edge.kind === "export") return "url(#arrow-export)";
+    if (edge.kind === "stylesheet") return "url(#arrow-stylesheet)";
+    if (edge.kind === "css_import") return "url(#arrow-css-import)";
+    if (edge.kind === "navigation") return "url(#arrow-navigation)";
+    if (edge.kind === "style_match") return "url(#arrow-style-match)";
+    if (edge.kind === "resource") return "url(#arrow-resource)";
+    return "url(#arrow-import)";
+  }
+
+  const { layoutWorkspace, routeEdges, routeDanglingWires } = window.CircuitLayout;
+  const routeDanglingSafe =
+    typeof routeDanglingWires === "function"
+      ? routeDanglingWires
+      : (_specs, _pos, bounds) => ({ wires: [], bounds: bounds || { minX: 0, minY: 0, width: 1200, height: 800 } });
+
+  function diagnosticKindLabel(diagOrKind, level) {
+    const lvl = level || state.experienceLevel;
+    const isObj = diagOrKind && typeof diagOrKind === "object";
+    const originKind = isObj ? diagOrKind.originKind : null;
+    const severity = isObj ? diagOrKind.severity : null;
+    if (originKind === "debugger") {
+      const isCppDbg = diagOrKind.adapterType === "cppdbg" || diagOrKind.adapterType === "cppvsdbg";
+      return lvl === "beginner"
+        ? isCppDbg
+          ? "C++ stopped on an exception"
+          : "Python stopped on an error"
+        : "Debugger Exception";
+    }
+    if (severity === "warning") {
+      return lvl === "beginner" ? "Editor warning" : "Warning";
+    }
+    if (severity === "error" || originKind === "editor") {
+      return lvl === "beginner" ? "Editor error" : "Error";
+    }
+    const kind = isObj ? diagOrKind.kind : diagOrKind;
+    if (lvl === "beginner" && kind === "unbound_call") {
+      return "Unknown function";
+    }
+    const map = {
+      syntax_error: "Syntax Error",
+      missing_local_module: "Missing Local Module",
+      missing_local_symbol: "Missing Local Symbol",
+      unbound_call: "Unbound Call",
+    };
+    return map[kind] || kind || "Problem";
+  }
+
+  function buildDanglingWireSpecs(diags, resolveAnchorFn, scopePrefix) {
+    if (!state.filters.broken || !Array.isArray(diags) || diags.length === 0) {
+      return [];
+    }
+    const grouped = new Map();
+    for (const d of diags) {
+      const anchorId = resolveAnchorFn(d);
+      if (!anchorId) continue;
+      if (!grouped.has(anchorId)) grouped.set(anchorId, []);
+      grouped.get(anchorId).push(d);
+    }
+
+    const specs = [];
+    for (const [anchorId, list] of grouped.entries()) {
+      if (list.length <= 3) {
+        for (const d of list) {
+          const sev = d.severity === "warning" ? "warning" : "error";
+          const originKind = d.originKind || "editor";
+          const shortLbl =
+            originKind === "debugger"
+              ? d.code || d.symbol || "Exception"
+              : d.symbol || d.code || `L${d.line}`;
+          specs.push({
+            id: `dangling:${scopePrefix}:${d.id}`,
+            anchorId,
+            diagnostics: [d],
+            count: 1,
+            errorCount: sev === "error" ? 1 : 0,
+            warningCount: sev === "warning" ? 1 : 0,
+            severity: sev,
+            originKind,
+            hasDebugger: originKind === "debugger",
+            label: truncate(shortLbl, 14),
+            confidence: d.confidence || "confirmed",
+          });
+        }
+      } else {
+        const errorCount = list.filter((d) => d.severity !== "warning").length;
+        const warningCount = list.length - errorCount;
+        const sev = errorCount > 0 ? "error" : "warning";
+        const hasDebugger = list.some((d) => d.originKind === "debugger");
+        const groupLabel =
+          errorCount > 0 && warningCount > 0
+            ? `${errorCount}E ${warningCount}W`
+            : errorCount > 0
+            ? `${list.length} issues`
+            : `${list.length} warns`;
+        specs.push({
+          id: `dangling-group:${scopePrefix}:${anchorId}`,
+          anchorId,
+          diagnostics: list,
+          count: list.length,
+          errorCount,
+          warningCount,
+          severity: sev,
+          originKind: hasDebugger ? "debugger" : "editor",
+          hasDebugger,
+          label: groupLabel,
+          confidence: list.some((d) => d.confidence !== "probable") ? "confirmed" : "probable",
+        });
+      }
+    }
+    return specs;
+  }
+
+  function buildUnknownCallWireSpecs(unknownCalls, resolveAnchorFn, scopePrefix) {
+    if (state.wireMode !== "detailed" || state.filters.unknownCall === false || !Array.isArray(unknownCalls) || unknownCalls.length === 0) {
+      return { specs: [], total: 0, capped: false };
+    }
+    const maxUnknownWires = getRuntimeOpts().maxUnknownWires || 200;
+    const deduped = [];
+    const seen = new Set();
+    for (const uc of unknownCalls) {
+      if (!uc) continue;
+      const cat = uc.category === "dynamic" ? "dynamic" : "unresolved";
+      if (!state.filters[cat]) continue;
+      const anchorId = resolveAnchorFn(uc);
+      if (!anchorId) continue;
+      const key = `${anchorId}\0${uc.file}\0${uc.line}\0${uc.column || 1}\0${uc.expression || uc.target}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push({ uc, anchorId });
+    }
+
+    const grouped = new Map();
+    for (const { uc, anchorId } of deduped) {
+      if (!grouped.has(anchorId)) grouped.set(anchorId, []);
+      grouped.get(anchorId).push(uc);
+    }
+
+    const specs = [];
+    let capped = false;
+    for (const [anchorId, list] of grouped.entries()) {
+      if (specs.length >= maxUnknownWires) {
+        capped = true;
+        break;
+      }
+      if (list.length <= 3) {
+        for (const uc of list) {
+          if (specs.length >= maxUnknownWires) {
+            capped = true;
+            break;
+          }
+          const shortLbl = truncate(uc.target || uc.expression || "unknown()", 13);
+          specs.push({
+            id: `unknown-wire:${scopePrefix}:${uc.id}`,
+            wireKind: "unknown_call",
+            anchorId,
+            unknownCalls: [uc],
+            count: 1,
+            label: shortLbl,
+          });
+        }
+      } else {
+        specs.push({
+          id: `unknown-wire-group:${scopePrefix}:${anchorId}`,
+          wireKind: "unknown_call",
+          anchorId,
+          unknownCalls: list,
+          count: list.length,
+          label: `${list.length} unknown`,
+        });
+      }
+    }
+    return { specs, total: deduped.length, capped };
+  }
+
+  function appendUnknownWireElements(danglingLayer, routedWires) {
+    state.currentUnknownWires = routedWires;
+    if (state.wireMode !== "detailed") return;
+
+    for (const item of routedWires) {
+      const { spec, d, tipX, tipY, badgeX, badgeY, badgeW, badgeH } = item;
+      const calls = spec.unknownCalls || [];
+      const first = calls[0];
+      if (!first) continue;
+      const callIdsStr = calls.map((x) => x.id).join(",");
+      const isSelected =
+        state.selectedId === spec.id ||
+        (state.activeUnknownCallId && calls.some((x) => x.id === state.activeUnknownCallId));
+      const ariaLabel =
+        spec.count > 1
+          ? `${spec.count} unknown calls in ${first.file} (click to inspect)`
+          : `Unknown call ${first.expression} at ${first.file}:${first.line}`;
+
+      const g = svgEl("g", {
+        class: `unknown-wire-group${isSelected ? " selected" : ""}`,
+        tabindex: "0",
+        role: "button",
+        "aria-label": ariaLabel,
+        "data-wire-id": spec.id,
+        "data-anchor-id": spec.anchorId,
+        "data-unknown-ids": callIdsStr,
+        "data-unknown-count": String(spec.count),
+      });
+
+      g.appendChild(
+        svgEl(
+          "title",
+          {},
+          spec.count > 1
+            ? `${spec.count} unknown calls in ${first.file} — click to inspect`
+            : `${first.expression} (${first.file}:${first.line}:${first.column || 1}) — ${first.reason}`
+        )
+      );
+
+      g.appendChild(svgEl("path", { d, class: "unknown-wire-hit" }));
+      g.appendChild(
+        svgEl("path", {
+          d,
+          class: "unknown-wire-path",
+          stroke: "#ffffff",
+          "marker-end": "none",
+        })
+      );
+
+      // '?' endpoint marker (clickable inside same group)
+      g.appendChild(svgEl("circle", { cx: tipX, cy: tipY, r: 8.5, class: "unknown-wire-q-bg" }));
+      g.appendChild(
+        svgEl(
+          "text",
+          {
+            x: tipX,
+            y: tipY + 3.8,
+            "text-anchor": "middle",
+            class: "unknown-wire-q-text",
+          },
+          "?"
+        )
+      );
+
+      // White label badge beside '?'
+      g.appendChild(
+        svgEl("rect", {
+          x: badgeX,
+          y: badgeY,
+          width: badgeW,
+          height: badgeH,
+          class: "unknown-wire-badge-bg",
+        })
+      );
+      g.appendChild(
+        svgEl(
+          "text",
+          {
+            x: badgeX + badgeW / 2,
+            y: badgeY + 12.5,
+            "text-anchor": "middle",
+            class: "unknown-wire-badge-text",
+          },
+          spec.count > 1 ? `? ${spec.label}` : spec.label
+        )
+      );
+
+      const activateUnknown = (ev) => {
+        ev.stopPropagation();
+        cancelEnsureNodeVisible();
+        state.selectedId = spec.id;
+        state.activeUnknownGroupCalls = calls;
+        const focusId =
+          state.activeUnknownCallId && calls.some((x) => x.id === state.activeUnknownCallId)
+            ? state.activeUnknownCallId
+            : first.id;
+        state.activeUnknownCallId = focusId;
+        inspectUnknownCalls(calls, focusId);
+        openInspector();
+        updateSelectionClasses();
+      };
+
+      g.addEventListener("mouseenter", () => {
+        els.svg.querySelectorAll(".chip-group").forEach((cg) => {
+          cg.classList.toggle("dimmed", cg.dataset.nodeId !== spec.anchorId);
+        });
+        els.svg.querySelectorAll(".wire-group").forEach((wg) => wg.classList.add("dimmed"));
+        els.svg.querySelectorAll(".dangling-wire-group").forEach((dw) => dw.classList.add("dimmed"));
+        els.svg.querySelectorAll(".unknown-wire-group").forEach((uw) => {
+          uw.classList.toggle("dimmed", uw.dataset.wireId !== spec.id);
+        });
+      });
+      g.addEventListener("mouseleave", clearHighlight);
+      g.addEventListener("click", activateUnknown);
+      g.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          activateUnknown(ev);
+        }
+      });
+
+      danglingLayer.appendChild(g);
+    }
+  }
+
+  function renderCombinedDanglingWires(danglingLayer, diagSpecs, unknownInfo, positions, baseBounds, insideFile) {
+    const combinedSpecs = [...diagSpecs, ...(unknownInfo?.specs || [])];
+    const routed = routeDanglingSafe(combinedSpecs, positions, baseBounds, insideFile);
+    const diagWires = [];
+    const unknownWires = [];
+    for (const w of routed.wires) {
+      if (w.spec.wireKind === "unknown_call") unknownWires.push(w);
+      else diagWires.push(w);
+    }
+    appendDanglingWireElements(danglingLayer, diagWires);
+    appendUnknownWireElements(danglingLayer, unknownWires);
+    state.unknownRenderInfo = {
+      total: unknownInfo ? unknownInfo.total : 0,
+      rendered: unknownInfo ? unknownInfo.specs.reduce((s, sp) => s + sp.count, 0) : 0,
+      capped: Boolean(unknownInfo && unknownInfo.capped),
+    };
+    return routed.bounds;
+  }
+
+  function appendDanglingWireElements(danglingLayer, routedWires) {
+    state.currentDanglingWires = routedWires;
+    for (const item of routedWires) {
+      const { spec, d, tipX, tipY, badgeX, badgeY, badgeW, badgeH } = item;
+      const first = spec.diagnostics[0];
+      const diagIdsStr = spec.diagnostics.map((x) => x.id).join(",");
+      const sevClass = `severity-${spec.severity || "error"}`;
+      const dbgClass = spec.hasDebugger ? " origin-debugger" : "";
+      const isSelected =
+        state.selectedId === spec.id ||
+        (state.activeDiagId && spec.diagnostics.some((x) => x.id === state.activeDiagId));
+      const ariaLabel =
+        spec.count > 1
+          ? `${spec.count} reported problems (${spec.errorCount} error, ${spec.warningCount} warning) on ${first.file}`
+          : `${diagnosticKindLabel(first, state.experienceLevel)} from ${first.source || "VS Code"}: ${first.message} at ${first.file}:${first.line}`;
+
+      const g = svgEl("g", {
+        class: `dangling-wire-group ${sevClass}${dbgClass}${isSelected ? " selected" : ""}`,
+        tabindex: "0",
+        role: "button",
+        "aria-label": ariaLabel,
+        "data-wire-id": spec.id,
+        "data-anchor-id": spec.anchorId,
+        "data-diag-ids": diagIdsStr,
+        "data-diag-count": String(spec.count),
+        "data-severity": spec.severity || "error",
+      });
+
+      g.appendChild(
+        svgEl(
+          "title",
+          {},
+          spec.count > 1
+            ? `${spec.count} issues in ${first.file} (${spec.errorCount} error, ${spec.warningCount} warning — click to inspect)`
+            : `${first.file}:${first.line}:${first.column || 1} [${first.source || "VS Code"}] — ${first.message}`
+        )
+      );
+
+      g.appendChild(svgEl("path", { d, class: "dangling-wire-hit" }));
+      g.appendChild(
+        svgEl("path", {
+          d,
+          class: `dangling-wire-path ${sevClass}`,
+          "marker-end": "none",
+        })
+      );
+
+      // Clear loose tip / break in empty space (no arrow, no target node)
+      g.appendChild(svgEl("circle", { cx: tipX, cy: tipY, r: 3.3, class: "dangling-wire-tip-ring" }));
+      const bSz = 4.5;
+      const tipPath =
+        spec.severity === "warning"
+          ? `M ${tipX.toFixed(1)} ${(tipY - bSz).toFixed(1)} L ${tipX.toFixed(1)} ${(tipY + 1.5).toFixed(1)} M ${tipX.toFixed(1)} ${(tipY + 3.8).toFixed(1)} L ${tipX.toFixed(1)} ${(tipY + 4.2).toFixed(1)}`
+          : `M ${(tipX - bSz).toFixed(1)} ${(tipY - bSz).toFixed(1)} L ${(tipX + bSz).toFixed(1)} ${(tipY + bSz).toFixed(1)} M ${(tipX - bSz).toFixed(1)} ${(tipY + bSz).toFixed(1)} L ${(tipX + bSz).toFixed(1)} ${(tipY - bSz).toFixed(1)}`;
+      g.appendChild(
+        svgEl("path", {
+          d: tipPath,
+          class: "dangling-wire-tip-break",
+        })
+      );
+
+      // Severity badge next to loose tip (never overlapping chip body)
+      g.appendChild(
+        svgEl("rect", {
+          x: badgeX,
+          y: badgeY,
+          width: badgeW,
+          height: badgeH,
+          class: "dangling-wire-badge-bg",
+        })
+      );
+      const badgeText =
+        spec.count > 1
+          ? `${spec.severity === "warning" ? "▲" : "✕"} ${spec.label}`
+          : spec.originKind === "debugger"
+          ? `DBG ${spec.label}`
+          : spec.severity === "warning"
+          ? `▲ ${spec.label}`
+          : `! ${spec.label}`;
+      g.appendChild(
+        svgEl(
+          "text",
+          {
+            x: badgeX + badgeW / 2,
+            y: badgeY + 12.5,
+            "text-anchor": "middle",
+            class: "dangling-wire-badge-text",
+          },
+          badgeText
+        )
+      );
+
+      const activateWire = (ev) => {
+        ev.stopPropagation();
+        cancelEnsureNodeVisible();
+        state.selectedId = spec.id;
+        state.activeWireGroupDiags = spec.diagnostics;
+        const focusId =
+          state.activeDiagId && spec.diagnostics.some((x) => x.id === state.activeDiagId)
+            ? state.activeDiagId
+            : first.id;
+        state.activeDiagId = focusId;
+        inspectDiagnostics(spec.diagnostics, focusId);
+        openInspector();
+        updateSelectionClasses();
+        updateIssuesNav();
+      };
+
+      g.addEventListener("mouseenter", () => {
+        els.svg.querySelectorAll(".chip-group").forEach((cg) => {
+          cg.classList.toggle("dimmed", cg.dataset.nodeId !== spec.anchorId);
+        });
+        els.svg.querySelectorAll(".wire-group").forEach((wg) => wg.classList.add("dimmed"));
+        els.svg.querySelectorAll(".dangling-wire-group").forEach((dw) => {
+          dw.classList.toggle("dimmed", dw.dataset.wireId !== spec.id);
+        });
+      });
+      g.addEventListener("mouseleave", clearHighlight);
+      g.addEventListener("click", activateWire);
+      g.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          activateWire(ev);
+        }
+      });
+
+      danglingLayer.appendChild(g);
+    }
+  }
+
+  function highlightNeighborhood(nodeId, edgeList, boostFlow = true) {
+    const outAdj = new Map();
+    for (const e of edgeList) {
+      if (!outAdj.has(e.source)) outAdj.set(e.source, []);
+      outAdj.get(e.source).push(e);
+    }
+
+    const connectedNodes = new Set([nodeId]);
+    const connectedEdges = new Set();
+
+    // Reachable downstream neighbors via BFS in O(V + E)
+    const queue = [nodeId];
+    let qIdx = 0;
+    while (qIdx < queue.length) {
+      const cur = queue[qIdx++];
+      const outs = outAdj.get(cur) || [];
+      for (const e of outs) {
+        const eid = e.id || `${e.source}->${e.target}:${e.label}`;
+        connectedEdges.add(eid);
+        if (!connectedNodes.has(e.target)) {
+          connectedNodes.add(e.target);
+          queue.push(e.target);
+        }
+      }
+    }
+
+    // Also include direct incoming callers/feeders so full immediate neighborhood stays visible
+    for (const e of edgeList) {
+      if (e.target === nodeId) {
+        connectedNodes.add(e.source);
+        connectedEdges.add(e.id || `${e.source}->${e.target}:${e.label}`);
+      }
+    }
+
+    els.svg.querySelectorAll(".chip-group").forEach((g) => {
+      const hit = connectedNodes.has(g.dataset.nodeId);
+      g.classList.toggle("dimmed", !hit);
+      g.classList.toggle("reachable-node", hit && g.dataset.nodeId !== nodeId);
+    });
+    els.svg.querySelectorAll(".wire-group").forEach((g) => {
+      const isConn = connectedEdges.has(g.dataset.edgeId);
+      g.classList.toggle("dimmed", !isConn);
+      g.classList.toggle("reachable-wire", isConn);
+      g.classList.toggle("flow-boost", boostFlow && isConn);
+    });
+  }
+
+  function clearHighlight() {
+    els.svg.querySelectorAll(".dimmed").forEach((el) => el.classList.remove("dimmed"));
+    els.svg.querySelectorAll(".flow-boost").forEach((el) => el.classList.remove("flow-boost"));
+    els.svg.querySelectorAll(".reachable-node").forEach((el) => el.classList.remove("reachable-node"));
+    els.svg.querySelectorAll(".reachable-wire").forEach((el) => el.classList.remove("reachable-wire"));
+    if (state.activeTrace) {
+      applyTraceHighlight();
+    } else if (state.walkthroughActive) {
+      applyWalkthroughHighlight();
+    }
+  }
+
+  function clearTraceHighlight() {
+    els.svg.querySelectorAll(".trace-focus").forEach((el) => el.classList.remove("trace-focus"));
+    els.svg.querySelectorAll(".trace-wire").forEach((el) => el.classList.remove("trace-wire"));
+    els.svg.querySelectorAll(".dimmed").forEach((el) => el.classList.remove("dimmed"));
+  }
+
+  function applyTraceHighlight() {
+    clearTraceHighlight();
+    if (!state.activeTrace || !state.activeTrace.result || !state.activeTrace.result.startNode) {
+      return;
+    }
+    const res = state.activeTrace.result;
+    const isFileView = state.navigation.view === "file";
+
+    if (!isFileView) {
+      const touched = new Set(res.touchedFiles || []);
+      const transKeys = new Set((res.fileTransitions || []).map((t) => `${t.source}->${t.target}`));
+      els.svg.querySelectorAll(".chip-group").forEach((g) => {
+        const hit = touched.has(g.dataset.nodeId);
+        g.classList.toggle("trace-focus", hit);
+        g.classList.toggle("dimmed", !hit);
+      });
+      els.svg.querySelectorAll(".wire-group").forEach((g) => {
+        const hit =
+          transKeys.has(`${g.dataset.source}->${g.dataset.target}`) ||
+          transKeys.has(`${g.dataset.target}->${g.dataset.source}`);
+        g.classList.toggle("trace-wire", hit);
+        g.classList.toggle("dimmed", !hit);
+      });
+    } else {
+      const touchedScopes = new Set(res.touchedScopeIds || []);
+      els.svg.querySelectorAll(".chip-group").forEach((g) => {
+        const hit = touchedScopes.has(g.dataset.nodeId);
+        g.classList.toggle("trace-focus", hit);
+        g.classList.toggle("dimmed", touchedScopes.size > 0 && !hit);
+      });
+    }
+  }
+
+  function renderProviderNotices() {
+    if (!els.providerNotice) return;
+    const notices = Array.isArray(state.graph?.providerNotices) ? state.graph.providerNotices : [];
+    if (notices.length === 0) {
+      els.providerNotice.classList.add("hidden");
+      els.providerNotice.classList.remove("level-warning");
+      els.providerNotice.innerHTML = "";
+      return;
+    }
+    const primary = notices.find((n) => n.level === "warning") || notices[0];
+    const extraCount = notices.length > 1 ? ` (+${notices.length - 1} more)` : "";
+    const retryBtn = primary.canRetry
+      ? `<button id="btn-provider-retry" type="button" class="btn-mini accent">Retry / Rescan</button>`
+      : "";
+    els.providerNotice.innerHTML = `<span>${escapeHtml(primary.message + extraCount)}</span>${retryBtn}`;
+    els.providerNotice.classList.toggle("level-warning", primary.level === "warning");
+    els.providerNotice.classList.remove("hidden");
+    document.getElementById("btn-provider-retry")?.addEventListener("click", () => {
+      post({ type: "refresh" });
+    });
+  }
+
+  function updateLocationBanner(file = null) {
+    if (file) {
+      els.locationBanner.classList.add("in-file");
+      els.locationHeading.textContent = file.docstring || formatFileMetrics(file);
+    } else {
+      els.locationBanner.classList.remove("in-file");
+      const langs = Array.isArray(state.graph?.languages) ? state.graph.languages : [];
+      if (langs.length === 2 && langs.includes("python") && langs.includes("cpp")) {
+        els.locationHeading.textContent = "Python + C++ · Static & Provider Analysis";
+      } else if (langs.length === 2 && langs.includes("html") && langs.includes("css")) {
+        els.locationHeading.textContent = "HTML + CSS · Static Web Analysis";
+      } else if (langs.length > 1) {
+        const names = langs.map((l) => (l === "python" ? "Python" : l === "cpp" ? "C++" : l.toUpperCase()));
+        els.locationHeading.textContent = `${names.join(" + ")} · Unified Static & Provider Analysis`;
+      } else if (langs.includes("cpp")) {
+        els.locationHeading.textContent = "C++ · Provider & Include Analysis";
+      } else if (langs.includes("html")) {
+        els.locationHeading.textContent = "HTML · Static Markup & Style Analysis";
+      } else if (langs.includes("css")) {
+        els.locationHeading.textContent = "CSS · Static Stylesheet & Selector Analysis";
+      } else {
+        els.locationHeading.textContent = "Python · Static analysis";
+      }
+    }
+  }
+
+  function fileRoleInfo(file, allEdges) {
+    const incomingCount = (file.incomingFiles || []).length;
+    const outgoingCount = state.sharedIndex
+      ? (state.sharedIndex.outEdgesByFile.get(file.id) || []).length
+      : allEdges.filter((e) => e.source === file.id).length;
+    const entryKind = file.entryInfo && file.entryInfo.kind;
+    if (file.language === "html") {
+      const isDoc = entryKind === "html_document";
+      return {
+        tag: isDoc ? "PAGE" : "",
+        css: isDoc ? "role-entry" : "",
+        groupCss: isDoc ? "role-entry-group" : "",
+        accent: isDoc ? "#2dd4bf" : null,
+        pillBg: isDoc ? "rgba(45, 212, 191, 0.14)" : null,
+        color: "#5eead4",
+        desc: isDoc ? "HTML document in this workspace" : "HTML fragment in this workspace",
+      };
+    }
+    if (file.language === "css") {
+      if (incomingCount >= 2 && outgoingCount === 0) {
+        return {
+          tag: "SHARED",
+          css: "role-core",
+          groupCss: "role-core-group",
+          accent: "#f472b6",
+          pillBg: "rgba(244, 114, 182, 0.16)",
+          color: "#f9a8d4",
+          desc: "Shared CSS stylesheet used across multiple pages",
+        };
+      }
+      return {
+        tag: "",
+        css: "",
+        groupCss: "",
+        accent: null,
+        pillBg: null,
+        color: "#8b98ab",
+        desc: "CSS stylesheet in this workspace",
+      };
+    }
+    if (
+      entryKind === "main_guard" ||
+      entryKind === "main_module" ||
+      entryKind === "cpp_main" ||
+      entryKind === "top_level_effects" ||
+      (!entryKind && file.internal?.components?.some((node) => node.kind === "entrypoint"))
+    ) {
+      const desc =
+        entryKind === "cpp_main"
+          ? `Entry point: main() at L${file.entryInfo.mainGuardLine || 1}`
+          : entryKind === "main_guard"
+          ? `Possible start: if __name__ == "__main__" at L${file.entryInfo.mainGuardLine || 1}`
+          : entryKind === "main_module"
+          ? "Possible start: __main__.py package entry"
+          : "Contains top-level Python statements";
+      return {
+        tag: entryKind === "main_guard" || entryKind === "main_module" || entryKind === "cpp_main" ? "START?" : "ENTRY",
+        css: "role-entry",
+        groupCss: "role-entry-group",
+        accent: "#5eead4",
+        pillBg: "rgba(94, 234, 212, 0.14)",
+        color: "#5eead4",
+        desc,
+      };
+    }
+    if (incomingCount >= 2 && outgoingCount === 0) {
+      return {
+        tag: "SHARED",
+        css: "role-core",
+        groupCss: "role-core-group",
+        accent: "#a78bfa",
+        pillBg: "rgba(167, 139, 250, 0.16)",
+        color: "#c4b5fd",
+        desc: "Shared module used across multiple files",
+      };
+    }
+    return {
+      tag: "",
+      css: "",
+      groupCss: "",
+      accent: null,
+      pillBg: null,
+      color: "#8b98ab",
+      desc: file.language === "cpp" ? "C++ source/header file in this workspace" : "Library / Python module in this workspace",
+    };
+  }
+
+  function formatDisambiguatedPath(file) {
+    const p = file.path || file.name || "";
+    const slashIdx = p.lastIndexOf("/");
+    if (slashIdx === -1) {
+      return "./";
+    }
+    return truncateStart(p.slice(0, slashIdx + 1), 27);
+  }
+
+  function formatFileMetrics(file) {
+    const m = file.metrics || {};
+    if (file.language === "html") {
+      const parts = [`${m.elements || 0} el${(m.elements || 0) === 1 ? "" : "s"}`];
+      if ((m.stylesheets || 0) > 0) parts.push(`${m.stylesheets} css`);
+      if ((m.styleBlocks || 0) > 0) parts.push(`${m.styleBlocks} style`);
+      parts.push(`${file.lineCount || 0} lines`);
+      return parts.join(" · ");
+    }
+    if (file.language === "css") {
+      const parts = [`${m.rules || 0} rule${(m.rules || 0) === 1 ? "" : "s"}`];
+      if ((m.imports || 0) > 0) parts.push(`${m.imports} @import`);
+      parts.push(`${file.lineCount || 0} lines`);
+      return parts.join(" · ");
+    }
+    const parts = [];
+    if ((m.classes || 0) > 0) parts.push(`${m.classes} class${m.classes === 1 ? "" : "es"}`);
+    if ((m.functions || 0) > 0) parts.push(`${m.functions} function${m.functions === 1 ? "" : "s"}`);
+    parts.push(`${file.lineCount || 0} lines`);
+    return parts.join(" · ");
+  }
+
+  function appendTerminals(g, w, h, mode) {
+    const drawHorizontalPair = (y) => {
+      g.appendChild(svgEl("rect", { x: -5, y: y - 2, width: 5, height: 4, rx: 1, class: "chip-pin" }));
+      g.appendChild(svgEl("rect", { x: w, y: y - 2, width: 5, height: 4, rx: 1, class: "chip-pin" }));
+    };
+    const drawVerticalPair = (y) => {
+      [w * 0.34, w * 0.66].forEach((px) => {
+        g.appendChild(svgEl("rect", { x: px - 2.5, y, width: 5, height: 4, rx: 1, class: "chip-pin" }));
+      });
+    };
+
+    if (mode === "sides") {
+      drawHorizontalPair(Math.round(h * 0.34));
+      drawHorizontalPair(Math.round(h * 0.66));
+    } else {
+      if (mode === "top" || mode === "both") drawVerticalPair(-4);
+      if (mode === "bottom" || mode === "both") drawVerticalPair(h);
+    }
+  }
+
+  function createCardBaseSvg({
+    x,
+    y,
+    w,
+    h,
+    groupClass = "",
+    groupAttrs = {},
+    bodyClass = "",
+    accent = null,
+    pinMode = null,
+    tooltip = "",
+    sourceDotColor = null,
+    title = "",
+    titleX = null,
+    titleY = 23,
+    titleMax = 18,
+    badge = null,
+    subtitle = "",
+    subtitleY = 42,
+    subtitleMax = 25,
+    meta = "",
+    metaY = 63,
+    metaMax = 27,
+  }) {
+    const g = svgEl("g", {
+      class: `chip-group${groupClass ? " " + groupClass : ""}`,
+      transform: `translate(${x}, ${y})`,
+      ...groupAttrs,
+    });
+    if (tooltip) g.appendChild(svgEl("title", {}, tooltip));
+    if (pinMode) appendTerminals(g, w, h, pinMode);
+
+    g.appendChild(
+      svgEl("rect", {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+        class: `chip-body${bodyClass ? " " + bodyClass : ""}`,
+      })
+    );
+
+    if (accent) {
+      g.appendChild(
+        svgEl("rect", {
+          x: 1.5,
+          y: 7,
+          width: 3.5,
+          height: h - 14,
+          rx: 1.5,
+          fill: accent,
+          class: "chip-accent-bar",
+        })
+      );
+    }
+
+    if (sourceDotColor) {
+      g.appendChild(
+        svgEl("circle", {
+          cx: 14,
+          cy: titleY - 4.5,
+          r: 3.8,
+          fill: sourceDotColor,
+          class: "chip-source-dot",
+        })
+      );
+    }
+
+    const tx = titleX !== null ? titleX : sourceDotColor ? 23 : 13;
+    if (title) {
+      g.appendChild(svgEl("text", { x: tx, y: titleY, class: "chip-title" }, truncate(title, titleMax)));
+    }
+
+    if (badge && badge.text) {
+      const pillW = badge.pillW || badge.text.length * 6 + 12;
+      const pillX = w - 10 - pillW;
+      if (badge.pillBg) {
+        g.appendChild(
+          svgEl("rect", {
+            x: pillX,
+            y: titleY - 12,
+            width: pillW,
+            height: 16,
+            fill: badge.pillBg,
+            class: "chip-role-pill",
+          })
+        );
+      }
+      g.appendChild(
+        svgEl(
+          "text",
+          {
+            x: badge.pillBg ? pillX + pillW / 2 : w - 10,
+            y: titleY - 1,
+            "text-anchor": badge.pillBg ? "middle" : "end",
+            fill: badge.color || accent || "#8b98ab",
+            class: "chip-role-badge",
+          },
+          badge.text
+        )
+      );
+    }
+
+    if (subtitle) {
+      g.appendChild(svgEl("text", { x: 13, y: subtitleY, class: "chip-subtitle" }, truncate(subtitle, subtitleMax)));
+    }
+    if (meta) {
+      g.appendChild(svgEl("text", { x: 13, y: metaY, class: "chip-meta" }, truncate(meta, metaMax)));
+    }
+    return g;
+  }
+
+  function appendWireElements(wiresLayer, edge, edgeId, geom, onClick) {
+    const isSimple = state.wireMode !== "detailed";
+    const sourceColor = isSimple ? getSourceColor(edge.source) : null;
+    const g = svgEl("g", {
+      class: `wire-group${state.selectedId === edgeId ? " selected" : ""}`,
+      "data-edge-id": edgeId,
+      "data-source": edge.source,
+      "data-target": edge.target,
+      ...(sourceColor ? { "data-source-color": sourceColor } : {}),
+    });
+
+    g.appendChild(svgEl("path", { d: geom.d, class: "wire-hit" }));
+    g.appendChild(
+      svgEl("path", {
+        d: geom.d,
+        class: `wire-path kind-${edge.kind} status-${edge.status}`,
+        ...(sourceColor ? { stroke: sourceColor } : {}),
+        "marker-end": markerForEdge(edge, sourceColor),
+      })
+    );
+
+    if (edge.status === "resolved") {
+      g.appendChild(
+        svgEl("path", {
+          d: geom.d,
+          class: `wire-pulse kind-${edge.kind}`,
+          ...(sourceColor ? { stroke: sourceColor } : {}),
+        })
+      );
+    }
+
+    const labelText = truncate(edge.label, 18);
+    const pillW = Math.max(58, labelText.length * 6.1 + 14);
+    g.appendChild(
+      svgEl("rect", {
+        x: geom.labelX - pillW / 2,
+        y: geom.labelY - 10,
+        width: pillW,
+        height: 19,
+        class: "wire-label-bg",
+      })
+    );
+    g.appendChild(
+      svgEl(
+        "text",
+        {
+          x: geom.labelX,
+          y: geom.labelY + 3,
+          "text-anchor": "middle",
+          class: "wire-label-text",
+        },
+        labelText
+      )
+    );
+
+    g.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      cancelEnsureNodeVisible();
+      state.selectedId = edgeId;
+      onClick();
+      openInspector();
+      updateSelectionClasses();
+    });
+
+    wiresLayer.appendChild(g);
+  }
+
+  function createWorkspaceChipElement(file, pos, visibleEdges, allEdges) {
+    const role = fileRoleInfo(file, allEdges);
+    const metrics = file.metrics || {};
+    const fileDiags = Array.isArray(file.diagnostics) ? file.diagnostics : [];
+    const errCount = fileDiags.filter((d) => d.severity !== "warning").length;
+    const warnCount = fileDiags.length - errCount;
+    const dbgCount = fileDiags.filter((d) => d.originKind === "debugger").length;
+    const warnings = [];
+    if (errCount > 0 && warnCount > 0) warnings.push(`${errCount} err · ${warnCount} warn`);
+    else if (errCount > 0) warnings.push(`${errCount} ${dbgCount > 0 ? "debug " : ""}error${errCount === 1 ? "" : "s"}`);
+    else if (warnCount > 0) warnings.push(`${warnCount} warning${warnCount === 1 ? "" : "s"}`);
+    if (file.parseError) warnings.push("syntax err");
+    if ((metrics.dynamicRefs || 0) > 0) warnings.push(`${metrics.dynamicRefs} dynamic`);
+    const unresTotal = (metrics.unresolvedRefs || 0) + (metrics.unresolvedImports || 0);
+    if (unresTotal > 0) warnings.push(`${unresTotal} unresolved`);
+    const hasWarnings = warnings.length > 0;
+    const diagBodyClass =
+      errCount > 0 ? " has-diagnostic has-error-diag" : warnCount > 0 ? " has-diagnostic has-warning-diag" : "";
+
+    const isSimple = state.wireMode !== "detailed";
+    const sourceColor = getSourceColor(file.id);
+    // Reserve red/amber for reported problems, overriding source colors!
+    const problemOverrideColor = errCount > 0 ? PROBLEM_ERROR_COLOR : warnCount > 0 ? PROBLEM_WARNING_COLOR : null;
+    const indicatorColor = problemOverrideColor || (isSimple ? sourceColor : role.accent);
+    const row1Y = hasWarnings ? 23 : 26;
+    const isMixed = isMixedWorkspace();
+
+    const g = createCardBaseSvg({
+      x: pos.x,
+      y: pos.y,
+      w: pos.w,
+      h: pos.h,
+      groupClass: `${role.groupCss ? role.groupCss + " " : ""}${state.selectedId === file.id ? "selected" : ""}`.trim(),
+      groupAttrs: {
+        "data-node-id": file.id,
+        "data-language": file.language || "python",
+        ...(isSimple ? { "data-source-color": problemOverrideColor || sourceColor } : {}),
+      },
+      bodyClass: `${role.css}${diagBodyClass}`,
+      accent: indicatorColor,
+      pinMode: "sides",
+      tooltip: `${file.path}${file.docstring ? " — " + file.docstring : ""}`,
+      sourceDotColor: isSimple ? (problemOverrideColor || sourceColor) : null,
+      title: file.name,
+      titleX: isSimple ? 24 : 14,
+      titleY: row1Y,
+      titleMax: role.tag ? 15 : 21,
+      badge: role.tag ? { text: role.tag, pillBg: role.pillBg, color: role.color } : null,
+      subtitle: formatDisambiguatedPath(file),
+      subtitleY: hasWarnings ? 42 : 47,
+      subtitleMax: isMixed ? 21 : 28,
+      meta: formatFileMetrics(file),
+      metaY: hasWarnings ? 61 : 69,
+      metaMax: 30,
+    });
+
+    if (isMixed) {
+      const bInfo = fileLanguageBadgeInfo(file);
+      const subY = hasWarnings ? 42 : 47;
+      appendChipLanguageBadge(g, bInfo.lang, pos.w - 10 - bInfo.width, subY - 11, bInfo.text, bInfo.width);
+    }
+
+    if (hasWarnings) {
+      const hasErr = Boolean(file.parseError || errCount > 0);
+      g.appendChild(
+        svgEl(
+          "text",
+          {
+            x: 14,
+            y: 81,
+            fill: hasErr ? "#f87171" : warnCount > 0 ? "#fbbf24" : metrics.dynamicRefs ? "#fb7185" : "#f59e0b",
+            class: "chip-warning",
+          },
+          `▲ ${truncate(warnings.join(" · "), 28)}`
+        )
+      );
+    }
+
+    g.addEventListener("mouseenter", () => highlightNeighborhood(file.id, visibleEdges, true));
+    g.addEventListener("mouseleave", clearHighlight);
+    g.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      state.selectedId = file.id;
+      inspectFileNode(file, role);
+      openInspector();
+      updateSelectionClasses();
+      scheduleEnsureNodeVisible(file.id);
+    });
+    g.addEventListener("dblclick", (ev) => {
+      ev.stopPropagation();
+      cancelEnsureNodeVisible();
+      animatedZoomToFile(file.id, ev.clientX, ev.clientY);
+    });
+
+    return g;
+  }
+
+  function getWorldViewportRect(pad = 240) {
+    const rect = els.viewport.getBoundingClientRect();
+    const w = rect && rect.width > 0 ? rect.width : 1200;
+    const h = rect && rect.height > 0 ? rect.height : 800;
+    const s = Math.max(0.05, state.transform.scale || 1);
+    return {
+      minX: (-state.transform.x - pad) / s,
+      minY: (-state.transform.y - pad) / s,
+      maxX: (-state.transform.x + w + pad) / s,
+      maxY: (-state.transform.y + h + pad) / s,
+    };
+  }
+
+  function syncVirtualizedMapDom() {
+    const vmData = state.virtualMap;
+    if (!vmData || state.navigation.view !== "workspace") return;
+    const { files, visibleEdges, allEdges, positions, wiresLayer, nodesLayer, danglingLayer, allDiagnostics, maxVisibleWires, spatialIndex } = vmData;
+    const { maxVisibleChips } = getRuntimeOpts();
+
+    const vrect = getWorldViewportRect(240);
+    const visibleFileIds = new Set();
+    const pinnedIds = new Set();
+    if (state.selectedId) pinnedIds.add(state.selectedId);
+    if (state.pendingFocusFileId) pinnedIds.add(state.pendingFocusFileId);
+    for (const d of allDiagnostics) {
+      if (d && d.file) pinnedIds.add(d.file);
+    }
+
+    const pinnedEntries = [];
+    const intersectingEntries = [];
+    for (const file of files) {
+      const pos = positions.get(file.id);
+      if (!pos) continue;
+      const intersects =
+        pos.x + pos.w >= vrect.minX &&
+        pos.x <= vrect.maxX &&
+        pos.y + pos.h >= vrect.minY &&
+        pos.y <= vrect.maxY;
+      if (pinnedIds.has(file.id)) {
+        pinnedEntries.push({ file, pos });
+      } else if (intersects) {
+        intersectingEntries.push({ file, pos });
+      }
+    }
+
+    nodesLayer.innerHTML = "";
+    let renderedNodes = 0;
+    for (const { file, pos } of pinnedEntries) {
+      visibleFileIds.add(file.id);
+      nodesLayer.appendChild(createWorkspaceChipElement(file, pos, visibleEdges, allEdges));
+      renderedNodes += 1;
+    }
+
+    const remainingBudget = Math.max(0, maxVisibleChips - renderedNodes);
+    if (intersectingEntries.length <= remainingBudget) {
+      for (const { file, pos } of intersectingEntries) {
+        visibleFileIds.add(file.id);
+        nodesLayer.appendChild(createWorkspaceChipElement(file, pos, visibleEdges, allEdges));
+        renderedNodes += 1;
+      }
+    } else if (remainingBudget > 0) {
+      const stride = intersectingEntries.length / remainingBudget;
+      for (let slot = 0; slot < remainingBudget; slot += 1) {
+        const idx = Math.min(intersectingEntries.length - 1, Math.floor(slot * stride));
+        const { file, pos } = intersectingEntries[idx];
+        if (visibleFileIds.has(file.id)) continue;
+        visibleFileIds.add(file.id);
+        nodesLayer.appendChild(createWorkspaceChipElement(file, pos, visibleEdges, allEdges));
+        renderedNodes += 1;
+      }
+    }
+
+    const totalIntersecting = pinnedEntries.length + intersectingEntries.length;
+    const edgeSubset = [];
+    let totalMatchingEdges = 0;
+    const idx = state.sharedIndex;
+    if (idx && idx.outEdgesByFile && idx.inEdgesByFile) {
+      const seenEdge = new Set();
+      for (const fid of visibleFileIds) {
+        const outs = idx.outEdgesByFile.get(fid) || [];
+        for (let i = 0; i < outs.length; i += 1) {
+          const e = outs[i];
+          if (!edgeVisible(e)) continue;
+          const eid = e.id || `${e.source}->${e.target}:${e.kind}`;
+          if (seenEdge.has(eid)) continue;
+          seenEdge.add(eid);
+          totalMatchingEdges += 1;
+          if (edgeSubset.length < maxVisibleWires) edgeSubset.push(e);
+        }
+        const ins = idx.inEdgesByFile.get(fid) || [];
+        for (let i = 0; i < ins.length; i += 1) {
+          const e = ins[i];
+          if (!edgeVisible(e)) continue;
+          const eid = e.id || `${e.source}->${e.target}:${e.kind}`;
+          if (seenEdge.has(eid)) continue;
+          seenEdge.add(eid);
+          totalMatchingEdges += 1;
+          if (edgeSubset.length < maxVisibleWires) edgeSubset.push(e);
+        }
+      }
+    } else {
+      for (const e of visibleEdges) {
+        if (visibleFileIds.has(e.source) || visibleFileIds.has(e.target)) {
+          totalMatchingEdges += 1;
+          if (edgeSubset.length < maxVisibleWires) {
+            edgeSubset.push(e);
+          }
+        }
+      }
+    }
+
+    if (state.srcDefsEl) {
+      state.srcDefsEl.innerHTML = "";
+    }
+    state.seenSrcMarkers = new Set();
+    wiresLayer.innerHTML = "";
+    for (const [edge, geom] of routeEdges(edgeSubset, positions, false, spatialIndex)) {
+      appendWireElements(wiresLayer, edge, edge.id, geom, () => inspectWorkspaceEdge(edge));
+    }
+
+    danglingLayer.innerHTML = "";
+    const visibleDiags = allDiagnostics.filter((d) => visibleFileIds.has(d.file) && positions.has(d.file));
+    const danglingSpecs = buildDanglingWireSpecs(
+      visibleDiags,
+      (d) => (positions.has(d.file) ? d.file : null),
+      "ws"
+    );
+    const visibleUnknownCalls = [];
+    for (const fid of visibleFileIds) {
+      const fObj = state.sharedIndex ? state.sharedIndex.fileById.get(fid) : files.find((f) => f.id === fid);
+      if (fObj && Array.isArray(fObj.unknownCalls)) {
+        for (const uc of fObj.unknownCalls) visibleUnknownCalls.push(uc);
+      }
+    }
+    const unknownInfo = buildUnknownCallWireSpecs(
+      visibleUnknownCalls,
+      (uc) => (positions.has(uc.file) ? uc.file : null),
+      "ws"
+    );
+    renderCombinedDanglingWires(danglingLayer, danglingSpecs, unknownInfo, positions, state.contentBounds, false);
+
+    vmData.renderedNodes = renderedNodes;
+    vmData.renderedWires = edgeSubset.length;
+    vmData.chipsCapped = totalIntersecting > renderedNodes;
+    vmData.wiresCapped = totalMatchingEdges > maxVisibleWires || visibleEdges.length > edgeSubset.length;
+    updateWorkspaceStatusSummary();
+  }
+
+  function updateWorkspaceStatusSummary() {
+    const graph = state.graph;
+    if (!graph) return;
+    const allFiles = graph.files || [];
+    const files = allFiles.filter(isFileVisibleByLanguage);
+    const allDiagnostics = Array.isArray(graph.diagnostics) ? graph.diagnostics : [];
+    const visibleEdges = state.currentVisibleEdges || [];
+    const s = graph.summary || {};
+    const totalDiscovered = graph.totalDiscoveredFiles || s.totalDiscoveredFiles || s.fileCount || allFiles.length;
+    const isScalable = graph.analysisProfile === "scalable-summary";
+    const langSuffix =
+      isMixedWorkspace() && state.langFilter !== "all"
+        ? ` (${state.langFilter === "cpp" ? "C++" : state.langFilter === "html" ? "HTML" : state.langFilter === "css" ? "CSS" : "Python"} filter)`
+        : "";
+    const fileLabel = graph.truncated
+      ? `${files.length}/${totalDiscovered} files${langSuffix} (limit ${graph.maxFiles || allFiles.length})`
+      : state.langFilter !== "all" && isMixedWorkspace()
+      ? `${files.length}/${allFiles.length} files${langSuffix}`
+      : `${s.fileCount || allFiles.length} files`;
+    const profileLabel = isScalable ? " · scalable summary" : "";
+    const errLabel = (s.parseErrors || 0) > 0 ? ` · ${s.parseErrors} parse error${s.parseErrors === 1 ? "" : "s"}` : "";
+    const totalErrCount = allDiagnostics.filter((d) => d.severity !== "warning").length;
+    const totalWarnCount = allDiagnostics.length - totalErrCount;
+    const totalDbgCount = allDiagnostics.filter((d) => d.originKind === "debugger").length;
+    const diagParts = [];
+    if (totalErrCount > 0) diagParts.push(`${totalErrCount} err`);
+    if (totalWarnCount > 0) diagParts.push(`${totalWarnCount} warn`);
+    if (totalDbgCount > 0) diagParts.push(`${totalDbgCount} debug`);
+    const diagLabel = diagParts.length > 0 ? ` · ${diagParts.join(" · ")}` : " · no reported problems";
+    const dfCapLabel = graph.dataFlow && graph.dataFlow.truncated ? (isScalable ? "" : " · trace capped") : "";
+    const ukInfo = state.unknownRenderInfo || { total: 0, rendered: 0, capped: false };
+    const ukCapped = ukInfo.capped || Boolean(graph.caps && graph.caps.unknownCallsTruncated);
+    const ukLabel =
+      state.wireMode === "detailed" && ukInfo.total > 0
+        ? ukCapped
+          ? ` · ${ukInfo.rendered}/${ukInfo.total} unknown (?) capped`
+          : ` · ${ukInfo.total} unknown (?)`
+        : "";
+    const vmData = state.virtualMap;
+    const wireSummary = vmData
+      ? `${vmData.renderedNodes}/${files.length} chips · ${vmData.renderedWires}/${visibleEdges.length} wires (viewport)`
+      : `${visibleEdges.length}/${s.workspaceEdgeCount || 0} wires`;
+    const modeNote = state.wireMode === "detailed" ? "Detailed" : "Simple";
+    els.statusSummary.textContent = `${fileLabel}${profileLabel}${errLabel}${diagLabel}${dfCapLabel}${ukLabel} · ${wireSummary} · ${modeNote}`;
+    els.statusSummary.classList.toggle(
+      "has-warning",
+      Boolean((s.parseErrors || 0) > 0 || allDiagnostics.length > 0)
+    );
+  }
+
+  function renderWorkspaceView(opts = {}) {
+    const graph = state.graph;
+    const allFiles = graph.files || [];
+    const files = allFiles.filter(isFileVisibleByLanguage);
+    const visibleFileSet = new Set(files.map((f) => f.id));
+    const visibleEdges = (graph.workspaceEdges || []).filter(
+      (e) => edgeVisible(e) && visibleFileSet.has(e.source) && visibleFileSet.has(e.target)
+    );
+
+    state.currentUnknownWires = [];
+    state.unknownRenderInfo = { total: 0, rendered: 0, capped: false };
+    syncWireModeUi();
+    syncWebPageControls({ active: false });
+    renderLanguageFilterBar();
+    updateLocationBanner(null);
+    els.svg.innerHTML = "";
+    els.svg.appendChild(renderDefs());
+    state.virtualMap = null;
+
+    if (files.length === 0) {
+      const langs = Array.isArray(graph.languages) ? graph.languages : [];
+      const unsupportedNote = graph.unsupportedFilesCount > 0 ? ` (${graph.unsupportedFilesCount} unsupported file(s) ignored)` : "";
+      const filterName = state.langFilter === "cpp" ? "C++" : state.langFilter === "html" ? "HTML" : state.langFilter === "css" ? "CSS" : "Python";
+      els.emptyState.textContent =
+        allFiles.length > 0 && state.langFilter !== "all"
+          ? `No ${filterName} files match the active language filter.`
+          : langs.includes("cpp") && !langs.includes("python") && !langs.includes("html") && !langs.includes("css")
+          ? `No C++ source or header files were found in this workspace.${unsupportedNote}`
+          : langs.includes("html") && langs.length === 1
+          ? `No HTML files were found in this workspace.${unsupportedNote}`
+          : langs.includes("css") && langs.length === 1
+          ? `No CSS files were found in this workspace.${unsupportedNote}`
+          : graph.analysisMode === "unsupported"
+          ? `No supported Python, C++, HTML, or CSS files were found in this workspace.${unsupportedNote}`
+          : "No supported source files were found in this workspace.";
+      els.emptyState.classList.remove("hidden");
+      els.statusSummary.textContent = "0 supported files";
+      state.currentPositions = new Map();
+      renderMinimap();
+      return;
+    }
+    els.emptyState.classList.add("hidden");
+
+    const world = svgEl("g", { id: "circuit-world" });
+    const wiresLayer = svgEl("g", { class: "wires-layer" });
+    const danglingLayer = svgEl("g", { class: "dangling-wires-layer" });
+    const nodesLayer = svgEl("g", { class: "nodes-layer" });
+    world.appendChild(wiresLayer);
+    world.appendChild(nodesLayer);
+    world.appendChild(danglingLayer);
+    els.svg.appendChild(world);
+
+    const allDiagnostics = (Array.isArray(graph.diagnostics) ? graph.diagnostics : []).filter((d) =>
+      visibleFileSet.has(d.file)
+    );
+    const diagFileIds = new Set(allDiagnostics.map((d) => d.file));
+    const filterKey = `${state.langFilter}:${state.filters.resolved ? 1 : 0}${state.filters.external ? 1 : 0}${state.filters.unresolved ? 1 : 0}${state.filters.dynamic ? 1 : 0}${state.filters.broken ? 1 : 0}:${diagFileIds.size}:${allDiagnostics.length}`;
+    let layoutRes =
+      state.cachedWorkspaceLayout &&
+      state.cachedWorkspaceLayout.graph === graph &&
+      state.cachedWorkspaceLayout.filterKey === filterKey
+        ? state.cachedWorkspaceLayout.result
+        : null;
+    if (!layoutRes) {
+      layoutRes = layoutWorkspace(files, visibleEdges, { diagnosticIds: diagFileIds });
+      const sortedByX = Array.from(layoutRes.positions.values()).sort((r1, r2) => r1.x - r2.x || r1.y - r2.y);
+      let maxChipW = 244;
+      for (const r of sortedByX) {
+        if (r.w > maxChipW) maxChipW = r.w;
+      }
+      layoutRes.spatialIndex = { sortedByX, maxChipW };
+      state.cachedWorkspaceLayout = { graph, filterKey, result: layoutRes };
+    }
+    const { positions, width, height, spatialIndex } = layoutRes;
+    state.contentBounds = { minX: 0, minY: 0, width, height };
+    state.currentPositions = positions;
+    state.currentVisibleEdges = visibleEdges;
+
+    const { virtualizeThreshold, maxVisibleWires } = getRuntimeOpts();
+    const shouldVirtualize = files.length > virtualizeThreshold || visibleEdges.length > maxVisibleWires;
+
+    if (shouldVirtualize) {
+      state.virtualMap = {
+        files,
+        visibleEdges,
+        allEdges: graph.workspaceEdges || [],
+        positions,
+        spatialIndex,
+        wiresLayer,
+        nodesLayer,
+        danglingLayer,
+        allDiagnostics,
+        maxVisibleWires,
+        renderedNodes: 0,
+        renderedWires: 0,
+        wiresCapped: false,
+      };
+      renderMinimap();
+      if (opts.preserveTransform) {
+        applyViewportTransform();
+      } else {
+        fitToViewport();
+      }
+      syncVirtualizedMapDom();
+    } else {
+      for (const [edge, geom] of routeEdges(visibleEdges, positions)) {
+        appendWireElements(wiresLayer, edge, edge.id, geom, () => inspectWorkspaceEdge(edge));
+      }
+
+      for (const file of files) {
+        const pos = positions.get(file.id);
+        if (!pos) continue;
+        nodesLayer.appendChild(createWorkspaceChipElement(file, pos, visibleEdges, graph.workspaceEdges || []));
+      }
+
+      const danglingSpecs = buildDanglingWireSpecs(
+        allDiagnostics,
+        (d) => (positions.has(d.file) ? d.file : null),
+        "ws"
+      );
+      const allUnknownCalls = [];
+      for (const file of files) {
+        if (Array.isArray(file.unknownCalls)) {
+          for (const uc of file.unknownCalls) allUnknownCalls.push(uc);
+        }
+      }
+      const unknownInfo = buildUnknownCallWireSpecs(
+        allUnknownCalls,
+        (uc) => (positions.has(uc.file) ? uc.file : null),
+        "ws"
+      );
+      state.contentBounds = renderCombinedDanglingWires(
+        danglingLayer,
+        danglingSpecs,
+        unknownInfo,
+        positions,
+        state.contentBounds,
+        false
+      );
+
+      renderMinimap();
+      if (opts.preserveTransform) {
+        applyViewportTransform();
+      } else {
+        fitToViewport();
+      }
+      updateWorkspaceStatusSummary();
+    }
+
+    if (state.pendingFocusFileId && positions.has(state.pendingFocusFileId)) {
+      const targetFileId = state.pendingFocusFileId;
+      state.pendingFocusFileId = null;
+      const targetFile = files.find((f) => f.id === targetFileId);
+      if (targetFile && !state.activeTrace) {
+        state.selectedId = targetFileId;
+        inspectFileNode(targetFile, fileRoleInfo(targetFile, graph.workspaceEdges || []));
+        openInspector();
+        updateSelectionClasses();
+      }
+      centerOnNode(targetFileId, 0.95);
+      if (state.virtualMap) syncVirtualizedMapDom();
+    }
+
+    if (state.activeTrace) {
+      applyTraceHighlight();
+    } else if (state.walkthroughActive) {
+      applyWalkthroughHighlight();
+    }
+  }
+
+  function internalNodeTag(node) {
+    if (node.kind === "class") return "CLASS";
+    if (node.kind === "function") return node.isAsync ? "ASYNC" : "FN";
+    if (node.kind === "data") return "DATA";
+    if (node.kind === "entrypoint") return "ENTRY";
+    if (node.kind === "html_element") return "EL";
+    if (node.kind === "style_block") return "STYLE";
+    if (node.kind === "css_rule") return "RULE";
+    if (node.kind === "css_atrule") return "@RULE";
+    if (node.kind === "dynamic_sink") return "DYNAMIC";
+    if (node.kind === "unresolved_sink") return "UNRES";
+    if (node.kind === "syntax_error_anchor") return "SYNTAX ERR";
+    if (node.kind === "file_diag_anchor") return node.hasError ? "FILE ERR" : "FILE WARN";
+    if (node.kind === "input_import") {
+      if (node.broken) return "BROKEN";
+      if (node.status === "dynamic") return "DYNAMIC";
+      if (node.status === "external") return node.webKind ? "EXT" : "STDLIB";
+      if (node.status === "unresolved") return "UNRES";
+      if (node.webKind === "stylesheet") return "STYLE";
+      if (node.webKind === "css_import") return "@IMP";
+      if (node.webKind === "script_ref") return "SCRIPT";
+      return "IMPORT";
+    }
+    if (node.kind === "output_nav") return "NAV";
+    if (node.kind === "output_styled") return "STYLED";
+    if (node.kind === "output_resource") return node.isDefault ? "DEFAULT" : "RES";
+    if (node.kind === "output_export") return "EXPORT";
+    return "";
+  }
+
+  function internalNodeAccent(node) {
+    if (node.kind === "syntax_error_anchor" || node.broken) return "#ef4444";
+    if (node.kind === "file_diag_anchor") return node.hasError ? "#ef4444" : "#f59e0b";
+    if (node.kind === "entrypoint" || node.kind === "output_export") return "#5eead4";
+    if (node.kind === "html_element" || node.kind === "output_nav") return "#2dd4bf";
+    if (node.kind === "style_block" || node.kind === "output_styled") return "#c084fc";
+    if (node.kind === "output_resource") return "#a3e635";
+    if (node.kind === "css_rule") return "#f472b6";
+    if (node.kind === "css_atrule") return "#38bdf8";
+    if (node.kind === "class") return "#a78bfa";
+    if (node.kind === "input_import" && node.status === "resolved") return node.webKind === "stylesheet" ? "#f472b6" : "#60a5fa";
+    if (node.kind === "dynamic_sink" || node.status === "dynamic") return "#fb7185";
+    if (node.kind === "unresolved_sink" || node.status === "unresolved") return "#f59e0b";
+    return null;
+  }
+
+  function renderFileInternalView(file, opts = {}) {
+    state.currentUnknownWires = [];
+    state.unknownRenderInfo = { total: 0, rendered: 0, capped: false };
+    syncWireModeUi();
+    syncWebPageControls({ active: false });
+    renderLanguageFilterBar();
+    state.virtualMap = null;
+    updateLocationBanner(file);
+    els.svg.innerHTML = "";
+    els.svg.appendChild(renderDefs());
+
+    if (!file.internal) {
+      els.emptyState.textContent = `Loading internal circuit for ${file.path}...`;
+      els.emptyState.classList.remove("hidden");
+      els.statusSummary.textContent = `${file.path} · loading details...`;
+      if (state.pendingFileDetailId !== file.id) {
+        state.pendingFileDetailId = file.id;
+        post({ type: "requestFileDetail", fileId: file.id });
+      }
+      return;
+    }
+    recordFileDetailInLru(file.id);
+    els.emptyState.classList.add("hidden");
+
+    const world = svgEl("g", { id: "circuit-world" });
+    const railsLayer = svgEl("g", { class: "rails-layer" });
+    const wiresLayer = svgEl("g", { class: "wires-layer" });
+    const danglingLayer = svgEl("g", { class: "dangling-wires-layer" });
+    const nodesLayer = svgEl("g", { class: "nodes-layer" });
+    world.appendChild(railsLayer);
+    world.appendChild(wiresLayer);
+    world.appendChild(nodesLayer);
+    world.appendChild(danglingLayer);
+    els.svg.appendChild(world);
+
+    const fileDiags = Array.isArray(file.diagnostics) ? file.diagnostics : [];
+    const fileUnknownCalls = Array.isArray(file.unknownCalls) ? file.unknownCalls : [];
+    const internal = file.internal || { inputs: [], components: [], outputs: [], edges: [] };
+    const inputs = (internal.inputs || []).filter((inp) => {
+      if (inp.broken) return state.filters.broken;
+      return state.filters[inp.status || "resolved"];
+    });
+    const allComponents = (internal.components || []).filter((comp) => {
+      if (comp.kind === "dynamic_sink") return state.filters.dynamic;
+      if (comp.kind === "unresolved_sink") return state.filters.unresolved;
+      return true;
+    });
+    const isHtml = file.language === "html";
+    const isCss = file.language === "css";
+    const isWeb = isHtml || isCss;
+    const webPageSize = isWeb ? (file.webMeta?.pageSize || (isHtml ? 36 : 48)) : 0;
+    const totalAllComponents = allComponents.length;
+    const webParseCapped = Boolean(file.webMeta?.elementsCapped || file.webMeta?.rulesCapped);
+
+    let components = allComponents;
+    let pageIdx = 0;
+    let totalPages = 1;
+    let pageStart = 0;
+    let pageEnd = totalAllComponents;
+
+    if (isWeb && webPageSize > 0 && totalAllComponents > webPageSize) {
+      totalPages = Math.ceil(totalAllComponents / webPageSize);
+
+      // Auto-page to pending target from Search / Diagnostics / Walkthrough
+      let focusTargetId = null;
+      if (state.pendingFocusCallable && state.pendingFocusCallable.fileId === file.id) {
+        focusTargetId = state.pendingFocusCallable.callableId;
+      } else if (state.pendingFocusNodeId) {
+        focusTargetId = state.pendingFocusNodeId;
+      } else if (state.pendingFocusDiagId) {
+        const dObj = fileDiags.find((d) => d.id === state.pendingFocusDiagId);
+        if (dObj && dObj.origin) focusTargetId = dObj.origin.chipId || dObj.origin.id || null;
+      }
+      if (focusTargetId) {
+        let targetIdx = allComponents.findIndex((c) => c.id === focusTargetId);
+        if (targetIdx === -1) {
+          const cbObj = (file.callables || []).find((c) => c.id === focusTargetId);
+          if (cbObj && cbObj.parentId) {
+            targetIdx = allComponents.findIndex((c) => c.id === cbObj.parentId);
+          }
+        }
+        if (targetIdx >= 0) {
+          state.webFilePage.set(file.id, Math.floor(targetIdx / webPageSize));
+        }
+      }
+
+      pageIdx = Math.max(0, Math.min(state.webFilePage.get(file.id) || 0, totalPages - 1));
+      state.webFilePage.set(file.id, pageIdx);
+      pageStart = pageIdx * webPageSize;
+      pageEnd = Math.min(totalAllComponents, pageStart + webPageSize);
+      components = allComponents.slice(pageStart, pageEnd);
+      syncWebPageControls({
+        active: true,
+        fileId: file.id,
+        pageIdx,
+        totalPages,
+        startNum: pageStart + 1,
+        endNum: pageEnd,
+        total: totalAllComponents,
+        parseCapped: webParseCapped,
+      });
+    } else {
+      syncWebPageControls({ active: false });
+    }
+
+    const compIdSet = new Set(components.map((c) => c.id));
+    const errAnchorId = `erranchor:${file.id}`;
+    const needsUnknownAnchor =
+      state.wireMode === "detailed" &&
+      state.filters.unknownCall !== false &&
+      fileUnknownCalls.some((uc) => !uc.ownerId || !compIdSet.has(uc.ownerId));
+    if (
+      file.parseError ||
+      (components.length === 0 && (fileDiags.length > 0 || needsUnknownAnchor)) ||
+      fileDiags.some((d) => !d.origin || !d.origin.chipId || !compIdSet.has(d.origin.chipId)) ||
+      needsUnknownAnchor
+    ) {
+      const hasFileErr = Boolean(file.parseError || fileDiags.some((d) => d.severity !== "warning"));
+      components.push({
+        id: errAnchorId,
+        kind: file.parseError ? "syntax_error_anchor" : "file_diag_anchor",
+        hasError: hasFileErr,
+        name: file.name,
+        line: file.parseError ? file.parseError.line : 1,
+        endLine: file.parseError ? file.parseError.line : 1,
+        signature: file.parseError ? `Syntax error at line ${file.parseError.line}` : `${fileDiags.length} file-level issue(s)`,
+        docstring: file.parseError ? file.parseError.message : "Module-level or in-progress lines without a matched component chip",
+      });
+    }
+    const outputs = internal.outputs || [];
+
+    const padX = 56;
+    const chipGapX = 44;
+    const inputW = 224;
+    const inputH = 68;
+    const compW = 244;
+    const compH = 84;
+    const outputW = 224;
+    const outputH = 64;
+
+    const maxColsPerRow = 3;
+    const ioCols = els.viewport.clientWidth < 950 ? 3 : 4;
+    const rowWidth = (count, width) => {
+      const cols = Math.max(1, Math.min(count, ioCols));
+      return cols * width + (cols - 1) * chipGapX;
+    };
+    const inputRowW = rowWidth(inputs.length, inputW);
+    const compCols = Math.min(maxColsPerRow, Math.max(1, components.length));
+    const compRowW = compCols * compW + Math.max(0, compCols - 1) * chipGapX;
+    const outputRowW = rowWidth(outputs.length, outputW);
+
+    const boardW = Math.max(860, padX * 2 + Math.max(inputRowW, compRowW, outputRowW));
+    const positions = new Map();
+
+    // 1. TOP RAIL: Inputs
+    const topRailY = 24;
+    const ioGap = 52;
+    const extraRows = (items, height) => Math.max(0, Math.ceil(items.length / ioCols) - 1) * (height + ioGap);
+    function placeIO(items, width, height, y) {
+      items.forEach((item, i) => {
+        const row = Math.floor(i / ioCols);
+        const rowW = rowWidth(items.length - row * ioCols, width);
+        positions.set(item.id, {
+          x: (boardW - rowW) / 2 + (i % ioCols) * (width + chipGapX),
+          y: y + 38 + row * (height + ioGap), w: width, h: height,
+        });
+      });
+    }
+    const topTitle = isHtml ? `1 · STYLESHEETS & REFS (${inputs.length})` : isCss ? `1 · @IMPORTS (${inputs.length})` : `1 · INPUTS (${inputs.length})`;
+    const topSub = isHtml ? "Linked CSS stylesheets & external refs" : isCss ? "Imported CSS stylesheets" : "Imports from project files & libraries";
+    const topEmpty = isHtml ? "No stylesheet or external refs matching filters." : isCss ? "No @import rules matching filters." : "No imports matching active filters.";
+
+    const topRailH = 124 + extraRows(inputs, inputH);
+    railsLayer.appendChild(svgEl("rect", { x: 20, y: topRailY, width: boardW - 40, height: topRailH, class: "rail-band" }));
+    railsLayer.appendChild(svgEl("text", { x: 36, y: topRailY + 21, class: "rail-label" }, topTitle));
+    railsLayer.appendChild(svgEl("text", { x: isHtml ? 228 : isCss ? 168 : 148, y: topRailY + 21, class: "rail-sublabel" }, topSub));
+
+    if (inputs.length === 0) {
+      railsLayer.appendChild(svgEl("text", { x: 36, y: topRailY + 74, class: "chip-subtitle" }, topEmpty));
+    } else {
+      placeIO(inputs, inputW, inputH, topRailY);
+    }
+
+    // 2. MIDDLE CORE: Components
+    const midRailY = topRailY + topRailH + 72;
+    const compRows = Math.max(1, Math.ceil(components.length / maxColsPerRow));
+    const compRowGapY = 64;
+    const midRailH = 56 + compRows * compH + Math.max(0, compRows - 1) * compRowGapY;
+    const midCountLabel =
+      totalPages > 1
+        ? `${pageStart + 1}–${pageEnd} of ${totalAllComponents}`
+        : `${components.length}`;
+    const midTitle = isHtml
+      ? `2 · STRUCTURE & STYLES (${midCountLabel})`
+      : isCss
+      ? `2 · RULES & AT-RULES (${midCountLabel})`
+      : `2 · DEFINITIONS (${components.length})`;
+    const midSubBase = isHtml
+      ? "HTML elements & embedded <style> blocks"
+      : isCss
+      ? "CSS selectors & conditional at-rules"
+      : "Classes, functions, and module state";
+    const midSub = webParseCapped ? `${midSubBase} (hard parse cap reached)` : midSubBase;
+    railsLayer.appendChild(svgEl("rect", { x: 20, y: midRailY, width: boardW - 40, height: midRailH, class: "rail-band" }));
+    railsLayer.appendChild(svgEl("text", { x: 36, y: midRailY + 21, class: "rail-label" }, midTitle));
+    railsLayer.appendChild(svgEl("text", { x: isHtml || isCss ? 240 : 184, y: midRailY + 21, class: "rail-sublabel" }, midSub));
+
+    if (components.length === 0) {
+      railsLayer.appendChild(
+        svgEl(
+          "text",
+          { x: 36, y: midRailY + 74, class: "chip-subtitle" },
+          file.parseError
+            ? `Syntax error at line ${file.parseError.line}: ${file.parseError.message}`
+            : isHtml
+            ? "No HTML elements parsed."
+            : isCss
+            ? "No CSS rules or conditional at-rules parsed."
+            : "No classes or functions defined."
+        )
+      );
+    } else {
+      for (let r = 0; r < compRows; r++) {
+        const rowItems = components.slice(r * maxColsPerRow, (r + 1) * maxColsPerRow);
+        const totalRowW = rowItems.length * compW + (rowItems.length - 1) * chipGapX;
+        const startX = (boardW - totalRowW) / 2;
+        const rowY = midRailY + 38 + r * (compH + compRowGapY);
+        rowItems.forEach((comp, idx) => {
+          positions.set(comp.id, {
+            x: startX + idx * (compW + chipGapX),
+            y: rowY,
+            w: compW,
+            h: compH,
+          });
+        });
+      }
+    }
+
+    // 3. BOTTOM RAIL: Outputs
+    const botRailY = midRailY + midRailH + 72;
+    const botRailH = 118 + extraRows(outputs, outputH);
+    const botTitle = isHtml ? `3 · NAVIGATION (${outputs.length})` : isCss ? `3 · STYLED PAGES (${outputs.length})` : `3 · EXPORTS (${outputs.length})`;
+    const botSub = isHtml ? "Local HTML navigation targets" : isCss ? "Linked HTML documents styled by this file" : "Public names defined in this module";
+    const botEmpty = isHtml ? "No local HTML navigation targets detected." : isCss ? "Not linked by any scanned HTML document." : "No cross-file exports detected.";
+    railsLayer.appendChild(svgEl("rect", { x: 20, y: botRailY, width: boardW - 40, height: botRailH, class: "rail-band" }));
+    railsLayer.appendChild(svgEl("text", { x: 36, y: botRailY + 21, class: "rail-label" }, botTitle));
+    railsLayer.appendChild(svgEl("text", { x: isHtml || isCss ? 190 : 156, y: botRailY + 21, class: "rail-sublabel" }, botSub));
+
+    if (outputs.length === 0) {
+      railsLayer.appendChild(svgEl("text", { x: 36, y: botRailY + 72, class: "chip-subtitle" }, botEmpty));
+    } else {
+      placeIO(outputs, outputW, outputH, botRailY);
+    }
+
+    const baseBounds = { minX: 0, minY: 0, width: boardW, height: botRailY + botRailH + 36 };
+    state.contentBounds = baseBounds;
+    state.currentPositions = positions;
+
+    const visibleEdges = (internal.edges || []).filter(
+      (e) => edgeVisible(e) && positions.has(e.source) && positions.has(e.target)
+    );
+    state.currentVisibleEdges = visibleEdges;
+
+    for (const [edge, geom] of routeEdges(visibleEdges, positions, true)) {
+      const edgeId = `${edge.source}->${edge.target}:${edge.label}`;
+      appendWireElements(wiresLayer, edge, edgeId, geom, () => inspectInternalEdge(file, edge));
+    }
+
+    const diagAnchorSeverity = new Map();
+    const resolveFileDiagAnchor = (d) => {
+      const cid = d.origin && d.origin.chipId;
+      if (cid && positions.has(cid)) return cid;
+      if (positions.has(errAnchorId)) return errAnchorId;
+      const fallbackEntry = `entry:${file.id}:__module__`;
+      if (positions.has(fallbackEntry)) return fallbackEntry;
+      return positions.keys().next().value || null;
+    };
+    for (const d of fileDiags) {
+      const aid = resolveFileDiagAnchor(d);
+      if (aid) {
+        const prev = diagAnchorSeverity.get(aid);
+        if (prev !== "error") {
+          diagAnchorSeverity.set(aid, d.severity === "warning" ? "warning" : "error");
+        }
+      }
+    }
+
+    const nodeLookup = new Map();
+
+    function drawInternalChip(node, subtitle, metaLine, pinMode) {
+      const pos = positions.get(node.id);
+      if (!pos) return;
+      nodeLookup.set(node.id, node);
+      const statusClass = node.status ? ` status-${node.status}` : "";
+      const anchorSev = diagAnchorSeverity.get(node.id);
+      const diagCls = anchorSev ? ` has-diagnostic has-${anchorSev}-diag` : "";
+      const isSimple = state.wireMode !== "detailed";
+      const srcColor = getSourceColor(node.id);
+      const problemOverride =
+        anchorSev === "error" ? PROBLEM_ERROR_COLOR : anchorSev === "warning" ? PROBLEM_WARNING_COLOR : null;
+      const accent = problemOverride || (isSimple ? srcColor : internalNodeAccent(node));
+      const tag = internalNodeTag(node);
+      const lineBadge = node.line ? `L${node.line}` : "";
+      const rightLabel = tag && lineBadge && pos.h >= 80 ? `${tag} · ${lineBadge}` : tag || lineBadge;
+      const titleX = isSimple ? 21 : 13;
+      const titleLimit = Math.floor((pos.w - (titleX + 17) - rightLabel.length * 6.5) / 9);
+
+      const g = createCardBaseSvg({
+        x: pos.x,
+        y: pos.y,
+        w: pos.w,
+        h: pos.h,
+        groupClass: state.selectedId === node.id ? "selected" : "",
+        groupAttrs: {
+          "data-node-id": node.id,
+          ...(isSimple ? { "data-source-color": problemOverride || srcColor } : {}),
+        },
+        bodyClass: `kind-${node.kind}${statusClass}${diagCls}`,
+        accent,
+        pinMode,
+        tooltip: `${node.name}${node.line ? ` (L${node.line})` : ""}${node.docstring ? " — " + node.docstring : ""}`,
+        sourceDotColor: isSimple ? (problemOverride || srcColor) : null,
+        title: node.name,
+        titleX,
+        titleY: 21,
+        titleMax: Math.max(8, titleLimit),
+        badge: rightLabel ? { text: rightLabel, color: accent || "#8b98ab" } : null,
+        subtitle,
+        subtitleY: 40,
+        subtitleMax: 25,
+        meta: metaLine,
+        metaY: pos.h >= 72 ? 62 : 54,
+        metaMax: pos.h >= 72 ? 27 : 30,
+      });
+
+      g.addEventListener("mouseenter", () => highlightNeighborhood(node.id, visibleEdges, true));
+      g.addEventListener("mouseleave", clearHighlight);
+      g.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        state.selectedId = node.id;
+        inspectInternalNode(file, node);
+        openInspector();
+        updateSelectionClasses();
+        scheduleEnsureNodeVisible(node.id);
+      });
+      g.addEventListener("dblclick", (ev) => {
+        ev.stopPropagation();
+        cancelEnsureNodeVisible();
+        if ((node.kind === "input_import" || node.kind === "output_nav" || node.kind === "output_styled" || node.kind === "output_resource") && node.targetFile) {
+          animatedZoomToFile(node.targetFile, ev.clientX, ev.clientY);
+        } else {
+          post({ type: "openSource", filePath: file.path, line: node.line || 1, column: node.column || 1 });
+        }
+      });
+
+      nodesLayer.appendChild(g);
+    }
+
+    for (const inp of inputs) {
+      const origin =
+        inp.status === "resolved"
+          ? inp.targetFile
+          : inp.status === "external"
+          ? `${inp.webKind ? "external" : "stdlib"}: ${inp.module}`
+          : inp.status === "dynamic"
+          ? `dynamic: ${inp.module}`
+          : `unresolved: ${inp.module}`;
+      drawInternalChip(inp, origin, `Line ${inp.line || 1}`, "bottom");
+    }
+    for (const comp of components) {
+      let sub = plainKindName(comp.kind);
+      let meta = comp.docstring || comp.signature || "";
+      if (comp.kind === "class") {
+        sub = comp.bases && comp.bases.length ? `inherits ${comp.bases.join(", ")}` : `${(comp.methods || []).length} methods`;
+        meta = comp.docstring || (comp.methods || []).map((m) => `${m.name}()`).slice(0, 3).join(", ");
+      } else if (comp.kind === "function") {
+        sub = `(${(comp.args || []).join(", ")})`;
+        meta = comp.docstring || (comp.returns ? `returns ${comp.returns}` : "");
+      } else if (comp.kind === "html_element") {
+        sub = comp.webDetails?.classes?.length ? `.${comp.webDetails.classes.slice(0, 3).join(".")}` : comp.webDetails?.idAttr ? `#${comp.webDetails.idAttr}` : `<${comp.webDetails?.tag || "el"}>`;
+        meta = comp.docstring || "";
+      } else if (comp.kind === "css_rule") {
+        sub = comp.docstring || "CSS rule";
+        meta = (comp.webDetails?.declarations || []).slice(0, 2).map((d) => `${d.prop}: ${d.value}`).join("; ") || comp.signature || "";
+      }
+      drawInternalChip(comp, sub, meta, "both");
+    }
+    for (const out of outputs) {
+      const sub =
+        out.kind === "output_styled"
+          ? out.detail || out.targetFile || "styled"
+          : out.kind === "output_nav"
+          ? out.targetFile || out.label || "navigation"
+          : out.kind === "output_resource"
+          ? out.targetFile || out.label || "resource"
+          : out.consumers && out.consumers.length
+          ? `used by ${out.consumers.length} file${out.consumers.length === 1 ? "" : "s"}`
+          : out.symbolKind || "export";
+      const outMeta = out.kind === "output_resource" && out.isDefault ? `Default · L${out.line || 1}` : `Line ${out.line || 1}`;
+      drawInternalChip(out, sub, outMeta, "top");
+    }
+
+    const fileDanglingSpecs = buildDanglingWireSpecs(fileDiags, resolveFileDiagAnchor, `file:${file.id}`);
+    const resolveFileUnknownAnchor = (uc) => {
+      if (uc.ownerId && positions.has(uc.ownerId)) return uc.ownerId;
+      const fallbackEntry = `entry:${file.id}:__module__`;
+      if (positions.has(fallbackEntry)) return fallbackEntry;
+      if (positions.has(errAnchorId)) return errAnchorId;
+      return positions.keys().next().value || null;
+    };
+    const fileUnknownInfo = buildUnknownCallWireSpecs(fileUnknownCalls, resolveFileUnknownAnchor, `file:${file.id}`);
+    state.contentBounds = renderCombinedDanglingWires(
+      danglingLayer,
+      fileDanglingSpecs,
+      fileUnknownInfo,
+      positions,
+      state.contentBounds,
+      true
+    );
+
+    renderMinimap();
+    if (opts.preserveTransform) {
+      applyViewportTransform();
+    } else {
+      fitToViewport();
+    }
+    const fErrCount = fileDiags.filter((d) => d.severity !== "warning").length;
+    const fWarnCount = fileDiags.length - fErrCount;
+    const fDiagParts = [];
+    if (fErrCount > 0) fDiagParts.push(`${fErrCount} err`);
+    if (fWarnCount > 0) fDiagParts.push(`${fWarnCount} warn`);
+    const errNote = file.parseError
+      ? ` · parse error L${file.parseError.line}`
+      : fDiagParts.length > 0
+      ? ` · ${fDiagParts.join(" · ")}`
+      : "";
+    const ukFileInfo = state.unknownRenderInfo || { total: 0, rendered: 0, capped: false };
+    const ukFileNote =
+      state.wireMode === "detailed" && ukFileInfo.total > 0
+        ? ukFileInfo.capped
+          ? ` · ${ukFileInfo.rendered}/${ukFileInfo.total} unknown (?) capped`
+          : ` · ${ukFileInfo.total} unknown (?)`
+        : "";
+    const webPageNote = totalPages > 1 ? ` (showing ${pageStart + 1}–${pageEnd} of ${totalAllComponents})` : "";
+    const webCapNote = webParseCapped ? " · parse cap" : "";
+    els.statusSummary.textContent = `${file.path}${errNote}${ukFileNote}${webCapNote} · ${inputs.length} in · ${components.length} def${webPageNote} · ${outputs.length} out · ${visibleEdges.length} wires`;
+    els.statusSummary.classList.toggle("has-warning", Boolean(file.parseError || fileDiags.length > 0));
+
+    if (state.pendingFocusDiagId) {
+      const focusDiagId = state.pendingFocusDiagId;
+      state.pendingFocusDiagId = null;
+      const targetWire = (state.currentDanglingWires || []).find((w) =>
+        w.spec.diagnostics.some((d) => d.id === focusDiagId)
+      );
+      const targetDiag = fileDiags.find((d) => d.id === focusDiagId);
+      if (targetWire && targetDiag) {
+        state.selectedId = targetWire.spec.id;
+        state.activeDiagId = targetDiag.id;
+        state.activeWireGroupDiags = targetWire.spec.diagnostics;
+        inspectDiagnostics(targetWire.spec.diagnostics, targetDiag.id);
+        openInspector();
+        updateSelectionClasses();
+        updateIssuesNav();
+        if (positions.has(targetWire.spec.anchorId)) {
+          centerOnNode(targetWire.spec.anchorId, 0.95);
+        }
+      }
+    } else if (state.pendingFocusCallable && state.pendingFocusCallable.fileId === file.id) {
+      const targetMeta = state.pendingFocusCallable;
+      state.pendingFocusCallable = null;
+      state.pendingFocusNodeId = null;
+      const callable = (file.callables || []).find((c) => c.id === targetMeta.callableId);
+      if (callable) {
+        const focusNodeId = nodeLookup.has(callable.id)
+          ? callable.id
+          : callable.parentId && nodeLookup.has(callable.parentId)
+          ? callable.parentId
+          : callable.id;
+        state.selectedId = focusNodeId;
+        inspectCallable(file, callable);
+        openInspector();
+        updateSelectionClasses();
+        if (positions.has(focusNodeId)) {
+          centerOnNode(focusNodeId, 0.95);
+        }
+      }
+    } else if (state.pendingFocusNodeId && nodeLookup.has(state.pendingFocusNodeId)) {
+      const targetId = state.pendingFocusNodeId;
+      state.pendingFocusNodeId = null;
+      if (!state.activeTrace) {
+        state.selectedId = targetId;
+        inspectInternalNode(file, nodeLookup.get(targetId));
+        openInspector();
+        updateSelectionClasses();
+      }
+      centerOnNode(targetId, 0.95);
+    }
+
+    if (state.activeTrace) {
+      applyTraceHighlight();
+    }
+  }
+
+  function syncLevelButtons(level) {
+    if (!els.levelSwitch) return;
+    const clean = dfApi.normalizeLevel(level);
+    els.levelSwitch.querySelectorAll(".level-btn").forEach((btn) => {
+      const active = btn.dataset.level === clean;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+      btn.setAttribute("tabindex", active ? "0" : "-1");
+    });
+  }
+
+  function refreshCurrentContextForLevel() {
+    if (state.activeTrace && state.inspectorOpen) {
+      renderValueTraceInspector();
+      return;
+    }
+    if (!state.inspectorOpen || !state.lastSelectionContext || !state.graph) {
+      return;
+    }
+    const ctx = state.lastSelectionContext;
+    if (ctx.type === "unknownCall") {
+      inspectUnknownCalls(ctx.calls || state.activeUnknownGroupCalls || [], state.activeUnknownCallId || ctx.callId);
+      return;
+    }
+    if (ctx.type === "diagnostic") {
+      if (ctx.mode === "all") {
+        renderAllIssuesInspector();
+      } else {
+        inspectDiagnostics(ctx.diags || state.activeWireGroupDiags || [], state.activeDiagId || ctx.diagId);
+      }
+      return;
+    }
+    if (ctx.type === "file") {
+      const file = (state.graph.files || []).find((f) => f.id === ctx.fileId);
+      if (file) inspectFileNode(file, fileRoleInfo(file, state.graph.workspaceEdges || []));
+    } else if (ctx.type === "node") {
+      const file = (state.graph.files || []).find((f) => f.id === ctx.fileId);
+      if (file) {
+        const allNodes = [
+          ...(file.internal?.inputs || []),
+          ...(file.internal?.components || []),
+          ...(file.internal?.outputs || []),
+        ];
+        const target = allNodes.find((n) => n.id === ctx.nodeId);
+        if (target) inspectInternalNode(file, target);
+      }
+    } else if (ctx.type === "callable") {
+      const file = (state.graph.files || []).find((f) => f.id === ctx.fileId);
+      const callable = file && (file.callables || []).find((c) => c.id === ctx.callableId);
+      if (file && callable) inspectCallable(file, callable);
+    }
+  }
+
+  function setExperienceLevel(nextLevel, opts = {}) {
+    const clean = dfApi.normalizeLevel(nextLevel);
+    state.experienceLevel = clean;
+    syncLevelButtons(clean);
+    persistUiState();
+    if (state.walkthroughMode === "quick") {
+      state.walkthroughFull = null;
+    }
+    refreshCurrentContextForLevel();
+
+    if (!opts.skipPost) {
+      post({
+        type: "setExperienceLevel",
+        level: clean,
+        walkthroughMode: state.walkthroughMode,
+        callableTarget: state.activeFunctionWalkthrough
+          ? {
+              fileId: state.activeFunctionWalkthrough.fileId,
+              callableId: state.activeFunctionWalkthrough.callableId,
+            }
+          : null,
+      });
+    }
+  }
+
+  function requestFunctionTour(fileId, callableId, zoomToFile = false) {
+    if (!fileId || !callableId) return;
+    post({
+      type: "requestFunctionWalkthrough",
+      fileId,
+      callableId,
+      zoomToFile,
+    });
+  }
+
+  function requestFileTour(fileId) {
+    if (!fileId) return;
+    if (state.navigation.view === "file" && state.navigation.activeFileId === fileId) {
+      state.activeFunctionWalkthrough = null;
+      post({ type: "clearFunctionWalkthrough" });
+      openWalkthrough(0);
+      return;
+    }
+    state.pendingTourStart = true;
+    animatedZoomToFile(fileId, undefined, undefined, true);
+  }
+
+  /**
+   * Layer-aware Guided Walkthrough controls (Workspace Map, Inside File, and Targeted Function/Method).
+   */
+  function getCurrentLayerKey() {
+    if (state.activeFunctionWalkthrough && state.activeFunctionWalkthrough.callableId) {
+      return `fn:${state.activeFunctionWalkthrough.callableId}`;
+    }
+    return state.navigation.view === "file" && state.navigation.activeFileId
+      ? `file:${state.navigation.activeFileId}`
+      : "workspace";
+  }
+
+  function getActiveWalkthroughSteps() {
+    if (state.activeFunctionWalkthrough && Array.isArray(state.activeFunctionWalkthrough.steps)) {
+      return state.activeFunctionWalkthrough.steps;
+    }
+    if (state.navigation.view === "file" && state.navigation.activeFileId) {
+      return state.activeFileWalkthrough || [];
+    }
+    if (state.walkthroughMode === "full" && Array.isArray(state.walkthroughFull)) {
+      return state.walkthroughFull;
+    }
+    return state.walkthrough || [];
+  }
+
+  function syncWalkthroughTabVisibility() {
+    const isHierarchy = state.activeTab === "hierarchy";
+    if (els.btnWalkthrough) {
+      els.btnWalkthrough.classList.toggle("hidden", isHierarchy);
+      els.btnWalkthrough.hidden = isHierarchy;
+      els.btnWalkthrough.setAttribute("aria-hidden", isHierarchy ? "true" : "false");
+    }
+    if (els.walkthroughCard) {
+      const showOverlay = !isHierarchy && state.walkthroughActive;
+      els.walkthroughCard.classList.toggle("hidden", !showOverlay);
+      els.walkthroughCard.hidden = !showOverlay;
+      els.walkthroughCard.setAttribute("aria-hidden", showOverlay ? "false" : "true");
+    }
+  }
+
+  function openWalkthrough(startIndex = 0) {
+    const steps = getActiveWalkthroughSteps();
+    if (!steps || steps.length === 0) return;
+    state.walkthroughActive = true;
+    state.lastWalkthroughLayerKey = getCurrentLayerKey();
+    state.walkthroughIndex = Math.max(0, Math.min(startIndex, steps.length - 1));
+    if (els.btnWalkthrough) els.btnWalkthrough.classList.add("active");
+    syncWalkthroughTabVisibility();
+    renderWalkthroughStep();
+  }
+
+  function closeWalkthrough() {
+    state.walkthroughActive = false;
+    state.activeFunctionWalkthrough = null;
+    post({ type: "clearFunctionWalkthrough" });
+    if (els.btnWalkthrough) els.btnWalkthrough.classList.remove("active");
+    syncWalkthroughTabVisibility();
+    els.svg.querySelectorAll(".walkthrough-focus").forEach((el) => el.classList.remove("walkthrough-focus"));
+    clearHighlight();
+  }
+
+  function highlightFocusIds(focusIds) {
+    const focusSet = new Set(focusIds);
+    const connectedNodes = new Set(focusIds);
+    const connectedEdges = new Set();
+
+    for (const e of state.currentVisibleEdges || []) {
+      if (focusSet.has(e.source) || focusSet.has(e.target)) {
+        connectedNodes.add(e.source);
+        connectedNodes.add(e.target);
+        connectedEdges.add(e.id || `${e.source}->${e.target}:${e.label}`);
+      }
+    }
+
+    els.svg.querySelectorAll(".chip-group").forEach((g) => {
+      const id = g.dataset.nodeId;
+      g.classList.toggle("dimmed", !connectedNodes.has(id));
+      g.classList.toggle("walkthrough-focus", focusSet.has(id));
+    });
+    els.svg.querySelectorAll(".wire-group").forEach((g) => {
+      const isConn = connectedEdges.has(g.dataset.edgeId);
+      g.classList.toggle("dimmed", !isConn);
+      g.classList.toggle("flow-boost", isConn);
+    });
+  }
+
+  function applyWalkthroughHighlight() {
+    if (!state.walkthroughActive) return;
+    const steps = getActiveWalkthroughSteps();
+    const step = steps[state.walkthroughIndex];
+    if (!step) return;
+
+    els.svg.querySelectorAll(".walkthrough-focus").forEach((el) => el.classList.remove("walkthrough-focus"));
+
+    const focusIds = Array.isArray(step.focusIds) && step.focusIds.length > 0
+      ? step.focusIds
+      : step.nodeId
+      ? [step.nodeId]
+      : step.layer === "workspace" && step.fileId
+      ? [step.fileId]
+      : [];
+
+    if (focusIds.length === 0) {
+      els.svg.querySelectorAll(".dimmed").forEach((el) => el.classList.remove("dimmed"));
+      els.svg.querySelectorAll(".wire-group").forEach((g) => g.classList.add("flow-boost"));
+      return;
+    }
+
+    highlightFocusIds(focusIds);
+  }
+
+  function renderWalkthroughStep() {
+    const steps = getActiveWalkthroughSteps();
+    if (!steps || steps.length === 0) {
+      closeWalkthrough();
+      return;
+    }
+    if (state.walkthroughIndex >= steps.length) {
+      state.walkthroughIndex = 0;
+    }
+    const step = steps[state.walkthroughIndex];
+    if (!step) return;
+
+    els.wtBadge.textContent = step.badge;
+    els.wtProgress.textContent = `Step ${step.stepNumber} of ${step.totalSteps}`;
+    if (els.btnWtMode) {
+      const inWs = state.navigation.view === "workspace" && step.layer === "workspace";
+      els.btnWtMode.classList.toggle("hidden", !inWs);
+      els.btnWtMode.classList.toggle("active", state.walkthroughMode === "full");
+      els.btnWtMode.textContent = state.walkthroughMode === "full" ? "Quick Path" : "Full Tour";
+    }
+    if (els.btnWtReturn) {
+      const inFn = step.layer === "function";
+      els.btnWtReturn.classList.toggle("hidden", !inFn);
+      els.btnWtReturn.textContent = state.navigation.view === "file" ? "← File Tour" : "← Project";
+    }
+    els.wtTitle.textContent = step.title;
+    els.wtSummary.textContent = step.summary;
+    els.wtDetails.innerHTML = (step.details || [])
+      .map((d, idx) => {
+        const actions = [];
+        if (d.filePath) {
+          actions.push(
+            `<button type="button" class="wt-link-btn" data-wt-open="${idx}">${escapeHtml(d.filePath)}:${d.line || 1}</button>`
+          );
+        }
+        if (d.traceNodeId) {
+          actions.push(
+            `<button type="button" class="wt-link-btn trace" data-wt-trace="${idx}">Trace ${escapeHtml(d.traceLabel || "value")}</button>`
+          );
+        }
+        const evidenceHtml = d.evidence
+          ? `<details class="wt-evidence"><summary>Code details</summary><code>${escapeHtml(d.evidence)}</code></details>`
+          : "";
+        const actionRow = actions.length > 0 ? `<div class="wt-detail-actions">${actions.join("")}</div>` : "";
+        return `<li><span class="wt-detail-label">${escapeHtml(d.label)}:</span>${escapeHtml(d.text)}${evidenceHtml}${actionRow}</li>`;
+      })
+      .join("");
+
+    els.wtDetails.querySelectorAll("[data-wt-open]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const item = (step.details || [])[Number(btn.dataset.wtOpen)];
+        if (item && item.filePath) {
+          post({ type: "openSource", filePath: item.filePath, line: item.line || 1 });
+        }
+      });
+    });
+
+    els.wtDetails.querySelectorAll("[data-wt-trace]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const item = (step.details || [])[Number(btn.dataset.wtTrace)];
+        if (item && item.traceNodeId) {
+          startValueTrace(item.traceNodeId, { pushHistory: true });
+        }
+      });
+    });
+    els.btnWtPrev.disabled = state.walkthroughIndex === 0;
+    els.btnWtNext.textContent = state.walkthroughIndex >= steps.length - 1 ? "Finish" : "Next →";
+
+    if (step.layer === "file" || step.layer === "function") {
+      els.btnWtInside.classList.toggle("hidden", !step.line);
+      els.btnWtInside.textContent = `Open Code (L${step.line || 1})`;
+    } else {
+      els.btnWtInside.classList.toggle("hidden", !step.fileId);
+      els.btnWtInside.textContent = "Look Inside File";
+    }
+
+    const primaryFocus = (step.focusIds && step.focusIds[0]) || step.nodeId || (step.layer === "workspace" ? step.fileId : null);
+    state.selectedId = primaryFocus;
+
+    if (step.layer === "workspace" && step.fileId) {
+      const file = (state.graph.files || []).find((f) => f.id === step.fileId);
+      if (file) inspectFileNode(file);
+      updateSelectionClasses();
+      applyWalkthroughHighlight();
+      centerOnNode(step.fileId, 0.9);
+    } else if (step.layer === "function" && step.fileId && step.callableId) {
+      const file = (state.graph.files || []).find((f) => f.id === step.fileId);
+      const callable = file && (file.callables || []).find((c) => c.id === step.callableId);
+      if (file && callable) {
+        inspectCallable(file, callable);
+      }
+      updateSelectionClasses();
+      applyWalkthroughHighlight();
+      if (primaryFocus && state.currentPositions.has(primaryFocus)) {
+        centerOnNode(primaryFocus, 0.92);
+      }
+    } else if (step.layer === "file" && primaryFocus) {
+      const file = (state.graph.files || []).find((f) => f.id === step.fileId);
+      if (file) {
+        const allNodes = [
+          ...(file.internal?.inputs || []),
+          ...(file.internal?.components || []),
+          ...(file.internal?.outputs || []),
+        ];
+        const targetNode = allNodes.find((n) => n.id === primaryFocus);
+        if (targetNode) inspectInternalNode(file, targetNode);
+      }
+      updateSelectionClasses();
+      applyWalkthroughHighlight();
+      if (step.focusIds && step.focusIds.length > 1) {
+        fitToViewport();
+      } else {
+        centerOnNode(primaryFocus, 0.92);
+      }
+    } else {
+      updateSelectionClasses();
+      applyWalkthroughHighlight();
+      fitToViewport();
+    }
+  }
+
+  /**
+   * Quick Search across all files, classes, functions, methods, nested functions, constants, and scoped values.
+   * Pre-indexed once per scan for fast lookup on large (>250 file) workspaces.
+   */
+  function callableKindTag(kind, isAsync) {
+    if (kind === "method") return isAsync ? "ASYNC METHOD" : "METHOD";
+    if (kind === "nested_function") return "NESTED";
+    if (kind === "class") return "CLASS";
+    if (kind === "html_document") return "PAGE";
+    if (kind === "css_stylesheet") return "CSS";
+    if (kind === "html_element") return "EL";
+    if (kind === "style_block") return "STYLE";
+    if (kind === "css_rule") return "RULE";
+    if (kind === "css_atrule") return "@RULE";
+    return isAsync ? "ASYNC" : "FUNCTION";
+  }
+
+  function rebuildSearchIndex() {
+    const items = [];
+    if (!state.graph) {
+      state.searchIndex = items;
+      return items;
+    }
+    for (const file of state.graph.files || []) {
+      const lang = file.language || "python";
+      items.push({
+        kind: "FILE",
+        language: lang,
+        name: file.name,
+        sub: file.path,
+        searchLower: `${file.name} ${file.path}`.toLowerCase(),
+        fileId: file.id,
+        nodeId: file.id,
+        tourable: true,
+      });
+      const indexedCallables = new Set();
+      const pushDefSearchItem = (c, isDef) => {
+        if (!c || indexedCallables.has(c.id) || (isDef && c.kind === "entrypoint")) return;
+        indexedCallables.add(c.id);
+        const name = c.qualname || c.name;
+        const sub = `${file.path} · L${c.line}`;
+        items.push({
+          kind: callableKindTag(c.kind, c.isAsync),
+          language: lang,
+          name,
+          sub,
+          searchLower: `${name} ${c.name} ${sub}`.toLowerCase(),
+          fileId: file.id,
+          nodeId: c.parentId || c.id,
+          callableId: c.kind === "class" ? null : c.id,
+          defId: c.id,
+          line: c.line,
+          tourable: c.kind !== "class",
+        });
+      };
+      for (const c of file.callables || []) pushDefSearchItem(c, false);
+      if (state.sharedIndex && state.sharedIndex.defsByFile.has(file.id)) {
+        for (const d of state.sharedIndex.defsByFile.get(file.id)) pushDefSearchItem(d, true);
+      }
+      for (const comp of file.internal?.components || []) {
+        if (comp.kind === "dynamic_sink" || comp.kind === "unresolved_sink" || comp.kind === "entrypoint") continue;
+        if (indexedCallables.has(comp.id)) continue;
+        const sub = `${file.path} · L${comp.line}`;
+        items.push({
+          kind: comp.kind.toUpperCase(),
+          language: lang,
+          name: comp.name,
+          sub,
+          searchLower: `${comp.name} ${sub}`.toLowerCase(),
+          fileId: file.id,
+          nodeId: comp.id,
+          defId: comp.id,
+          line: comp.line,
+          tourable: false,
+        });
+      }
+    }
+    if (state.dfIndex && Array.isArray(state.dfIndex.searchableValues)) {
+      for (const val of state.dfIndex.searchableValues) {
+        if (val.kind === "return") continue;
+        const sub = `${val.file} · ${val.scope} · L${val.line}`;
+        items.push({
+          kind: "VALUE",
+          language: "python",
+          name: val.symbol,
+          sub,
+          searchLower: `${val.symbol} ${sub}`.toLowerCase(),
+          fileId: val.file,
+          nodeId: val.scopeId || val.file,
+          dfNodeId: val.id,
+          tourable: false,
+        });
+      }
+    }
+    state.searchIndex = items;
+    return items;
+  }
+
+  function selectSearchItem(item) {
+    els.searchResults.classList.add("hidden");
+    els.searchInput.value = "";
+    if (state.activeTab === "hierarchy") {
+      if (item.kind === "VALUE" && item.dfNodeId) {
+        switchTab("circuit");
+        startValueTrace(item.dfNodeId, { pushHistory: true, focusLocation: true });
+        return;
+      }
+      navigateHierarchyToSearchItem(item);
+      return;
+    }
+    if (item.kind === "VALUE" && item.dfNodeId) {
+      startValueTrace(item.dfNodeId, { pushHistory: true, focusLocation: true });
+      return;
+    }
+    if (item.kind === "FILE") {
+      if (state.navigation.view !== "workspace") {
+        state.pendingFocusFileId = item.fileId;
+        animatedZoomOutToWorkspace();
+      } else {
+        state.selectedId = item.fileId;
+        const file = state.sharedIndex ? state.sharedIndex.fileById.get(item.fileId) : (state.graph.files || []).find((f) => f.id === item.fileId);
+        if (file) inspectFileNode(file);
+        openInspector();
+        updateSelectionClasses();
+        centerOnNode(item.fileId, 0.95);
+        if (state.virtualMap) syncVirtualizedMapDom();
+      }
+      return;
+    }
+    if (item.callableId) {
+      state.pendingFocusCallable = { fileId: item.fileId, callableId: item.callableId };
+    } else {
+      state.pendingFocusNodeId = item.nodeId;
+    }
+    if (state.navigation.view === "file" && state.navigation.activeFileId === item.fileId) {
+      renderCurrentView();
+    } else {
+      animatedZoomToFile(item.fileId);
+    }
+  }
+
+  function renderSearchResults(query) {
+    const q = (query || "").trim().toLowerCase();
+    if (!q) {
+      els.searchResults.classList.add("hidden");
+      els.searchResults.innerHTML = "";
+      return;
+    }
+
+    const mixed = isMixedWorkspace();
+    const index = Array.isArray(state.searchIndex) ? state.searchIndex : rebuildSearchIndex();
+    const matches = [];
+    for (let i = 0; i < index.length; i += 1) {
+      const item = index[i];
+      if (mixed && state.langFilter !== "all" && item.language && item.language !== state.langFilter) {
+        continue;
+      }
+      if (item.searchLower.includes(q)) {
+        matches.push(item);
+        if (matches.length >= 16) break;
+      }
+    }
+
+    if (matches.length === 0) {
+      els.searchResults.innerHTML = `<div class="search-item"><span class="muted">No matching files, symbols, or values.</span></div>`;
+      els.searchResults.classList.remove("hidden");
+      return;
+    }
+
+    els.searchResults.innerHTML = "";
+    for (const m of matches) {
+      const wrap = document.createElement("div");
+      wrap.className = "search-row-wrap";
+
+      const langBadge = mixed && m.language ? `<span class="search-kind-tag">${escapeHtml(langShortLabel(m.language, m.fileId))}</span>` : "";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "search-item";
+      btn.innerHTML = `
+        <span class="search-item-main">
+          <span class="search-item-name">${escapeHtml(m.name)}</span>
+          <span class="search-item-sub">${escapeHtml(m.sub)}</span>
+        </span>
+        <span style="display:inline-flex;gap:4px;align-items:center">${langBadge}<span class="search-kind-tag">${escapeHtml(m.kind)}</span></span>
+      `;
+      btn.addEventListener("click", () => selectSearchItem(m));
+      wrap.appendChild(btn);
+
+      if (m.tourable) {
+        const tourBtn = document.createElement("button");
+        tourBtn.type = "button";
+        tourBtn.className = "search-tour-btn";
+        tourBtn.title = `Walk through ${m.name}`;
+        tourBtn.textContent = "Tour";
+        tourBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          els.searchResults.classList.add("hidden");
+          els.searchInput.value = "";
+          if (m.kind === "FILE") {
+            requestFileTour(m.fileId);
+          } else if (m.callableId) {
+            requestFunctionTour(m.fileId, m.callableId, true);
+          }
+        });
+        wrap.appendChild(tourBtn);
+      }
+
+      els.searchResults.appendChild(wrap);
+    }
+    els.searchResults.classList.remove("hidden");
+  }
+
+  function updateSelectionClasses() {
+    els.svg.querySelectorAll(".chip-group").forEach((g) => {
+      g.classList.toggle("selected", g.dataset.nodeId === state.selectedId);
+    });
+    els.svg.querySelectorAll(".wire-group").forEach((g) => {
+      g.classList.toggle("selected", g.dataset.edgeId === state.selectedId);
+    });
+    els.svg.querySelectorAll(".dangling-wire-group").forEach((g) => {
+      const diagMatch =
+        state.activeDiagId &&
+        (g.dataset.diagIds || "").split(",").includes(state.activeDiagId);
+      g.classList.toggle("selected", g.dataset.wireId === state.selectedId || Boolean(diagMatch));
+    });
+    els.svg.querySelectorAll(".unknown-wire-group").forEach((g) => {
+      const ukMatch =
+        state.activeUnknownCallId &&
+        (g.dataset.unknownIds || "").split(",").includes(state.activeUnknownCallId);
+      g.classList.toggle("selected", g.dataset.wireId === state.selectedId || Boolean(ukMatch));
+    });
+    updateMinimapViewport();
+  }
+
+  function updateIssuesNav() {
+    if (!els.issuesNav) return;
+    const diags = state.diagnostics || [];
+    if (diags.length === 0) {
+      els.issuesNav.classList.add("hidden");
+      els.issuesNav.classList.remove("warnings-only");
+      if (els.issuesCount) els.issuesCount.textContent = "0 issues";
+      if (els.issuesCursor) els.issuesCursor.textContent = "0/0";
+      return;
+    }
+    const errCount = diags.filter((d) => d.severity !== "warning").length;
+    const warnCount = diags.length - errCount;
+    const warningsOnly = errCount === 0 && warnCount > 0;
+    els.issuesNav.classList.remove("hidden");
+    els.issuesNav.classList.toggle("warnings-only", warningsOnly);
+    if (els.issuesIcon) {
+      els.issuesIcon.textContent = warningsOnly ? "▲" : "✕";
+    }
+    if (els.issuesCount) {
+      if (errCount > 0 && warnCount > 0) {
+        els.issuesCount.textContent = `${diags.length} issues (${errCount}E ${warnCount}W)`;
+      } else if (errCount > 0) {
+        els.issuesCount.textContent = `${errCount} error${errCount === 1 ? "" : "s"}`;
+      } else {
+        els.issuesCount.textContent = `${warnCount} warning${warnCount === 1 ? "" : "s"}`;
+      }
+    }
+    const activeIdx = state.activeDiagId
+      ? diags.findIndex((d) => d.id === state.activeDiagId)
+      : -1;
+    if (els.issuesCursor) {
+      els.issuesCursor.textContent = `${activeIdx >= 0 ? activeIdx + 1 : 0}/${diags.length}`;
+    }
+  }
+
+  function findDanglingWireForDiag(diagId) {
+    return (state.currentDanglingWires || []).find((w) =>
+      w.spec.diagnostics.some((d) => d.id === diagId)
+    );
+  }
+
+  function jumpToIssueIndex(targetIdx) {
+    const diags = state.diagnostics || [];
+    if (diags.length === 0) return;
+    const len = diags.length;
+    const idx = ((targetIdx % len) + len) % len;
+    const diag = diags[idx];
+    state.activeDiagId = diag.id;
+
+    if (state.navigation.view === "file" && state.navigation.activeFileId !== diag.file) {
+      state.pendingFocusDiagId = diag.id;
+      updateIssuesNav();
+      animatedZoomToFile(diag.file);
+      return;
+    }
+
+    const wire = findDanglingWireForDiag(diag.id);
+    const wireDiags = wire ? wire.spec.diagnostics : [diag];
+    state.selectedId = wire ? wire.spec.id : null;
+    state.activeWireGroupDiags = wireDiags;
+    inspectDiagnostics(wireDiags, diag.id);
+    openInspector();
+    updateSelectionClasses();
+    updateIssuesNav();
+
+    const focusChipId = wire
+      ? wire.spec.anchorId
+      : state.navigation.view === "workspace"
+      ? diag.file
+      : diag.origin?.chipId || null;
+    if (focusChipId && state.currentPositions.has(focusChipId)) {
+      centerOnNode(focusChipId, 0.95);
+    }
+  }
+
+  function renderDiagListItemHtml(d, { idx = null, isActive = false, rowAttr = "", openPrefix = "diag", fullMessage = false } = {}) {
+    const sev = d.severity === "warning" ? "warning" : "error";
+    const sevLbl = sev === "warning" ? "Warning" : "Error";
+    const src = d.source || (d.originKind === "debugger" ? "Python Debugger" : "VS Code");
+    const col = d.column || 1;
+    const title = idx !== null ? `#${idx + 1} ${d.symbol || src}` : d.symbol || d.code || sevLbl;
+    const msgBlock = fullMessage
+      ? `<div class="diag-message-quote">${escapeHtml(d.message || "")}</div>`
+      : `<div class="muted" style="font-size:11px">${escapeHtml(truncate(d.message || "", 95))}</div>`;
+    return `
+      <li class="diag-list-item severity-${sev}${isActive ? " active" : ""}" ${rowAttr}>
+        <div class="diag-list-top">
+          <span class="diag-list-title">${escapeHtml(title)}</span>
+          <span style="display:inline-flex;gap:4px">
+            <span class="pill source-${d.originKind === "debugger" ? "debugger" : "editor"}">${escapeHtml(src)}</span>
+            <span class="pill ${sev}">${sevLbl}</span>
+          </span>
+        </div>
+        ${msgBlock}
+        <div class="diag-list-meta">
+          <span>${escapeHtml(d.file)}:${d.line}:${col}</span>
+          <button type="button" class="btn-mini accent" data-${openPrefix}-open-file="${escapeHtml(d.file)}" data-${openPrefix}-open-line="${d.line}" data-${openPrefix}-open-col="${col}">Open Code</button>
+        </div>
+      </li>
+    `;
+  }
+
+  function bindDiagOpenButtons(container, openPrefix = "diag") {
+    const fileAttr = `${openPrefix}OpenFile`;
+    const lineAttr = `${openPrefix}OpenLine`;
+    const colAttr = `${openPrefix}OpenCol`;
+    container.querySelectorAll(`[data-${openPrefix}-open-file]`).forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        post({
+          type: "openSource",
+          filePath: btn.dataset[fileAttr],
+          line: Number(btn.dataset[lineAttr]) || 1,
+          column: Number(btn.dataset[colAttr]) || 1,
+        });
+      });
+    });
+  }
+
+  function inspectUnknownCalls(calls, focusCallId = null) {
+    const list = Array.isArray(calls) && calls.length > 0 ? calls : [];
+    if (list.length === 0) {
+      closeInspector();
+      return;
+    }
+    state.activeTrace = null;
+    clearTraceHighlight();
+    const active = list.find((c) => c.id === focusCallId) || list[0];
+    state.activeUnknownCallId = active.id;
+    state.activeUnknownGroupCalls = list;
+    state.activeDiagId = null;
+    state.activeWireGroupDiags = null;
+    state.lastSelectionContext = { type: "unknownCall", callId: active.id, calls: list };
+
+    const lvl = state.experienceLevel;
+    const colNum = active.column || 1;
+    const locStr = `${active.file}:${active.line || 1}:${colNum}`;
+    const activeIdx = list.findIndex((c) => c.id === active.id);
+    els.inspectorTitle.textContent =
+      list.length > 1
+        ? `Unknown Call (${activeIdx + 1}/${list.length})`
+        : `Unknown Call: ${active.target || active.expression}`;
+    setOpenSourceButton(active.file, active.line || 1, colNum);
+
+    const catLabel = active.category === "dynamic" ? "Dynamic / Runtime Call" : "Unresolved Call Target";
+    const ownerLabel = active.ownerName ? `${active.ownerName}` : active.file;
+    const zoomFileBtn =
+      state.navigation.view === "workspace"
+        ? `<button id="btn-unknown-zoom-file" type="button" class="btn btn-primary btn-block" style="margin-bottom:10px">Look Inside ${escapeHtml(active.file)} &rarr;</button>`
+        : "";
+
+    const introText =
+      lvl === "beginner"
+        ? "CircuitLens found a call here whose target cannot be verified statically from source files alone (not a reported editor error)."
+        : active.reason || "Call target could not be resolved statically without guessing.";
+
+    const listSection =
+      list.length > 1
+        ? `<div class="detail-section">
+            <h3>Unknown Calls on this Block (${list.length})</h3>
+            <ul class="diag-list">
+              ${list
+                .map(
+                  (c, idx) => `
+                  <li class="diag-list-item${c.id === active.id ? " active" : ""}" data-select-unknown="${escapeHtml(c.id)}" tabindex="0" style="border-color:rgba(255,255,255,0.28)">
+                    <div class="diag-list-top">
+                      <span class="diag-list-title" style="color:#ffffff">#${idx + 1} ${escapeHtml(c.expression || c.target)}</span>
+                      <span class="pill unknown-call">?</span>
+                    </div>
+                    <div class="diag-list-meta">
+                      <span>${escapeHtml(c.file)}:${c.line || 1}:${c.column || 1}${c.ownerName ? ` · ${escapeHtml(c.ownerName)}` : ""}</span>
+                      <button type="button" class="btn-mini accent" data-uk-open-file="${escapeHtml(c.file)}" data-uk-open-line="${c.line || 1}" data-uk-open-col="${c.column || 1}">Open Code</button>
+                    </div>
+                  </li>`
+                )
+                .join("")}
+            </ul>
+          </div>`
+        : "";
+
+    els.inspectorBody.innerHTML = `
+      <div class="unknown-callout">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+          <span class="pill unknown-call">${escapeHtml(catLabel)}</span>
+          <span class="muted" style="font-size:11px">${escapeHtml(active.language === "cpp" ? "C++" : "Python")}</span>
+        </div>
+        <div>${escapeHtml(introText)}</div>
+        <div class="diag-message-quote">${escapeHtml(active.expression || active.target)}</div>
+      </div>
+      ${zoomFileBtn}
+      <div class="detail-section">
+        <h3>Call Site</h3>
+        <div class="detail-kv"><span>File</span><code>${escapeHtml(active.file)}</code></div>
+        <div class="detail-kv"><span>Line</span><span>${active.line || 1}${colNum > 1 ? ` (col ${colNum})` : ""}</span></div>
+        <div class="detail-kv"><span>Owning Block</span><code>${escapeHtml(ownerLabel)}</code></div>
+        <div class="detail-kv"><span>Location</span><code>${escapeHtml(locStr)}</code></div>
+        ${lvl === "expert" ? `<div class="detail-kv"><span>Reason</span><span>${escapeHtml(active.reason || "")}</span></div>` : ""}
+      </div>
+      ${listSection}
+    `;
+
+    document.getElementById("btn-unknown-zoom-file")?.addEventListener("click", () => {
+      animatedZoomToFile(active.file);
+    });
+    els.inspectorBody.querySelectorAll("[data-select-unknown]").forEach((row) => {
+      const sel = (ev) => {
+        if (ev.target && ev.target.closest("button")) return;
+        inspectUnknownCalls(list, row.dataset.selectUnknown);
+        updateSelectionClasses();
+      };
+      row.addEventListener("click", sel);
+      row.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          sel(ev);
+        }
+      });
+    });
+    els.inspectorBody.querySelectorAll("[data-uk-open-file]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        post({
+          type: "openSource",
+          filePath: btn.dataset.ukOpenFile,
+          line: Number(btn.dataset.ukOpenLine) || 1,
+          column: Number(btn.dataset.ukOpenCol) || 1,
+        });
+      });
+    });
+  }
+
+  function inspectDiagnostics(diags, focusDiagId = null) {
+    const list = Array.isArray(diags) && diags.length > 0 ? diags : state.diagnostics || [];
+    if (list.length === 0) {
+      closeInspector();
+      return;
+    }
+    state.activeTrace = null;
+    clearTraceHighlight();
+    const activeDiag = list.find((d) => d.id === focusDiagId) || list[0];
+    state.activeDiagId = activeDiag.id;
+    state.activeWireGroupDiags = list;
+    state.lastSelectionContext = { type: "diagnostic", mode: "wire", diagId: activeDiag.id, diags: list };
+
+    const lvl = state.experienceLevel;
+    const sev = activeDiag.severity === "warning" ? "warning" : "error";
+    const sevLabel = sev === "warning" ? "Warning" : "Error";
+    const originKind = activeDiag.originKind === "debugger" ? "debugger" : "editor";
+    const sourceLabel = activeDiag.source || (originKind === "debugger" ? "Python Debugger" : "VS Code");
+    const kindLabel = diagnosticKindLabel(activeDiag, lvl);
+    const colNum = activeDiag.column || 1;
+    const locStr = `${activeDiag.file}:${activeDiag.line || 1}:${colNum}`;
+    const rawMsg = activeDiag.message || activeDiag.cause || "";
+
+    els.inspectorTitle.textContent =
+      list.length > 1
+        ? `${activeDiag.symbol || sourceLabel} (${list.findIndex((d) => d.id === activeDiag.id) + 1}/${list.length})`
+        : `${kindLabel}: ${activeDiag.symbol || sourceLabel}`;
+    setOpenSourceButton(activeDiag.file, activeDiag.line || 1, colNum);
+
+    const hasEnclosingChip = Boolean(activeDiag.origin && activeDiag.origin.chipId);
+    const originText = activeDiag.origin
+      ? hasEnclosingChip
+        ? `${activeDiag.origin.type}: ${activeDiag.origin.name}${activeDiag.origin.line ? ` (L${activeDiag.origin.line})` : ""}`
+        : `File anchor (${activeDiag.file}:${activeDiag.line || 1})`
+      : activeDiag.file;
+
+    const beginnerIntro =
+      originKind === "debugger"
+        ? "Python paused here because an exception was raised while debugging:"
+        : sev === "warning"
+        ? `${sourceLabel} flagged a warning at line ${activeDiag.line || 1}:`
+        : `${sourceLabel} reported an error at line ${activeDiag.line || 1}:`;
+
+    let bodyCalloutHtml = "";
+    let extraHtml = "";
+    if (lvl === "beginner") {
+      bodyCalloutHtml = `
+        <div class="diag-callout severity-${sev}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+            <span style="display:inline-flex;gap:5px;align-items:center">
+              <span class="pill ${sev}">${sevLabel}</span>
+              <span class="pill source-${originKind}">${escapeHtml(sourceLabel)}</span>
+            </span>
+            <span class="muted" style="font-size:11px">${escapeHtml(kindLabel)}</span>
+          </div>
+          <div>${escapeHtml(beginnerIntro)}</div>
+          <div class="diag-message-quote">${escapeHtml(rawMsg)}</div>
+        </div>
+        <div class="diag-next-check">
+          Use <strong>Open Code</strong> above to jump to line ${activeDiag.line || 1}, column ${colNum} in <code>${escapeHtml(activeDiag.file)}</code>.
+        </div>
+      `;
+      extraHtml = `
+        <details class="wt-evidence">
+          <summary>Code details</summary>
+          <code>${escapeHtml(locStr)}${activeDiag.code ? ` &middot; code: ${escapeHtml(activeDiag.code)}` : ""}</code>
+          <span class="wt-evidence-text">Enclosing: ${escapeHtml(originText)}</span>
+          ${activeDiag.frameName ? `<span class="wt-evidence-text">Frame: ${escapeHtml(activeDiag.frameName)}</span>` : ""}
+        </details>
+      `;
+    } else if (lvl === "developer") {
+      bodyCalloutHtml = `
+        <div class="diag-callout severity-${sev}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+            <span style="display:inline-flex;gap:5px;align-items:center">
+              <span class="pill ${sev}">${sevLabel}</span>
+              <span class="pill source-${originKind}">${escapeHtml(sourceLabel)}</span>
+            </span>
+            ${activeDiag.code ? `<code>${escapeHtml(activeDiag.code)}</code>` : `<span class="muted" style="font-size:11px">${escapeHtml(kindLabel)}</span>`}
+          </div>
+          <div class="diag-message-quote">${escapeHtml(rawMsg)}</div>
+        </div>
+      `;
+      extraHtml = `
+        <div class="detail-section">
+          <h3>Location &amp; Context</h3>
+          <div class="detail-kv"><span>Location</span><code>${escapeHtml(locStr)}</code></div>
+          <div class="detail-kv"><span>Source</span><code>${escapeHtml(sourceLabel)} (${originKind})</code></div>
+          ${activeDiag.code ? `<div class="detail-kv"><span>Code</span><code>${escapeHtml(activeDiag.code)}</code></div>` : ""}
+          <div class="detail-kv"><span>Enclosing</span><code>${escapeHtml(originText)}</code></div>
+          ${activeDiag.frameName ? `<div class="detail-kv"><span>Stack Frame</span><code>${escapeHtml(activeDiag.frameName)}</code></div>` : ""}
+        </div>
+      `;
+    } else {
+      const rangeStr =
+        activeDiag.endLine && (activeDiag.endLine !== activeDiag.line || activeDiag.endColumn !== colNum)
+          ? `L${activeDiag.line}:C${colNum}-L${activeDiag.endLine}:C${activeDiag.endColumn}`
+          : `L${activeDiag.line}:C${colNum}`;
+      bodyCalloutHtml = `
+        <div class="diag-callout severity-${sev}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+            <span style="display:inline-flex;gap:5px;align-items:center">
+              <span class="pill ${sev}">${sevLabel}</span>
+              <span class="pill source-${originKind}">${escapeHtml(sourceLabel)}</span>
+            </span>
+            ${activeDiag.code ? `<code>${escapeHtml(activeDiag.code)}</code>` : ""}
+          </div>
+          <div class="diag-message-quote">${escapeHtml(rawMsg)}</div>
+        </div>
+      `;
+      extraHtml = `
+        <div class="detail-section">
+          <h3>Expert Diagnostics</h3>
+          <div class="detail-kv"><span>ID</span><code>${escapeHtml(activeDiag.id)}</code></div>
+          <div class="detail-kv"><span>Origin Kind</span><code>${escapeHtml(originKind)}${activeDiag.adapterType ? ` (${escapeHtml(activeDiag.adapterType)})` : ""}</code></div>
+          <div class="detail-kv"><span>Source</span><code>${escapeHtml(sourceLabel)}</code></div>
+          ${activeDiag.code ? `<div class="detail-kv"><span>Code</span><code>${escapeHtml(activeDiag.code)}</code></div>` : ""}
+          <div class="detail-kv"><span>Severity</span><code>${escapeHtml(sev)}</code></div>
+          <div class="detail-kv"><span>Range</span><code>${escapeHtml(activeDiag.file)} (${escapeHtml(rangeStr)})</code></div>
+          <div class="detail-kv"><span>Enclosing Scope</span><code>${escapeHtml(activeDiag.origin?.id || activeDiag.file)} (${escapeHtml(originText)})</code></div>
+          ${activeDiag.frameName ? `<div class="detail-kv"><span>Stack Frame</span><code>${escapeHtml(activeDiag.frameName)}</code></div>` : ""}
+          <div class="detail-kv"><span>Authority</span><span>${originKind === "debugger" ? "Passive DAP stopped exception event; clears on resume/stop." : "Live VS Code Problems diagnostic publisher; CircuitLens does not run independent bug inference."}</span></div>
+        </div>
+      `;
+    }
+
+    const activeIdxInList = list.findIndex((d) => d.id === activeDiag.id);
+    const listSection =
+      list.length > 1
+        ? `
+          <div class="detail-section">
+            <div class="trace-toolbar">
+              <h3>Issues on this wire (${list.length})</h3>
+              <span class="trace-step-btns">
+                <button id="btn-wire-diag-prev" type="button" class="btn-mini">&larr; Prev</button>
+                <button id="btn-wire-diag-next" type="button" class="btn-mini">Next &rarr;</button>
+              </span>
+            </div>
+            <ul class="diag-list">
+              ${list
+                .map((d, idx) =>
+                  renderDiagListItemHtml(d, {
+                    idx,
+                    isActive: d.id === activeDiag.id,
+                    rowAttr: `data-select-diag="${escapeHtml(d.id)}" tabindex="0"`,
+                  })
+                )
+                .join("")}
+            </ul>
+          </div>
+        `
+        : "";
+
+    const zoomFileBtn =
+      state.navigation.view === "workspace"
+        ? `<button id="btn-diag-zoom-file" type="button" class="btn btn-primary btn-block" style="margin-bottom:10px">Look Inside ${escapeHtml(activeDiag.file)} &rarr;</button>`
+        : "";
+
+    els.inspectorBody.innerHTML = `
+      <div class="trace-toolbar">
+        <button id="btn-diag-all-issues" type="button" class="btn-mini">All Issues (${(state.diagnostics || []).length})</button>
+      </div>
+      ${bodyCalloutHtml}
+      ${zoomFileBtn}
+      ${extraHtml}
+      ${listSection}
+    `;
+
+    document.getElementById("btn-diag-all-issues")?.addEventListener("click", () => renderAllIssuesInspector());
+    document.getElementById("btn-diag-zoom-file")?.addEventListener("click", () => {
+      state.pendingFocusDiagId = activeDiag.id;
+      animatedZoomToFile(activeDiag.file);
+    });
+    document.getElementById("btn-wire-diag-prev")?.addEventListener("click", () => {
+      const prevIdx = (activeIdxInList - 1 + list.length) % list.length;
+      inspectDiagnostics(list, list[prevIdx].id);
+      updateSelectionClasses();
+      updateIssuesNav();
+    });
+    document.getElementById("btn-wire-diag-next")?.addEventListener("click", () => {
+      const nextIdx = (activeIdxInList + 1) % list.length;
+      inspectDiagnostics(list, list[nextIdx].id);
+      updateSelectionClasses();
+      updateIssuesNav();
+    });
+    els.inspectorBody.querySelectorAll("[data-select-diag]").forEach((row) => {
+      const selectRow = (ev) => {
+        if (ev.target && ev.target.closest("button")) return;
+        inspectDiagnostics(list, row.dataset.selectDiag);
+        updateSelectionClasses();
+        updateIssuesNav();
+      };
+      row.addEventListener("click", selectRow);
+      row.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          selectRow(ev);
+        }
+      });
+    });
+    bindDiagOpenButtons(els.inspectorBody, "diag");
+    updateIssuesNav();
+  }
+
+  function renderAllIssuesInspector() {
+    const all = state.diagnostics || [];
+    state.activeTrace = null;
+    clearTraceHighlight();
+    state.lastSelectionContext = { type: "diagnostic", mode: "all", diagId: state.activeDiagId };
+    els.inspectorTitle.textContent = `Reported Issues (${all.length})`;
+    if (all.length === 0) {
+      setOpenSourceButton(null, 1, 1);
+      els.inspectorBody.innerHTML = `<div class="plain-callout">No VS Code Problems or active debugger exceptions are currently reported for this workspace.<br/><br/><span class="muted">CircuitLens reflects diagnostics published by active VS Code extensions (such as Pylance or C/C++) and stopped debugger exceptions — zero reported issues does not guarantee bug-free code.</span></div>`;
+      openInspector();
+      return;
+    }
+
+    const active = all.find((d) => d.id === state.activeDiagId) || all[0];
+    setOpenSourceButton(active.file, active.line || 1, active.column || 1);
+
+    const errCount = all.filter((d) => d.severity !== "warning").length;
+    const warnCount = all.length - errCount;
+    const dbgCount = all.filter((d) => d.originKind === "debugger").length;
+    const countParts = [];
+    if (errCount > 0) countParts.push(`${errCount} error${errCount === 1 ? "" : "s"}`);
+    if (warnCount > 0) countParts.push(`${warnCount} warning${warnCount === 1 ? "" : "s"}`);
+    if (dbgCount > 0) countParts.push(`${dbgCount} from debugger`);
+
+    els.inspectorBody.innerHTML = `
+      <div class="plain-callout">
+        <strong>${escapeHtml(countParts.join(" · "))}</strong> across mapped workspace files.<br/>
+        Select any row to jump to its wire, or click Open Code for exact line and column.
+      </div>
+      <ul class="diag-list">
+        ${all
+          .map((d, idx) =>
+            renderDiagListItemHtml(d, {
+              idx,
+              isActive: d.id === state.activeDiagId,
+              rowAttr: `data-jump-diag-idx="${idx}" tabindex="0"`,
+            })
+          )
+          .join("")}
+      </ul>
+    `;
+
+    els.inspectorBody.querySelectorAll("[data-jump-diag-idx]").forEach((row) => {
+      const go = (ev) => {
+        if (ev.target && ev.target.closest("button")) return;
+        jumpToIssueIndex(Number(row.dataset.jumpDiagIdx));
+      };
+      row.addEventListener("click", go);
+      row.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          go(ev);
+        }
+      });
+    });
+    bindDiagOpenButtons(els.inspectorBody, "diag");
+    openInspector();
+  }
+
+  function setOpenSourceButton(filePath, line, column = 1) {
+    if (filePath) {
+      const targetLine = line || 1;
+      const targetCol = column || 1;
+      state.openSourceTarget = { filePath, line: targetLine, column: targetCol };
+      els.btnOpenSource.classList.remove("hidden");
+      const locBadge = targetCol > 1 ? `L${targetLine}:${targetCol}` : `L${targetLine}`;
+      els.btnOpenSource.textContent = `Open Code (${locBadge})`;
+      els.btnOpenSource.setAttribute("aria-label", `Open Code at ${filePath} line ${targetLine} column ${targetCol}`);
+      els.btnOpenSource.setAttribute("title", `Open ${filePath} at line ${targetLine}, column ${targetCol}`);
+    } else {
+      state.openSourceTarget = null;
+      els.btnOpenSource.classList.add("hidden");
+      if (typeof els.btnOpenSource.removeAttribute === "function") {
+        els.btnOpenSource.removeAttribute("aria-label");
+        els.btnOpenSource.removeAttribute("title");
+      }
+    }
+  }
+
+  function renderValuePickerSection(values, title = "Trace a Value") {
+    if (!values || values.length === 0) return "";
+    const topValues = values.slice(0, 12);
+    const chips = topValues
+      .map((v) => {
+        const meta = v.scope && v.scope !== "<module>" ? `${v.scope} · L${v.line}` : `L${v.line}`;
+        return `<button type="button" class="value-chip" data-trace-id="${escapeHtml(v.id)}" title="Trace ${escapeHtml(v.symbol)} (${escapeHtml(meta)})"><span>${escapeHtml(v.symbol)}</span><span class="value-chip-meta">${escapeHtml(meta)}</span></button>`;
+      })
+      .join("");
+    const extraSelect =
+      values.length > 12
+        ? `<select class="value-picker-select" aria-label="More values to trace">
+            <option value="">Choose from all ${values.length} values…</option>
+            ${values
+              .map(
+                (v) =>
+                  `<option value="${escapeHtml(v.id)}">${escapeHtml(v.symbol)} (${escapeHtml(v.scope || "module")} · L${v.line})</option>`
+              )
+              .join("")}
+          </select>`
+        : "";
+    return `
+      <div class="detail-section">
+        <h3>${escapeHtml(title)} (${values.length})</h3>
+        <div class="value-chip-grid">${chips}</div>
+        ${extraSelect}
+      </div>
+    `;
+  }
+
+  function wireValuePickerHandlers(container) {
+    if (!container) return;
+    container.querySelectorAll("[data-trace-id]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        startValueTrace(btn.dataset.traceId, { pushHistory: true });
+      });
+    });
+    const sel = container.querySelector(".value-picker-select");
+    if (sel) {
+      sel.addEventListener("change", (ev) => {
+        if (ev.target.value) {
+          startValueTrace(ev.target.value, { pushHistory: true });
+        }
+      });
+    }
+  }
+
+  function startValueTrace(nodeId, opts = {}) {
+    if (!state.dfIndex || !nodeId) return;
+    const result = dfApi.traceValue(state.dfIndex, nodeId, { direction: "both" });
+    if (!result || !result.startNode) return;
+
+    if (opts.pushHistory) {
+      if (state.activeTrace && state.activeTrace.nodeId !== nodeId) {
+        state.traceHistory.push({
+          type: "trace",
+          nodeId: state.activeTrace.nodeId,
+          direction: state.activeTrace.direction,
+        });
+      } else if (!state.activeTrace && state.lastSelectionContext) {
+        state.traceHistory.push(state.lastSelectionContext);
+      }
+    }
+
+    state.activeTrace = {
+      nodeId,
+      result,
+      direction: opts.direction || "both",
+      activeStepIndex: -1,
+      showAllBack: false,
+      showAllFwd: false,
+    };
+
+    openInspector();
+    renderValueTraceInspector();
+    applyTraceHighlight();
+
+    if (opts.focusLocation) {
+      focusTraceLocation(result.startNode, { jumpIntoFile: false });
+    }
+  }
+
+  function focusTraceLocation(node, options = {}) {
+    if (!node) return;
+    if (state.navigation.view === "workspace") {
+      if (options.jumpIntoFile) {
+        state.preserveTraceOnNav = true;
+        state.pendingFocusNodeId = node.scopeId || null;
+        animatedZoomToFile(node.file);
+        return;
+      }
+      if (state.currentPositions.has(node.file)) {
+        centerOnNode(node.file, 0.9);
+      }
+    } else if (state.navigation.view === "file") {
+      if (state.navigation.activeFileId === node.file) {
+        if (node.scopeId && state.currentPositions.has(node.scopeId)) {
+          centerOnNode(node.scopeId, 0.9);
+        }
+      } else if (options.jumpIntoFile) {
+        state.preserveTraceOnNav = true;
+        state.pendingFocusNodeId = node.scopeId || null;
+        animatedZoomToFile(node.file);
+      }
+    }
+  }
+
+  function goBackFromTrace() {
+    const prev = state.traceHistory.pop();
+    if (!prev) {
+      state.activeTrace = null;
+      clearTraceHighlight();
+      closeInspector();
+      return;
+    }
+    if (prev.type === "trace") {
+      startValueTrace(prev.nodeId, { direction: prev.direction, pushHistory: false });
+      return;
+    }
+    state.activeTrace = null;
+    clearTraceHighlight();
+    if (prev.type === "file") {
+      const file = (state.graph.files || []).find((f) => f.id === prev.fileId);
+      if (file) {
+        if (state.navigation.view !== "workspace") {
+          state.pendingFocusFileId = file.id;
+          animatedZoomOutToWorkspace();
+        } else {
+          state.selectedId = file.id;
+          inspectFileNode(file, fileRoleInfo(file, state.graph.workspaceEdges || []));
+          updateSelectionClasses();
+        }
+        return;
+      }
+    }
+    if (prev.type === "node") {
+      const file = (state.graph.files || []).find((f) => f.id === prev.fileId);
+      if (file) {
+        const allNodes = [
+          ...(file.internal?.inputs || []),
+          ...(file.internal?.components || []),
+          ...(file.internal?.outputs || []),
+        ];
+        const targetNode = allNodes.find((n) => n.id === prev.nodeId);
+        if (targetNode) {
+          state.selectedId = targetNode.id;
+          inspectInternalNode(file, targetNode);
+          updateSelectionClasses();
+          return;
+        }
+      }
+    }
+    closeInspector();
+  }
+
+  function buildOrderedTraceSteps(traceState) {
+    const res = traceState.result;
+    const back = res.backward.slice().reverse().map((s) => ({ dir: "backward", step: s, node: s.node }));
+    const fwd = res.forward.map((s) => ({ dir: "forward", step: s, node: s.node }));
+    if (traceState.direction === "backward") {
+      return [...back, { dir: "origin", step: null, node: res.startNode }];
+    }
+    if (traceState.direction === "forward") {
+      return [{ dir: "origin", step: null, node: res.startNode }, ...fwd];
+    }
+    return [...back, { dir: "origin", step: null, node: res.startNode }, ...fwd];
+  }
+
+  function renderValueTraceInspector() {
+    const t = state.activeTrace;
+    if (!t || !t.result || !t.result.startNode) return;
+    const res = t.result;
+    const start = res.startNode;
+    const ordered = buildOrderedTraceSteps(t);
+    const activeEntry =
+      t.activeStepIndex >= 0 && t.activeStepIndex < ordered.length
+        ? ordered[t.activeStepIndex]
+        : { dir: "origin", step: null, node: start };
+    const activeNode = activeEntry.node;
+
+    const lvl = state.experienceLevel;
+    els.inspectorTitle.textContent = lvl === "beginner" ? `Following: ${presApi.formatReadableName(start.symbol)}` : `Trace: ${start.symbol}`;
+    setOpenSourceButton(activeNode.file, activeNode.line);
+
+    const warnings = [];
+    if (res.recursionDetected) {
+      warnings.push(
+        lvl === "beginner"
+          ? "This path loops back onto itself (recursion), so CircuitLens stopped following the loop once."
+          : "Recursive call cycle detected; stopped revisiting active call site."
+      );
+    }
+    if (res.truncated && res.truncationReason) {
+      warnings.push(res.truncationReason);
+    }
+    if (res.boundaries && res.boundaries.length > 0) {
+      const sampleB = res.boundaries
+        .slice(0, 3)
+        .map((b) => `${b.symbol} (${b.file}:${b.line}, ${b.certainty})`)
+        .join("; ");
+      warnings.push(
+        lvl === "beginner"
+          ? `Includes ${res.boundaries.length} step(s) that depend on runtime choices or conditional branches.`
+          : `Partial / conditional boundaries (${res.boundaries.length}): ${sampleB}${res.boundaries.length > 3 ? "…" : ""}`
+      );
+    }
+
+    const warningHtml =
+      warnings.length > 0
+        ? `<div class="trace-warning-box" role="status"><strong>${lvl === "beginner" ? "Heads up:" : "Static Analysis Boundary:"}</strong><br/>${warnings.map(escapeHtml).join("<br/>")}</div>`
+        : "";
+
+    const renderStepList = (items, mode, showAllFlag) => {
+      if (items.length === 0) {
+        return `<p class="muted">${
+          mode === "backward"
+            ? lvl === "beginner"
+              ? "Starts right here — no earlier source found in the scanned files."
+              : "No earlier static source found in scanned files (originates here)."
+            : lvl === "beginner"
+            ? "Nothing else in the scanned files uses this after here."
+            : "No downstream static consumers found in scanned files."
+        }</p>`;
+      }
+      const cap = 30;
+      const visible = showAllFlag ? items : items.slice(0, cap);
+      const cards = visible
+        .map((s) => {
+          const n = s.node;
+          const cert = s.edge.certainty || "direct";
+          const boundaryClass =
+            cert === "dynamic" ? " boundary-dynamic" : cert === "unknown" || cert === "possible" ? " boundary-unknown" : "";
+          const isActive = activeEntry.step === s;
+          const orderedIdx = ordered.findIndex((o) => o.step === s);
+          const certBadge =
+            cert !== "direct" && lvl !== "beginner"
+              ? `<span class="pill ${escapeHtml(cert)}">${escapeHtml(cert)}</span>`
+              : cert !== "direct" && lvl === "beginner"
+              ? `<span class="pill ${escapeHtml(cert)}">${escapeHtml(cert === "possible" ? "conditional" : cert)}</span>`
+              : "";
+          const inOtherFile = state.navigation.view !== "file" || state.navigation.activeFileId !== n.file;
+          const stepDesc = dfApi.describeTraceStep ? dfApi.describeTraceStep(s, mode, lvl) : s.summary;
+          const displaySymbol =
+            lvl === "beginner"
+              ? n.symbol === "<return>"
+                ? `returned from ${presApi.formatReadableName(n.scope)}`
+                : presApi.formatReadableName(n.symbol)
+              : n.symbol;
+          const evidenceMeta =
+            lvl === "beginner"
+              ? `<details class="wt-evidence"><summary>Code &amp; line</summary><code>${escapeHtml(n.symbol)} in ${escapeHtml(n.file)}:${n.line}</code></details>`
+              : "";
+          return `
+            <li class="trace-step-card${boundaryClass}${isActive ? " active" : ""}" data-ordered-idx="${orderedIdx}">
+              <div class="trace-step-top">
+                <span class="trace-step-symbol">${mode === "backward" ? "&larr;" : "&rarr;"} ${escapeHtml(displaySymbol)}</span>
+                ${certBadge}
+              </div>
+              <div class="trace-step-desc">${escapeHtml(stepDesc)}${evidenceMeta}</div>
+              <div class="trace-step-footer">
+                <span class="trace-step-loc">${escapeHtml(n.file)}:${n.line}</span>
+                <span class="trace-step-btns">
+                  <button type="button" class="btn-mini accent" data-trace-open-file="${escapeHtml(n.file)}" data-trace-open-line="${n.line}">Open Code</button>
+                  ${inOtherFile ? `<button type="button" class="btn-mini" data-trace-zoom-file="${escapeHtml(n.file)}" data-trace-scope-id="${escapeHtml(n.scopeId || "")}">Inspect</button>` : ""}
+                </span>
+              </div>
+            </li>
+          `;
+        })
+        .join("");
+
+      const moreBtn =
+        !showAllFlag && items.length > cap
+          ? `<button type="button" class="btn btn-block" data-trace-show-all="${mode}">Show all ${items.length} steps</button>`
+          : "";
+
+      return `<ul class="trace-step-list">${cards}</ul>${moreBtn}`;
+    };
+
+    const showBack = t.direction === "both" || t.direction === "backward";
+    const showFwd = t.direction === "both" || t.direction === "forward";
+    const stepPos = t.activeStepIndex >= 0 ? t.activeStepIndex + 1 : ordered.findIndex((o) => o.dir === "origin") + 1;
+    const backHeading = lvl === "beginner" ? "Where This Comes From" : lvl === "expert" ? "Backward Data-Flow Edges" : "Where It Comes From";
+    const fwdHeading = lvl === "beginner" ? "Where This Goes Next" : lvl === "expert" ? "Forward Data-Flow Edges" : "Where It Goes";
+
+    els.inspectorBody.innerHTML = `
+      <div class="trace-toolbar">
+        <button id="btn-trace-back" type="button" class="btn-mini">&larr; Back</button>
+        <button id="btn-trace-clear" type="button" class="btn-mini">Clear Trace</button>
+      </div>
+      <div class="plain-callout">
+        <strong>${escapeHtml(lvl === "beginner" ? presApi.formatReadableName(start.symbol) : start.symbol)}</strong>
+        ${lvl !== "beginner" ? `<span class="pill ${escapeHtml(start.certainty || "direct")}">${escapeHtml(start.kind)}</span>` : ""}<br/>
+        <code>${escapeHtml(start.file)}:${start.line}</code> &middot; ${escapeHtml(lvl === "beginner" ? presApi.formatReadableName(start.scope) : start.scope)}
+      </div>
+      ${warningHtml}
+      <div class="trace-direction-tabs" role="tablist" aria-label="Trace direction">
+        <button type="button" class="trace-tab${t.direction === "both" ? " active" : ""}" data-trace-dir="both">Both</button>
+        <button type="button" class="trace-tab${t.direction === "backward" ? " active" : ""}" data-trace-dir="backward">&larr; Source (${res.backward.length})</button>
+        <button type="button" class="trace-tab${t.direction === "forward" ? " active" : ""}" data-trace-dir="forward">Consumers (${res.forward.length}) &rarr;</button>
+      </div>
+      <div class="trace-step-controls">
+        <button id="btn-trace-step-prev" type="button" class="btn-mini">&larr; Prev</button>
+        <span class="trace-step-readout">Step ${stepPos} / ${ordered.length}</span>
+        <button id="btn-trace-step-next" type="button" class="btn-mini">Next &rarr;</button>
+      </div>
+      ${showBack ? `<div class="detail-section"><h3>${backHeading} (${res.backward.length})</h3>${renderStepList(res.backward, "backward", t.showAllBack)}</div>` : ""}
+      ${showFwd ? `<div class="detail-section"><h3>${fwdHeading} (${res.forward.length})</h3>${renderStepList(res.forward, "forward", t.showAllFwd)}</div>` : ""}
+    `;
+
+    document.getElementById("btn-trace-back")?.addEventListener("click", goBackFromTrace);
+    document.getElementById("btn-trace-clear")?.addEventListener("click", () => {
+      state.activeTrace = null;
+      state.traceHistory = [];
+      clearTraceHighlight();
+      closeInspector();
+    });
+
+    els.inspectorBody.querySelectorAll("[data-trace-dir]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        t.direction = btn.dataset.traceDir;
+        t.activeStepIndex = -1;
+        renderValueTraceInspector();
+      });
+    });
+
+    document.getElementById("btn-trace-step-prev")?.addEventListener("click", () => {
+      const cur = t.activeStepIndex >= 0 ? t.activeStepIndex : ordered.findIndex((o) => o.dir === "origin");
+      if (cur > 0) {
+        t.activeStepIndex = cur - 1;
+        focusTraceLocation(ordered[t.activeStepIndex].node, { jumpIntoFile: false });
+        renderValueTraceInspector();
+      }
+    });
+
+    document.getElementById("btn-trace-step-next")?.addEventListener("click", () => {
+      const cur = t.activeStepIndex >= 0 ? t.activeStepIndex : ordered.findIndex((o) => o.dir === "origin");
+      if (cur < ordered.length - 1) {
+        t.activeStepIndex = cur + 1;
+        focusTraceLocation(ordered[t.activeStepIndex].node, { jumpIntoFile: false });
+        renderValueTraceInspector();
+      }
+    });
+
+    els.inspectorBody.querySelectorAll("[data-ordered-idx]").forEach((card) => {
+      card.addEventListener("click", (ev) => {
+        if (ev.target.closest("button")) return;
+        const idx = Number(card.dataset.orderedIdx);
+        if (Number.isInteger(idx) && idx >= 0 && idx < ordered.length) {
+          t.activeStepIndex = idx;
+          focusTraceLocation(ordered[idx].node, { jumpIntoFile: false });
+          renderValueTraceInspector();
+        }
+      });
+    });
+
+    els.inspectorBody.querySelectorAll("[data-trace-open-file]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        post({
+          type: "openSource",
+          filePath: btn.dataset.traceOpenFile,
+          line: Number(btn.dataset.traceOpenLine) || 1,
+        });
+      });
+    });
+
+    els.inspectorBody.querySelectorAll("[data-trace-zoom-file]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const fileId = btn.dataset.traceZoomFile;
+        const scopeId = btn.dataset.traceScopeId || null;
+        focusTraceLocation({ file: fileId, scopeId }, { jumpIntoFile: true });
+      });
+    });
+
+    els.inspectorBody.querySelectorAll("[data-trace-show-all]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.dataset.traceShowAll === "backward") t.showAllBack = true;
+        else t.showAllFwd = true;
+        renderValueTraceInspector();
+      });
+    });
+  }
+
+  function inspectFileNode(file, role = null) {
+    state.activeTrace = null;
+    clearTraceHighlight();
+    state.lastSelectionContext = { type: "file", fileId: file.id };
+    const lvl = state.experienceLevel;
+    els.inspectorTitle.textContent = file.name;
+    setOpenSourceButton(file.path, 1);
+    const m = file.metrics || {};
+    const incoming = (file.incomingFiles || []).map((f) => `<li>${escapeHtml(f)}</li>`).join("");
+    const callables = file.callables || [];
+    let plainDesc;
+    if (lvl === "beginner") {
+      if (file.parseError) {
+        plainDesc = `Has a syntax error at line ${file.parseError.line}, so CircuitLens could not read inside it yet.`;
+      } else if (file.language === "html") {
+        plainDesc = `HTML page with ${m.elements || 0} element(s), ${m.stylesheets || 0} linked stylesheet(s), and ${m.matchedSelectors || 0} proven style match(es).`;
+      } else if (file.language === "css") {
+        plainDesc = `CSS stylesheet with ${m.rules || 0} rule(s)${(m.linkedByHtml || 0) > 0 ? ` styling ${m.linkedByHtml} linked HTML page(s)` : " (not linked by any scanned HTML page)"}.`;
+      } else if ((file.lineCount || 0) === 0 || (m.classes === 0 && m.functions === 0 && m.imports === 0)) {
+        plainDesc = "Empty or definitions-free file.";
+      } else {
+        const parts = [];
+        const fnCount = m.functions || 0;
+        const clsCount = m.classes || 0;
+        const impCount = m.imports || 0;
+        if (fnCount > 0) parts.push(`${fnCount} ${fnCount === 1 ? "helper" : "helpers"}`);
+        if (clsCount > 0) parts.push(`${clsCount} ${clsCount === 1 ? "group" : "groups"}`);
+        const defText = parts.length > 0 ? `Defines ${parts.join(" and ")}` : "Contains module code";
+        const impText = impCount > 0 ? `, using ${impCount} outside ${impCount === 1 ? "import" : "imports"}` : "";
+        plainDesc = `${defText}${impText}.`;
+      }
+    } else if (lvl === "expert") {
+      plainDesc = file.language === "html"
+        ? `html=${file.path} · els=${m.elements || 0}, styleBlocks=${m.styleBlocks || 0}, inlineStyles=${m.inlineStyles || 0}, stylesheets=${m.stylesheets || 0}, matches=${m.matchedSelectors || 0}, templateEls=${m.templateElements || 0}`
+        : file.language === "css"
+        ? `css=${file.path} · rules=${m.rules || 0}, atRules=${m.atRules || 0}, imports=${m.imports || 0}, linkedHtml=${m.linkedByHtml || 0}, matchedEls=${m.matchedElements || 0}`
+        : `module=${file.module || file.name} · entry=${file.entryInfo?.kind || "library"} · classes=${m.classes || 0}, fns=${m.functions || 0}, imports=${m.imports || 0}, unres=${(m.unresolvedRefs || 0) + (m.unresolvedImports || 0)}, dyn=${m.dynamicRefs || 0}`;
+    } else {
+      plainDesc = file.docstring || (role ? role.desc : file.language === "cpp" ? "C++ file in this workspace." : file.language === "html" ? "HTML file in this workspace." : file.language === "css" ? "CSS stylesheet in this workspace." : "Python module in this workspace.");
+    }
+    const fileValues = state.dfIndex ? (state.dfIndex.valuesByFile.get(file.id) || []) : [];
+    const fileDiags = Array.isArray(file.diagnostics) ? file.diagnostics : [];
+    const isWeb = file.language === "html" || file.language === "css";
+
+    const callableRows = callables.slice(0, 14).map((c) => {
+      const label = isWeb ? c.qualname : lvl === "beginner" ? presApi.formatReadableName(c.qualname) : `${c.qualname}()`;
+      return `
+        <li class="method-row">
+          <span class="method-row-label" title="${escapeHtml(c.qualname)} · L${c.line}">${escapeHtml(label)} · L${c.line}</span>
+          <span class="method-row-actions">
+            <button type="button" class="btn-mini" data-inspect-callable="${escapeHtml(c.id)}">Inspect</button>
+            <button type="button" class="btn-mini accent" data-tour-callable="${escapeHtml(c.id)}">Tour</button>
+          </span>
+        </li>
+      `;
+    }).join("");
+
+    const diagSection =
+      fileDiags.length > 0
+        ? `<div class="detail-section">
+            <h3>Errors &amp; Warnings (${fileDiags.length})</h3>
+            <button id="btn-file-inspect-diags" type="button" class="btn btn-block" style="margin-bottom:6px;border-color:rgba(239,68,68,0.5);color:#fecaca">Inspect ${fileDiags.length} Issue${fileDiags.length === 1 ? "" : "s"}</button>
+          </div>`
+        : "";
+
+    const webMeta = file.webMeta || {};
+    const webNoticeLines = [];
+    if (file.language === "css" && (m.linkedByHtml || 0) === 0) {
+      webNoticeLines.push("Not linked by any scanned HTML file — no global class/id matches guessed.");
+    }
+    if (Array.isArray(webMeta.importCycles) && webMeta.importCycles.length > 0) {
+      webNoticeLines.push(`@import cycle detected (${webMeta.importCycles.length} loop(s); stopped safely).`);
+    }
+    if (Array.isArray(webMeta.unavailableStylesheets) && webMeta.unavailableStylesheets.length > 0) {
+      webNoticeLines.push(`${webMeta.unavailableStylesheets.length} stylesheet ref(s) external/missing/dynamic (not statically resolved).`);
+    }
+    if (webMeta.elementsCapped) {
+      webNoticeLines.push(`HTML element parse cap (${webMeta.parseCapLimit || 4000}) reached — elements past cap were not parsed.`);
+    }
+    if (webMeta.rulesCapped) {
+      webNoticeLines.push(`CSS rule parse cap (${webMeta.parseCapLimit || 3000}) reached — rules past cap were not parsed.`);
+    }
+    if (webMeta.edgesCapped) {
+      webNoticeLines.push("Internal style wire limit reached — remaining selector matches are visible in element/rule inspectors.");
+    }
+    const webNoticeHtml = webNoticeLines.length > 0
+      ? `<div class="detail-section"><h3>Static Web Scope</h3><ul class="detail-list">${webNoticeLines.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}</ul></div>`
+      : "";
+
+    const fileLangInfo = fileLanguageBadgeInfo(file);
+    const listTitle = file.language === "html"
+      ? `HTML Elements &amp; Styles (${callables.length})`
+      : file.language === "css"
+      ? `CSS Rules (${callables.length})`
+      : `Functions &amp; Methods (${callables.length})`;
+    const summaryRows = isWeb
+      ? file.language === "html"
+        ? `<div class="detail-kv"><span>Elements / &lt;style&gt;</span><span>${m.elements || 0} / ${m.styleBlocks || 0}</span></div>
+           <div class="detail-kv"><span>Stylesheets / Nav</span><span>${m.stylesheets || 0} / ${m.navLinks || 0}</span></div>
+           <div class="detail-kv"><span>Proven CSS Matches</span><span>${m.matchedSelectors || 0}</span></div>`
+        : `<div class="detail-kv"><span>Rules / At-Rules</span><span>${m.rules || 0} / ${m.atRules || 0}</span></div>
+           <div class="detail-kv"><span>@import / Linked HTML</span><span>${m.imports || 0} / ${m.linkedByHtml || 0}</span></div>
+           <div class="detail-kv"><span>Proven Element Matches</span><span>${m.matchedElements || 0}</span></div>`
+      : `<div class="detail-kv"><span>Classes / Functions</span><span>${m.classes || 0} / ${m.functions || 0}</span></div>
+         <div class="detail-kv"><span>Unresolved / Dynamic</span><span>${(m.unresolvedRefs || 0) + (m.unresolvedImports || 0)} / ${m.dynamicRefs || 0}</span></div>`;
+
+    els.inspectorBody.innerHTML = `
+      <div class="plain-callout">
+        <strong>${escapeHtml(file.path)}</strong><br/>
+        ${escapeHtml(plainDesc)}
+      </div>
+      <div class="inspector-tour-row">
+        <button id="btn-tour-file" class="btn btn-accent" type="button">Walk Through File</button>
+        <button id="btn-inspect-zoom" class="btn btn-primary" type="button">Look Inside &rarr;</button>
+      </div>
+      ${diagSection}
+      ${webNoticeHtml}
+      ${callableRows ? `<div class="detail-section"><h3>${listTitle}</h3><ul class="detail-list">${callableRows}</ul></div>` : ""}
+      ${renderValuePickerSection(fileValues, "Trace a Value")}
+      <div class="detail-section">
+        <h3>Summary</h3>
+        <div class="detail-kv"><span>Language</span><span>${escapeHtml(fileLangInfo.fullName)}</span></div>
+        <div class="detail-kv"><span>Path</span><code>${escapeHtml(file.path)}</code></div>
+        <div class="detail-kv"><span>Lines</span><span>${file.lineCount || 0}</span></div>
+        ${summaryRows}
+      </div>
+      ${file.parseError ? `<div class="detail-section"><h3>Parse Error</h3><p class="text-danger">Line ${file.parseError.line}: ${escapeHtml(file.parseError.message)}</p></div>` : ""}
+      <div class="detail-section">
+        <h3>${isWeb ? `Linked / Referenced By (${(file.incomingFiles || []).length})` : `Imported By (${(file.incomingFiles || []).length})`}</h3>
+        ${incoming ? `<ul class="detail-list">${incoming}</ul>` : `<p class="muted">${isWeb ? "No other scanned files link to this file." : "No other files import this module."}</p>`}
+      </div>
+    `;
+    document.getElementById("btn-file-inspect-diags")?.addEventListener("click", () => {
+      inspectDiagnostics(fileDiags, fileDiags[0].id);
+      updateSelectionClasses();
+    });
+    document.getElementById("btn-tour-file")?.addEventListener("click", () => requestFileTour(file.id));
+    document.getElementById("btn-inspect-zoom")?.addEventListener("click", () => animatedZoomToFile(file.id));
+    els.inspectorBody.querySelectorAll("[data-inspect-callable]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const c = (file.callables || []).find((x) => x.id === btn.dataset.inspectCallable);
+        if (c) inspectCallable(file, c);
+      });
+    });
+    els.inspectorBody.querySelectorAll("[data-tour-callable]").forEach((btn) => {
+      btn.addEventListener("click", () => requestFunctionTour(file.id, btn.dataset.tourCallable, state.navigation.view !== "file"));
+    });
+    wireValuePickerHandlers(els.inspectorBody);
+  }
+
+  function renderWebCallableInspectorContent(file, callable) {
+    const wd = callable.webDetails || {};
+    const tourBtnText =
+      callable.kind === "html_element"
+        ? "Walk Through Element"
+        : callable.kind === "style_block"
+        ? "Walk Through <style>"
+        : "Walk Through CSS Rule";
+
+    if (callable.kind === "html_element") {
+      const matched = Array.isArray(wd.matchedRules) ? wd.matchedRules : [];
+      const inlineSt = wd.inlineStyle;
+      const classesText = Array.isArray(wd.classes) && wd.classes.length > 0 ? wd.classes.map((c) => `.${c}`).join(" ") : "none";
+      const matchHtml = matched.length > 0
+        ? `<ol class="callable-step-list">${matched
+            .map((mr, idx) => {
+              const spec = Array.isArray(mr.specificity) ? `(${mr.specificity.join(",")})` : "";
+              const caveatsText = Array.isArray(mr.caveats) && mr.caveats.length > 0 ? mr.caveats.join("; ") : "";
+              return `<li class="callable-step-item">
+                <div class="callable-step-head">
+                  <span class="callable-step-num">#${idx + 1} · ${escapeHtml(mr.certainty)} ${escapeHtml(spec)}</span>
+                  <button type="button" class="btn-mini accent" data-open-target-file="${escapeHtml(mr.sourceFile)}" data-open-target-line="${mr.line || 1}" data-open-target-col="${mr.column || 1}">${escapeHtml(mr.sourceFile)}:L${mr.line || 1}:${mr.column || 1}</button>
+                </div>
+                <div><code>${escapeHtml(mr.selector)}</code></div>
+                ${mr.declPreview ? `<div class="muted" style="font-size:11px;margin-top:2px">${escapeHtml(mr.declPreview)}</div>` : ""}
+                ${caveatsText ? `<div class="muted" style="font-size:11px;margin-top:2px">Note: ${escapeHtml(caveatsText)}</div>` : ""}
+              </li>`;
+            })
+            .join("")}</ol>`
+        : `<p class="muted">No reachable CSS rules matched this element statically${(file.webMeta?.unavailableStylesheets || []).length > 0 ? " (external/missing stylesheet(s) not scanned)" : ""}.</p>`;
+
+      const inlineHtml = inlineSt
+        ? `<div class="detail-section">
+            <h3>Inline Style</h3>
+            <div class="detail-kv">
+              <code>${escapeHtml(inlineSt.text)}</code>
+              <button type="button" class="btn-mini accent" data-open-target-file="${escapeHtml(file.path)}" data-open-target-line="${inlineSt.line || callable.line}" data-open-target-col="${inlineSt.column || 1}">L${inlineSt.line || callable.line}:${inlineSt.column || 1}</button>
+            </div>
+            ${inlineSt.hasTemplate ? `<p class="muted">Contains dynamic template expression(s).</p>` : ""}
+          </div>`
+        : "";
+
+      const templateNote = wd.hasTemplateAttr
+        ? `<div class="detail-section"><p class="muted">Template attributes detected on this element — runtime classes or attributes may differ.</p></div>`
+        : "";
+
+      return `
+        <div class="plain-callout">
+          <strong>${escapeHtml(callable.name)}</strong><br/>
+          Tag <code>&lt;${escapeHtml(wd.tag || "el")}&gt;</code> · id: <code>${escapeHtml(wd.idAttr || "none")}</code> · classes: <code>${escapeHtml(classesText)}</code>
+        </div>
+        <div class="inspector-tour-row">
+          <button id="btn-tour-callable" class="btn btn-accent" type="button">${escapeHtml(tourBtnText)}</button>
+          <button id="btn-tour-file-from-fn" class="btn" type="button">File Tour</button>
+        </div>
+        ${templateNote}
+        ${inlineHtml}
+        <div class="detail-section">
+          <h3>Matched Reachable CSS Selectors (${matched.length})</h3>
+          ${matchHtml}
+        </div>
+      `;
+    }
+
+    if (callable.kind === "style_block") {
+      const rules = Array.isArray(wd.rules) ? wd.rules : [];
+      const rulesHtml = rules.length > 0
+        ? `<ol class="callable-step-list">${rules
+            .map((r) => `<li class="callable-step-item">
+              <div class="callable-step-head">
+                <span class="callable-step-num">${escapeHtml(r.selectorText)}</span>
+                <button type="button" class="btn-mini accent" data-open-target-file="${escapeHtml(file.path)}" data-open-target-line="${r.line || callable.line}" data-open-target-col="${r.column || 1}">L${r.line || callable.line}:${r.column || 1}</button>
+              </div>
+              <div class="muted">${(r.matchedElements || []).length} matched element(s)</div>
+            </li>`)
+            .join("")}</ol>`
+        : `<p class="muted">No CSS rules inside this &lt;style&gt; block.</p>`;
+      return `
+        <div class="plain-callout">
+          <strong>${escapeHtml(callable.name)}</strong><br/>
+          ${escapeHtml(callable.signature || "")}
+        </div>
+        <div class="inspector-tour-row">
+          <button id="btn-tour-callable" class="btn btn-accent" type="button">${escapeHtml(tourBtnText)}</button>
+          <button id="btn-tour-file-from-fn" class="btn" type="button">File Tour</button>
+        </div>
+        <div class="detail-section">
+          <h3>Embedded Rules (${rules.length})</h3>
+          ${rulesHtml}
+        </div>
+      `;
+    }
+
+    // CSS rule
+    const matchedEls = Array.isArray(wd.matchedElements) ? wd.matchedElements : [];
+    const decls = Array.isArray(wd.declarations) ? wd.declarations : [];
+    const atCtx = Array.isArray(wd.atRuleContext) && wd.atRuleContext.length > 0 ? wd.atRuleContext.join(" → ") : "";
+    const specText = Array.isArray(wd.specificity) ? `(${wd.specificity.join(",")})` : "(0,0,0)";
+    const declHtml = decls.length > 0
+      ? `<ul class="detail-list">${decls.map((d) => `<li><code>${escapeHtml(d.prop)}: ${escapeHtml(d.value)}${d.important ? " !important" : ""}</code></li>`).join("")}</ul>`
+      : `<p class="muted">No declarations parsed.</p>`;
+    const matchedHtml = matchedEls.length > 0
+      ? `<ol class="callable-step-list">${matchedEls
+          .map((me, idx) => {
+            const caveatsText = Array.isArray(me.caveats) && me.caveats.length > 0 ? me.caveats.join("; ") : "";
+            return `<li class="callable-step-item">
+              <div class="callable-step-head">
+                <span class="callable-step-num">#${idx + 1} · ${escapeHtml(me.certainty)}</span>
+                <button type="button" class="btn-mini accent" data-open-target-file="${escapeHtml(me.htmlFile)}" data-open-target-line="${me.line || 1}" data-open-target-col="${me.column || 1}">${escapeHtml(me.htmlFile)}:L${me.line || 1}:${me.column || 1}</button>
+              </div>
+              <div><code>&lt;${escapeHtml(me.elementLabel)}&gt;</code></div>
+              ${caveatsText ? `<div class="muted" style="font-size:11px;margin-top:2px">Note: ${escapeHtml(caveatsText)}</div>` : ""}
+            </li>`;
+          })
+          .join("")}</ol>`
+      : `<p class="muted">${(wd.linkedHtmlCount || 0) === 0 ? "Not linked by any scanned HTML file — no global HTML class/name matches guessed." : "No matching elements found in linked HTML files."}</p>`;
+
+    return `
+      <div class="plain-callout">
+        <strong>${escapeHtml(wd.selectorText || callable.name)}</strong><br/>
+        Specificity ${escapeHtml(specText)}${atCtx ? ` · Inside ${escapeHtml(atCtx)}` : ""}
+      </div>
+      <div class="inspector-tour-row">
+        <button id="btn-tour-callable" class="btn btn-accent" type="button">${escapeHtml(tourBtnText)}</button>
+        <button id="btn-tour-file-from-fn" class="btn" type="button">File Tour</button>
+      </div>
+      <div class="detail-section">
+        <h3>Matched HTML Elements (${matchedEls.length})</h3>
+        ${matchedHtml}
+      </div>
+      <div class="detail-section">
+        <h3>Declarations (${decls.length})</h3>
+        ${declHtml}
+      </div>
+    `;
+  }
+
+  function renderCallableInspectorContent(file, callable) {
+    const lvl = state.experienceLevel;
+    if (file.language === "html" || file.language === "css") {
+      return renderWebCallableInspectorContent(file, callable);
+    }
+    if (file.language === "cpp") {
+      const def = state.sharedIndex ? state.sharedIndex.defById.get(callable.id) : null;
+      const stepsList = Array.isArray(def?.steps) ? def.steps : [];
+      const callsHtml = stepsList.length
+        ? `<ol class="callable-step-list">${stepsList
+            .map((s, idx) => {
+              const targetNote =
+                s.status === "resolved"
+                  ? `${s.targetName || s.label} (${s.targetFile}:L${s.targetLine})`
+                  : `${s.label} (${s.status}${s.detail ? ` — ${s.detail}` : ""})`;
+              return `<li class="callable-step-item"><div class="callable-step-head"><span class="callable-step-num">Call ${idx + 1}</span><button type="button" class="btn-mini accent" data-callable-line="${s.line || callable.line}">L${s.line || callable.line}</button></div><div>${escapeHtml(targetNote)}</div></li>`;
+            })
+            .join("")}</ol>`
+        : `<p class="muted">${callable.isDeclaration ? "Header declaration — inspect definition for outgoing calls." : "No provider-backed outgoing calls recorded."}</p>`;
+      return `
+        <div class="plain-callout">
+          <strong>${escapeHtml(callable.qualname)}</strong><br/>
+          <code>${escapeHtml(callable.signature || callable.name)}</code>
+        </div>
+        <div class="inspector-tour-row">
+          <button id="btn-tour-callable" class="btn btn-accent" type="button">Walk Through Symbol</button>
+          <button id="btn-tour-file-from-fn" class="btn" type="button">File Tour</button>
+        </div>
+        <div class="detail-section">
+          <h3>Provider Outgoing Calls (${stepsList.length})</h3>
+          ${callsHtml}
+        </div>
+      `;
+    }
+    const pres = presApi.presentCallable(callable, file, state.graph, { level: lvl });
+    if (!pres) return "";
+
+    const stepsHtml = (pres.numberedSteps || []).length
+      ? `<ol class="callable-step-list">${pres.numberedSteps
+          .map((s) => {
+            const evHtml =
+              lvl === "beginner" && s.evidence
+                ? `<details class="wt-evidence"><summary>Code &amp; line</summary><code>${escapeHtml(s.evidence)}</code></details>`
+                : "";
+            return `
+              <li class="callable-step-item">
+                <div class="callable-step-head">
+                  <span class="callable-step-num">Step ${s.number}</span>
+                  <button type="button" class="btn-mini accent" data-callable-line="${s.line}">L${s.line}</button>
+                </div>
+                <div>${escapeHtml(s.text)}</div>
+                ${evHtml}
+              </li>
+            `;
+          })
+          .join("")}</ol>`
+      : `<p class="muted">No body steps inside this definition.</p>`;
+
+    const nestedChildren = (file.callables || []).filter((c) => c.parentId === callable.id);
+    const nestedHtml = nestedChildren.length
+      ? `<div class="detail-section"><h3>Nested Functions (${nestedChildren.length})</h3><ul class="detail-list">${nestedChildren
+          .map(
+            (nc) => `
+            <li class="method-row">
+              <span class="method-row-label">${escapeHtml(nc.name)}() · L${nc.line}</span>
+              <span class="method-row-actions">
+                <button type="button" class="btn-mini" data-inspect-callable="${escapeHtml(nc.id)}">Inspect</button>
+                <button type="button" class="btn-mini accent" data-tour-callable="${escapeHtml(nc.id)}">Tour</button>
+              </span>
+            </li>`
+          )
+          .join("")}</ul></div>`
+      : "";
+
+    let levelExtras = "";
+    if (lvl === "developer" && pres.collaboratorsSummary && pres.collaboratorsSummary.length) {
+      levelExtras = `<div class="detail-section"><h3>Collaborators</h3><ul class="detail-list">${pres.collaboratorsSummary
+        .map((line) => `<li>${escapeHtml(line)}</li>`)
+        .join("")}</ul></div>`;
+    } else if (lvl === "expert") {
+      const expertRows = [
+        ...(pres.bindingsSummary || []),
+        ...(pres.branchesSummary || []),
+        pres.limitsSummary ? `Limits: ${pres.limitsSummary}` : "",
+      ].filter(Boolean);
+      if (expertRows.length) {
+        levelExtras = `<div class="detail-section"><h3>Call Sites, Branches &amp; Limits</h3><ul class="detail-list">${expertRows
+          .map((r) => `<li>${escapeHtml(r)}</li>`)
+          .join("")}</ul></div>`;
+      }
+    }
+
+    const tourLabel =
+      callable.kind === "method"
+        ? "Walk Through Method"
+        : callable.kind === "nested_function"
+        ? "Walk Through Nested Function"
+        : "Walk Through Function";
+
+    return `
+      <div class="plain-callout">
+        <strong>${escapeHtml(lvl === "beginner" ? presApi.formatReadableName(callable.qualname) : callable.qualname)}</strong><br/>
+        ${escapeHtml(pres.purpose)}
+      </div>
+      <div class="inspector-tour-row">
+        <button id="btn-tour-callable" class="btn btn-accent" type="button">${escapeHtml(tourLabel)}</button>
+        <button id="btn-tour-file-from-fn" class="btn" type="button">File Tour</button>
+      </div>
+      <div class="detail-section">
+        <h3>${lvl === "beginner" ? "What Comes In" : "Inputs"}</h3>
+        <p class="muted">${escapeHtml(pres.inputsSummary)}</p>
+      </div>
+      <div class="detail-section">
+        <h3>${lvl === "beginner" ? "Step by Step" : lvl === "developer" ? "Ordered Steps" : "AST Operations & Evidence"}</h3>
+        ${stepsHtml}
+      </div>
+      <div class="detail-section">
+        <h3>${lvl === "beginner" ? "What Comes Out" : "Outputs"}</h3>
+        <p class="muted">${escapeHtml(pres.outputsSummary)}</p>
+      </div>
+      <div class="detail-section">
+        <h3>${lvl === "beginner" ? "Where to Go Next" : lvl === "developer" ? "Where to Make a Change" : "Callers & Next"}</h3>
+        <p class="muted">${escapeHtml(pres.nextSummary)}</p>
+      </div>
+      ${levelExtras}
+      ${nestedHtml}
+    `;
+  }
+
+  function inspectCallable(file, callable) {
+    state.activeTrace = null;
+    clearTraceHighlight();
+    state.lastSelectionContext = { type: "callable", fileId: file.id, callableId: callable.id };
+    els.inspectorTitle.textContent = callable.qualname;
+    setOpenSourceButton(file.path, callable.line || 1, callable.selectionColumn || 1);
+
+    const qualKey = `${file.id}|${callable.qualname}`;
+    const scopeValues = state.dfIndex
+      ? (state.dfIndex.valuesByQualScope?.get(qualKey) || []).filter((v) => v.kind !== "return")
+      : [];
+
+    const backBar = callable.parentId
+      ? `<div class="trace-toolbar"><button id="btn-back-parent" type="button" class="btn-mini">&larr; Back to ${escapeHtml(callable.ownerClass || "Parent")}</button></div>`
+      : "";
+
+    const navPairTarget = callable.definitionTarget || callable.declarationTarget;
+    const navPairLabel = callable.definitionTarget ? "Jump to Definition" : "Jump to Header Declaration";
+    const navPairBtn = navPairTarget
+      ? `<div class="inspector-tour-row"><button id="btn-jump-pair" type="button" class="btn btn-mini accent">${navPairLabel} (${escapeHtml(navPairTarget.file)}:L${navPairTarget.line})</button></div>`
+      : "";
+
+    els.inspectorBody.innerHTML = `
+      ${backBar}
+      ${navPairBtn}
+      ${renderCallableInspectorContent(file, callable)}
+      ${renderValuePickerSection(scopeValues, `Trace a Value in ${callable.name}`)}
+      <div class="detail-section">
+        <h3>Location</h3>
+        <div class="detail-kv"><span>File</span><code>${escapeHtml(file.path)}</code></div>
+        <div class="detail-kv"><span>Lines</span><span>${callable.line}–${callable.endLine}</span></div>
+      </div>
+    `;
+    document.getElementById("btn-jump-pair")?.addEventListener("click", () => {
+      post({ type: "openSource", filePath: navPairTarget.file, line: navPairTarget.line || 1, column: navPairTarget.column || 1 });
+    });
+
+    document.getElementById("btn-back-parent")?.addEventListener("click", () => {
+      const allNodes = [
+        ...(file.internal?.components || []),
+      ];
+      const parentNode = allNodes.find((n) => n.id === callable.parentId);
+      if (parentNode) {
+        inspectInternalNode(file, parentNode);
+      } else {
+        const parentCallable = (file.callables || []).find((c) => c.id === callable.parentId);
+        if (parentCallable) inspectCallable(file, parentCallable);
+      }
+    });
+    document.getElementById("btn-tour-callable")?.addEventListener("click", () => {
+      requestFunctionTour(file.id, callable.id, false);
+    });
+    document.getElementById("btn-tour-file-from-fn")?.addEventListener("click", () => requestFileTour(file.id));
+    els.inspectorBody.querySelectorAll("[data-callable-line]").forEach((btn) => {
+      btn.addEventListener("click", () => post({ type: "openSource", filePath: file.path, line: Number(btn.dataset.callableLine) || 1 }));
+    });
+    els.inspectorBody.querySelectorAll("[data-open-target-file]").forEach((btn) => {
+      btn.addEventListener("click", () => post({
+        type: "openSource",
+        filePath: btn.dataset.openTargetFile,
+        line: Number(btn.dataset.openTargetLine) || 1,
+        column: Number(btn.dataset.openTargetCol) || 1,
+      }));
+    });
+    els.inspectorBody.querySelectorAll("[data-inspect-callable]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const c = (file.callables || []).find((x) => x.id === btn.dataset.inspectCallable);
+        if (c) inspectCallable(file, c);
+      });
+    });
+    els.inspectorBody.querySelectorAll("[data-tour-callable]").forEach((btn) => {
+      btn.addEventListener("click", () => requestFunctionTour(file.id, btn.dataset.tourCallable, false));
+    });
+    wireValuePickerHandlers(els.inspectorBody);
+  }
+
+  function inspectWorkspaceEdge(edge) {
+    els.inspectorTitle.textContent = edge.kind === "resource" ? "Resource Reference" : "Connection";
+    setOpenSourceButton(edge.source, (edge.lines && edge.lines[0]) || 1);
+    const syms = (edge.symbols || []).map((s) => `<li>${escapeHtml(s)}</li>`).join("");
+    const bundleHtml = edge.bundledEdges
+      ? `<div class="detail-section"><h3>Bundled Links (${edge.bundledEdges.length})</h3><ul class="detail-list">${edge.bundledEdges
+          .map((sub) => `<li>${escapeHtml(sub.kind.toUpperCase())}: ${escapeHtml(sub.label)}</li>`)
+          .join("")}</ul></div>`
+      : "";
+    const detailNote = edge.detail ? `<div style="margin-top:4px;font-size:12px" class="muted">${escapeHtml(edge.detail)}</div>` : "";
+    const kindRow = edge.kind ? `<div class="detail-kv"><span>Kind</span><span>${escapeHtml(edge.kind === "resource" ? (edge.isDefault ? "default resource" : "static resource") : edge.kind)}</span></div>` : "";
+
+    els.inspectorBody.innerHTML = `
+      <div class="plain-callout">
+        <strong>${escapeHtml(edge.source)}</strong> &rarr; <strong>${escapeHtml(edge.target)}</strong><br/>
+        ${escapeHtml(edge.label)}
+        ${detailNote}
+      </div>
+      <div class="detail-section">
+        <h3>Trace</h3>
+        <div class="detail-kv"><span>From</span><code>${escapeHtml(edge.source)}</code></div>
+        <div class="detail-kv"><span>To</span><code>${escapeHtml(edge.target)}</code></div>
+        ${kindRow}
+        <div class="detail-kv"><span>Confidence</span><span class="pill ${escapeHtml(edge.status)}">${escapeHtml(edge.status)}</span></div>
+        <div class="detail-kv"><span>Lines</span><span>${(edge.lines || []).join(", ")}</span></div>
+      </div>
+      ${bundleHtml}
+      <div class="detail-section">
+        <h3>Symbols</h3>
+        ${syms ? `<ul class="detail-list">${syms}</ul>` : `<p class="muted">Module-level link.</p>`}
+      </div>
+    `;
+  }
+
+  function inspectInternalNode(file, node) {
+    state.activeTrace = null;
+    clearTraceHighlight();
+    const matchingCallable = (file.callables || []).find((c) => c.id === node.id);
+    if (matchingCallable) {
+      inspectCallable(file, matchingCallable);
+      state.lastSelectionContext = { type: "node", fileId: file.id, nodeId: node.id };
+      return;
+    }
+
+    state.lastSelectionContext = { type: "node", fileId: file.id, nodeId: node.id };
+    els.inspectorTitle.textContent = node.name;
+    setOpenSourceButton(file.path, node.line || 1, node.column || 1);
+
+    let extra = "";
+    if (node.kind === "class" && node.methods && node.methods.length) {
+      extra = `<div class="detail-section"><h3>Methods (${node.methods.length})</h3><ul class="detail-list">${node.methods
+        .map((m) => {
+          const mid = m.id || `method:${file.id}:${node.name}.${m.name}`;
+          const label = `${m.name}(${(m.args || []).join(", ")}) · L${m.line}`;
+          return `
+            <li class="method-row">
+              <span class="method-row-label" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
+              <span class="method-row-actions">
+                <button type="button" class="btn-mini" data-inspect-callable="${escapeHtml(mid)}">Inspect</button>
+                <button type="button" class="btn-mini accent" data-tour-callable="${escapeHtml(mid)}">Tour</button>
+              </span>
+            </li>`;
+        })
+        .join("")}</ul></div>`;
+    } else if ((node.kind === "input_import" || node.kind === "output_nav" || node.kind === "output_styled" || node.kind === "output_resource") && node.targetFile) {
+      extra = `<div class="detail-section"><button id="btn-jump-import" class="btn btn-primary btn-block" type="button">Look Inside ${escapeHtml(node.targetFile)} &rarr;</button></div>`;
+    } else if (node.kind === "output_export" && node.consumers && node.consumers.length) {
+      extra = `<div class="detail-section"><h3>Used By</h3><ul class="detail-list">${node.consumers
+        .map((c) => `<li>${escapeHtml(c)}</li>`)
+        .join("")}</ul></div>`;
+    }
+
+    let scopeValues = [];
+    if (state.dfIndex) {
+      if (node.kind === "data") {
+        scopeValues = (state.dfIndex.valuesByFile.get(file.id) || []).filter((v) => v.symbol === node.name);
+      } else {
+        scopeValues = state.dfIndex.valuesByScope.get(node.id) || [];
+      }
+    }
+
+    els.inspectorBody.innerHTML = `
+      <div class="plain-callout">
+        <strong>${escapeHtml(plainKindName(node.kind))}</strong><br/>
+        ${escapeHtml(node.docstring || node.detail || "Defined inside " + file.path)}
+      </div>
+      ${renderValuePickerSection(scopeValues, `Values in ${node.name}`)}
+      <div class="detail-section">
+        <h3>Details</h3>
+        <div class="detail-kv"><span>File</span><code>${escapeHtml(file.path)}</code></div>
+        <div class="detail-kv"><span>Line</span><span>${node.line || 1}${node.endLine && node.endLine !== node.line ? `–${node.endLine}` : ""}</span></div>
+        ${node.status ? `<div class="detail-kv"><span>Confidence</span><span class="pill ${escapeHtml(node.status)}">${escapeHtml(node.status)}</span></div>` : ""}
+      </div>
+      ${node.signature ? `<div class="detail-section"><h3>Signature</h3><ul class="detail-list"><li>${escapeHtml(node.signature)}</li></ul></div>` : ""}
+      ${extra}
+    `;
+
+    const jumpBtn = document.getElementById("btn-jump-import");
+    if (jumpBtn && node.targetFile) {
+      jumpBtn.addEventListener("click", () => animatedZoomToFile(node.targetFile));
+    }
+    els.inspectorBody.querySelectorAll("[data-inspect-callable]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const c = (file.callables || []).find((x) => x.id === btn.dataset.inspectCallable);
+        if (c) inspectCallable(file, c);
+      });
+    });
+    els.inspectorBody.querySelectorAll("[data-tour-callable]").forEach((btn) => {
+      btn.addEventListener("click", () => requestFunctionTour(file.id, btn.dataset.tourCallable, false));
+    });
+    wireValuePickerHandlers(els.inspectorBody);
+  }
+
+  function inspectInternalEdge(file, edge) {
+    els.inspectorTitle.textContent = "Internal Wire";
+    setOpenSourceButton(file.path, edge.line || 1);
+    els.inspectorBody.innerHTML = `
+      <div class="plain-callout">${escapeHtml(edge.detail || edge.label)}</div>
+      <div class="detail-section">
+        <h3>Details</h3>
+        <div class="detail-kv"><span>Label</span><code>${escapeHtml(edge.label)}</code></div>
+        <div class="detail-kv"><span>Confidence</span><span class="pill ${escapeHtml(edge.status)}">${escapeHtml(edge.status)}</span></div>
+        <div class="detail-kv"><span>Line</span><span>${edge.line || 1}</span></div>
+      </div>
+    `;
+  }
+
+  // ===== Hierarchy ("CHOOSE YOUR PATH") Tree Engine & Tab Management =====
+
+  function switchTab(nextTab) {
+    const target = nextTab === "hierarchy" ? "hierarchy" : "circuit";
+    if (state.activeTab === target) return;
+    state.activeTab = target;
+
+    const isHierarchy = target === "hierarchy";
+    if (els.tabCircuitMap) {
+      els.tabCircuitMap.classList.toggle("active", !isHierarchy);
+      els.tabCircuitMap.setAttribute("aria-selected", !isHierarchy ? "true" : "false");
+      els.tabCircuitMap.setAttribute("tabindex", !isHierarchy ? "0" : "-1");
+    }
+    if (els.tabHierarchy) {
+      els.tabHierarchy.classList.toggle("active", isHierarchy);
+      els.tabHierarchy.setAttribute("aria-selected", isHierarchy ? "true" : "false");
+      els.tabHierarchy.setAttribute("tabindex", isHierarchy ? "0" : "-1");
+    }
+    if (els.panelCircuitMap) {
+      els.panelCircuitMap.classList.toggle("hidden", isHierarchy);
+      els.panelCircuitMap.hidden = isHierarchy;
+    }
+    if (els.panelHierarchy) {
+      els.panelHierarchy.classList.toggle("hidden", !isHierarchy);
+      els.panelHierarchy.hidden = !isHierarchy;
+    }
+
+    if (isHierarchy) {
+      syncWalkthroughTabVisibility();
+      if (state.hierarchyNeedsRender) {
+        renderHierarchyView({ fit: true });
+      }
+      renderHierarchyDetail(state.hierarchySelectedItem);
+    } else {
+      syncWalkthroughTabVisibility();
+      // Preserve Circuit Map zoom/pan & selection when switching back
+      applyViewportTransform();
+      if (state.virtualMap) {
+        syncVirtualizedMapDom();
+      }
+    }
+  }
+
+  function pushHierarchyHistory() {
+    state.hierarchyHistory.push({
+      focusedRoot: state.hierarchyFocusedRoot ? { ...state.hierarchyFocusedRoot } : null,
+      selectedPathKey: state.hierarchySelectedPathKey,
+      selectedItem: state.hierarchySelectedItem,
+      expanded: Array.from(state.hierarchyExpanded),
+    });
+    if (state.hierarchyHistory.length > 40) {
+      state.hierarchyHistory.shift();
+    }
+  }
+
+  function goBackInHierarchy() {
+    const prev = state.hierarchyHistory.pop();
+    if (!prev) return;
+    state.hierarchyFocusedRoot = prev.focusedRoot;
+    state.hierarchySelectedPathKey = prev.selectedPathKey;
+    state.hierarchySelectedItem = prev.selectedItem;
+    state.hierarchyExpanded = new Set(prev.expanded || []);
+    renderHierarchyView({ focusPathKey: state.hierarchySelectedPathKey });
+    renderHierarchyDetail(state.hierarchySelectedItem || null);
+  }
+
+  function focusHierarchyRoot(kind, id, label, selectPathKey = null) {
+    pushHierarchyHistory();
+    state.hierarchyFocusedRoot = { kind, id, label };
+    const rootPathKey = `focus:${id}`;
+    state.hierarchyExpanded.add(rootPathKey);
+    state.hierarchySelectedPathKey = selectPathKey || rootPathKey;
+    renderHierarchyView();
+  }
+
+  function expandFolderAncestorsForFile(fileId) {
+    if (state.sharedIndex && state.sharedIndex.entrySeeds.length > 0) {
+      state.hierarchyExpanded.add("__sec:library");
+    }
+    const parts = String(fileId || "").split("/").filter(Boolean);
+    let cur = "";
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      cur = cur ? `${cur}/${parts[i]}` : parts[i];
+      state.hierarchyExpanded.add(`lib-dir:${cur}`);
+    }
+    state.hierarchyExpanded.add(`lib-file:${fileId}`);
+  }
+
+  function ensureHierarchyPaginationForFile(fileId, targetDefId = null) {
+    if (!state.sharedIndex || !fileId) return;
+    const idx = state.sharedIndex;
+    const { hierPageSize } = getRuntimeOpts();
+    const parts = String(fileId).split("/").filter(Boolean);
+    let curFolder = idx.folderRoot;
+    let containerKey = "__sec:library";
+
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const seg = parts[i];
+      const dirNames = Array.from(curFolder.folders.keys()).sort();
+      const dirPos = dirNames.indexOf(seg);
+      if (dirPos >= 0) {
+        const curLim = state.hierarchyPageLimits.get(containerKey) || hierPageSize;
+        if (dirPos + 1 > curLim) {
+          state.hierarchyPageLimits.set(containerKey, dirPos + 10);
+        }
+      }
+      if (!curFolder.folders.has(seg)) break;
+      curFolder = curFolder.folders.get(seg);
+      containerKey = `lib-dir:${curFolder.path}`;
+    }
+
+    const files = curFolder.files || [];
+    const filePos = files.findIndex((f) => f.id === fileId);
+    if (filePos >= 0) {
+      const dirCount = curFolder.folders.size;
+      const combinedPos = dirCount + filePos;
+      const curLim = state.hierarchyPageLimits.get(containerKey) || hierPageSize;
+      if (combinedPos + 1 > curLim) {
+        state.hierarchyPageLimits.set(containerKey, combinedPos + 10);
+      }
+    }
+
+    if (targetDefId) {
+      const fKey = `lib-file:${fileId}`;
+      const defs = (idx.defsByFile.get(fileId) || []).filter((d) => !d.parentId || d.kind === "class");
+      const defObj = idx.defById.get(targetDefId);
+      const topId = defObj && defObj.parentId ? defObj.parentId : targetDefId;
+      const defPos = defs.findIndex((d) => d.id === topId);
+      if (defPos >= 0) {
+        const curLim = state.hierarchyPageLimits.get(fKey) || hierPageSize;
+        if (defPos + 1 > curLim) {
+          state.hierarchyPageLimits.set(fKey, defPos + 10);
+        }
+      }
+    }
+  }
+
+  function navigateHierarchyToSearchItem(item) {
+    pushHierarchyHistory();
+    state.hierarchyFocusedRoot = null;
+    if (item.kind === "FILE") {
+      expandFolderAncestorsForFile(item.fileId);
+      ensureHierarchyPaginationForFile(item.fileId);
+      const targetKey = `lib-file:${item.fileId}`;
+      state.hierarchySelectedPathKey = targetKey;
+      renderHierarchyView({ focusPathKey: targetKey, fallbackFocusItem: item });
+      return;
+    }
+    const targetDefId = item.defId || item.callableId || item.nodeId;
+    if (targetDefId && state.sharedIndex && state.sharedIndex.defById.has(targetDefId)) {
+      expandFolderAncestorsForFile(item.fileId);
+      ensureHierarchyPaginationForFile(item.fileId, targetDefId);
+      const defObj = state.sharedIndex.defById.get(targetDefId);
+      if (defObj && defObj.parentId) {
+        state.hierarchyExpanded.add(`lib-def:${item.fileId}:${defObj.parentId}`);
+      }
+      const targetKey = `lib-def:${item.fileId}:${targetDefId}`;
+      state.hierarchySelectedPathKey = targetKey;
+      renderHierarchyView({ focusPathKey: targetKey, fallbackFocusItem: item });
+      return;
+    }
+    expandFolderAncestorsForFile(item.fileId);
+    ensureHierarchyPaginationForFile(item.fileId);
+    const fallbackKey = `lib-file:${item.fileId}`;
+    state.hierarchySelectedPathKey = fallbackKey;
+    renderHierarchyView({ focusPathKey: fallbackKey, fallbackFocusItem: item });
+  }
+
+  function summarizeDiagsBadge(diags) {
+    if (!diags || diags.length === 0) return null;
+    let errCount = 0;
+    let warnCount = 0;
+    for (const d of diags) {
+      if (d.severity === "warning") warnCount += 1;
+      else errCount += 1;
+    }
+    const severity = errCount > 0 ? "error" : "warning";
+    const first = diags[0];
+    let text;
+    if (diags.length === 1) {
+      const shortName = truncate(first.symbol || first.code || (severity === "warning" ? "Warning" : "Error"), 16);
+      text = `${severity === "warning" ? "▲" : "✕"} ${shortName} L${first.line || 1}`;
+    } else if (errCount > 0 && warnCount > 0) {
+      text = `✕ ${errCount}E ${warnCount}W L${first.line || 1}`;
+    } else {
+      text = `${severity === "warning" ? "▲" : "✕"} ${diags.length} issues L${first.line || 1}`;
+    }
+    return { severity, text, diags };
+  }
+
+  function renderHierarchyDetail(item) {
+    if (!els.hierarchyDetail) return;
+    const bodyEl = els.hierarchyDetailBody || els.hierarchyDetail;
+    if (!item) {
+      els.hierarchyDetail.classList.add("closed");
+      bodyEl.innerHTML = "";
+      return;
+    }
+    els.hierarchyDetail.classList.remove("closed");
+
+    const diags = Array.isArray(item.diags) ? item.diags : [];
+    const file = item.filePath && state.sharedIndex ? state.sharedIndex.fileById.get(item.filePath) : null;
+    const def = item.defId && state.sharedIndex ? state.sharedIndex.defById.get(item.defId) : null;
+
+    const openBtnHtml = item.filePath
+      ? `<button id="btn-hier-open-code" type="button" class="btn btn-accent">Open Code (L${item.line || 1}${item.column && item.column > 1 ? `:${item.column}` : ""})</button>`
+      : "";
+    const focusRootBtnHtml =
+      def && (!state.hierarchyFocusedRoot || state.hierarchyFocusedRoot.id !== def.id)
+        ? `<button id="btn-hier-focus-root" type="button" class="btn">Focus as Root</button>`
+        : "";
+    const showInMapBtnHtml = item.filePath
+      ? `<button id="btn-hier-show-map" type="button" class="btn">Show in Circuit Map</button>`
+      : "";
+    const hierPairTarget = def && (def.definitionTarget || def.declarationTarget);
+    const hierPairBtnHtml = hierPairTarget
+      ? `<button id="btn-hier-jump-pair" type="button" class="btn">${def.definitionTarget ? "Open Definition" : "Open Header Decl"} (${escapeHtml(hierPairTarget.file)}:L${hierPairTarget.line})</button>`
+      : "";
+
+    const parseHtml =
+      file && file.parseError
+        ? `<div class="diag-callout severity-error" style="border-style:dashed">
+            <div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:4px">
+              <span class="pill error">Static Parse Failure</span>
+              <code>${escapeHtml(file.path)}:${file.parseError.line}</code>
+            </div>
+            <div class="diag-message-quote">${escapeHtml(file.parseError.message)}</div>
+          </div>`
+        : "";
+
+    const diagsHtml =
+      diags.length > 0
+        ? `<div class="detail-section">
+            <h3>Reported Problems (${diags.length})</h3>
+            <ul class="diag-list">
+              ${diags.map((d) => renderDiagListItemHtml(d, { openPrefix: "hier", fullMessage: true })).join("")}
+            </ul>
+          </div>`
+        : "";
+
+    const pathTrail =
+      Array.isArray(item.ancestryLabels) && item.ancestryLabels.length > 0
+        ? `<div class="detail-section"><h3>Current Path</h3><div class="plain-callout" style="font-family:var(--font-mono);font-size:11px">${escapeHtml(item.ancestryLabels.join(" → "))}</div></div>`
+        : "";
+
+    bodyEl.innerHTML = `
+      <div class="plain-callout">
+        <strong>${escapeHtml(item.title || item.label || "Item")}</strong>
+        ${item.kindBadge ? `<span class="pill resolved" style="margin-left:6px">${escapeHtml(item.kindBadge)}</span>` : ""}<br/>
+        <span class="muted">${escapeHtml(item.subtitle || item.detail || "")}</span>
+      </div>
+      <div class="inspector-tour-row" style="flex-wrap:wrap">
+        ${openBtnHtml}
+        ${hierPairBtnHtml}
+        ${focusRootBtnHtml}
+        ${showInMapBtnHtml}
+      </div>
+      ${pathTrail}
+      ${parseHtml}
+      ${diagsHtml}
+      ${
+        item.filePath
+          ? `<div class="detail-section">
+              <h3>Source Location</h3>
+              ${file ? `<div class="detail-kv"><span>Language</span><span>${escapeHtml(fileLanguageBadgeInfo(file).fullName)}</span></div>` : ""}
+              <div class="detail-kv"><span>File</span><code>${escapeHtml(item.filePath)}</code></div>
+              <div class="detail-kv"><span>Line</span><span>${item.line || 1}${def && def.endLine && def.endLine !== def.line ? `–${def.endLine}` : ""}</span></div>
+              ${def ? `<div class="detail-kv"><span>Shared ID</span><code>${escapeHtml(def.id)}</code></div>` : ""}
+            </div>`
+          : ""
+      }
+    `;
+
+    document.getElementById("btn-hier-open-code")?.addEventListener("click", () => {
+      post({
+        type: "openSource",
+        filePath: item.filePath,
+        line: item.line || 1,
+        column: item.column || 1,
+      });
+    });
+    document.getElementById("btn-hier-jump-pair")?.addEventListener("click", () => {
+      post({
+        type: "openSource",
+        filePath: hierPairTarget.file,
+        line: hierPairTarget.line || 1,
+        column: hierPairTarget.column || 1,
+      });
+    });
+    document.getElementById("btn-hier-focus-root")?.addEventListener("click", () => {
+      if (def) focusHierarchyRoot("def", def.id, def.qualname || def.name, item.pathKey);
+    });
+    document.getElementById("btn-hier-show-map")?.addEventListener("click", () => {
+      state.pendingFocusFileId = item.filePath;
+      switchTab("circuit");
+      if (state.navigation.view !== "workspace") {
+        animatedZoomOutToWorkspace();
+      } else {
+        renderWorkspaceView({ preserveTransform: false });
+      }
+    });
+    bindDiagOpenButtons(bodyEl, "hier");
+  }
+
+  function hierAccentForSpec(r) {
+    if (r.diagSummary) return r.diagSummary.severity === "error" ? PROBLEM_ERROR_COLOR : PROBLEM_WARNING_COLOR;
+    if (r.parseError) return "#fb7185";
+    switch (r.badgeClass) {
+      case "entry": return "#5eead4";
+      case "branch": return "#a78bfa";
+      case "folder": return "#38bdf8";
+      case "file": return "#94a3b8";
+      case "dynamic": return "#fb7185";
+      case "unknown": return "#d97706";
+      case "cycle": return "#a78bfa";
+      default: return r.kindBadge === "METHOD" || r.kindBadge === "LOCAL" ? "#4ade80" : "#60a5fa";
+    }
+  }
+
+  function collapseHierPathKey(pathKey) {
+    if (!pathKey) return;
+    state.hierarchyExpanded.delete(pathKey);
+    const prefix = `${pathKey}/`;
+    for (const k of Array.from(state.hierarchyExpanded)) {
+      if (k.startsWith(prefix)) {
+        state.hierarchyExpanded.delete(k);
+      } else if (
+        pathKey === "__sec:library" &&
+        (!state.hierarchyFocusedRoot || state.hierarchyFocusedRoot.kind !== "file") &&
+        (k.startsWith("lib-dir:") || k.startsWith("lib-file:") || k.startsWith("lib-def:"))
+      ) {
+        state.hierarchyExpanded.delete(k);
+      } else if (pathKey.startsWith("lib-dir:")) {
+        const dirRel = pathKey.slice("lib-dir:".length);
+        if (
+          k.startsWith(`lib-dir:${dirRel}/`) ||
+          k.startsWith(`lib-file:${dirRel}/`) ||
+          k.startsWith(`lib-def:${dirRel}/`)
+        ) {
+          state.hierarchyExpanded.delete(k);
+        }
+      } else if (pathKey.startsWith("lib-file:")) {
+        const fileRel = pathKey.slice("lib-file:".length);
+        if (k.startsWith(`lib-def:${fileRel}:`)) {
+          state.hierarchyExpanded.delete(k);
+        }
+      }
+    }
+  }
+
+  function toggleHierPathKey(pathKey) {
+    if (!pathKey) return;
+    if (state.hierarchyExpanded.has(pathKey)) {
+      collapseHierPathKey(pathKey);
+    } else {
+      state.hierarchyExpanded.add(pathKey);
+    }
+  }
+
+  function syncHierToggleButton(openBranchCount) {
+    const hasOpen = openBranchCount > 0;
+    state.hierHasOpenBranch = hasOpen;
+    if (!els.btnHierCollapseAll) return;
+    const label = hasOpen ? "Collapse All" : "Explode All";
+    els.btnHierCollapseAll.textContent = label;
+    els.btnHierCollapseAll.setAttribute("aria-pressed", hasOpen ? "true" : "false");
+    els.btnHierCollapseAll.title = hasOpen
+      ? "Collapse all paths and reset selection and view"
+      : "Recursively open all available paths from displayed roots";
+  }
+
+  function buildHierarchyModel() {
+    const idx = state.sharedIndex;
+    const { hierPageSize, hierDomCap, hierMaxDepth } = getRuntimeOpts();
+    const files = (state.graph && state.graph.files) || [];
+    const HIER_CARD_W = 228;
+    const HIER_CARD_H = 92;
+
+    let domCapped = false;
+    let depthCapped = false;
+    let pageCapped = false;
+    let totalEstimatedNodes = 0;
+    let renderedCardCount = 0;
+    let renderedOpenBranchCount = 0;
+    let currentSectionId = "entries";
+    const renderedExpandedKeys = new Set();
+    const flatNodes = [];
+
+    function registerNode(nodeSpec, parentChildren) {
+      totalEstimatedNodes += 1;
+      if (renderedCardCount >= hierDomCap) {
+        domCapped = true;
+        return null;
+      }
+      renderedCardCount += 1;
+      nodeSpec.id = nodeSpec.pathKey || `hier-aux-${totalEstimatedNodes}`;
+      nodeSpec.w = HIER_CARD_W;
+      nodeSpec.h = nodeSpec.type === "node" ? HIER_CARD_H : 48;
+      nodeSpec.sectionId = currentSectionId;
+      nodeSpec.children = [];
+      parentChildren.push(nodeSpec);
+      if (nodeSpec.type === "node") {
+        flatNodes.push(nodeSpec);
+        if (nodeSpec.expandable && nodeSpec.expanded) {
+          renderedOpenBranchCount += 1;
+          renderedExpandedKeys.add(nodeSpec.pathKey);
+        }
+      }
+      return nodeSpec;
+    }
+
+    function buildDefChildren(def, parentPathKey, ancestryIds, ancestryLabels, depth, parentChildren) {
+      const steps = Array.isArray(def.steps) ? def.steps : [];
+      if (steps.length === 0) {
+        registerNode(
+          {
+            type: "notice",
+            pathKey: `${parentPathKey}/empty`,
+            depth: depth + 1,
+            text: def.kind === "class" ? "Browse methods in Library & Files" : "No static calls inside block",
+          },
+          parentChildren
+        );
+        return;
+      }
+      const limit = state.hierarchyPageLimits.get(parentPathKey) || hierPageSize;
+      const slice = steps.slice(0, limit);
+      for (let i = 0; i < slice.length; i += 1) {
+        buildStepNode(slice[i], `${parentPathKey}/s${i}`, def.file, ancestryIds, ancestryLabels, depth + 1, parentChildren);
+      }
+      if (steps.length > limit) {
+        pageCapped = true;
+        registerNode(
+          {
+            type: "more",
+            pathKey: `${parentPathKey}/more`,
+            depth: depth + 1,
+            pageKey: parentPathKey,
+            nextLimit: limit + hierPageSize,
+            remaining: steps.length - limit,
+          },
+          parentChildren
+        );
+      }
+    }
+
+    function buildBranchChildren(branchStep, branchPathKey, srcFile, ancestryIds, ancestryLabels, depth, parentChildren) {
+      const arms = Array.isArray(branchStep.branches) ? branchStep.branches : [];
+      for (let i = 0; i < arms.length; i += 1) {
+        const arm = arms[i];
+        const armKey = `${branchPathKey}/b${i}`;
+        const armSteps = Array.isArray(arm.steps) ? arm.steps : [];
+        const hasChildren = armSteps.length > 0;
+        const expanded = hasChildren && state.hierarchyExpanded.has(armKey);
+        const armNode = registerNode(
+          {
+            type: "node",
+            pathKey: armKey,
+            parentPathKey: branchPathKey,
+            depth: depth + 1,
+            expandable: hasChildren,
+            expanded,
+            kindBadge: "ALT",
+            badgeClass: "branch",
+            label: arm.label,
+            subtitle: `${srcFile}:L${arm.line || branchStep.line || 1}`,
+            meta: hasChildren ? `${armSteps.length} step${armSteps.length === 1 ? "" : "s"} · source order` : "no static calls",
+            filePath: srcFile,
+            line: arm.line || branchStep.line || 1,
+            ancestryLabels: [...ancestryLabels, arm.label],
+            diags: [],
+          },
+          parentChildren
+        );
+        if (armNode && expanded) {
+          const limit = state.hierarchyPageLimits.get(armKey) || hierPageSize;
+          for (let j = 0; j < Math.min(armSteps.length, limit); j += 1) {
+            buildStepNode(armSteps[j], `${armKey}/s${j}`, srcFile, ancestryIds, [...ancestryLabels, arm.label], depth + 2, armNode.children);
+          }
+          if (armSteps.length > limit) {
+            pageCapped = true;
+            registerNode(
+              {
+                type: "more",
+                pathKey: `${armKey}/more`,
+                depth: depth + 2,
+                pageKey: armKey,
+                nextLimit: limit + hierPageSize,
+                remaining: armSteps.length - limit,
+              },
+              armNode.children
+            );
+          }
+        }
+      }
+    }
+
+    function buildStepNode(step, stepPathKey, srcFile, ancestryIds, ancestryLabels, depth, parentChildren) {
+      if (step.kind === "branch") {
+        const branchCount = (step.branches || []).length;
+        const expanded = branchCount > 0 && state.hierarchyExpanded.has(stepPathKey);
+        const bNode = registerNode(
+          {
+            type: "node",
+            pathKey: stepPathKey,
+            depth,
+            expandable: branchCount > 0,
+            expanded,
+            kindBadge: step.branchKind === "try" ? "TRY/EXCEPT" : "IF/ELSE",
+            badgeClass: "branch",
+            label: step.label || "branch",
+            subtitle: `${srcFile}:L${step.line || 1}`,
+            meta: `${branchCount} path${branchCount === 1 ? "" : "s"} (source order)`,
+            filePath: srcFile,
+            line: step.line || 1,
+            ancestryLabels: [...ancestryLabels, step.label || "branch"],
+            diags: [],
+          },
+          parentChildren
+        );
+        if (bNode && expanded) {
+          buildBranchChildren(step, stepPathKey, srcFile, ancestryIds, ancestryLabels, depth, bNode.children);
+        }
+        return;
+      }
+
+      const status = step.status || "unresolved";
+      const targetDefId = step.targetDefId || null;
+      const targetDef = targetDefId ? idx.defById.get(targetDefId) : null;
+
+      if (status === "resolved" && targetDef) {
+        const targetStepsCount = Array.isArray(targetDef.steps) ? targetDef.steps.length : 0;
+        const isCycle = ancestryIds.includes(targetDef.id);
+        const atDepthCap = depth >= hierMaxDepth;
+        if (atDepthCap && !isCycle && targetStepsCount > 0) {
+          depthCapped = true;
+        }
+        const canExpand = !isCycle && !atDepthCap && targetStepsCount > 0;
+        const expanded = canExpand && state.hierarchyExpanded.has(stepPathKey);
+        const ownDiags = idx.diagsByDef.get(targetDef.id) || [];
+        const dispName = targetDef.qualname || targetDef.name;
+        const nextLabels = [...ancestryLabels, `${dispName} @ L${step.line}`];
+
+        const stepKindBadge =
+          isCycle ? "CYCLE"
+          : atDepthCap ? "CAP"
+          : step.kind === "stylesheet" ? "STYLE"
+          : step.kind === "css_import" ? "@IMP"
+          : step.kind === "navigation" ? "NAV"
+          : step.kind === "style_match" ? "MATCH"
+          : targetDef.kind === "nested_function" ? "LOCAL"
+          : targetDef.kind === "method" ? "METHOD"
+          : targetDef.kind === "html_element" ? "EL"
+          : targetDef.kind === "style_block" ? "STYLE"
+          : targetDef.kind === "css_rule" ? "RULE"
+          : targetDef.kind === "html_document" ? "PAGE"
+          : targetDef.kind === "css_stylesheet" ? "CSS"
+          : "CALL";
+
+        const cNode = registerNode(
+          {
+            type: "node",
+            pathKey: stepPathKey,
+            depth,
+            expandable: canExpand,
+            expanded,
+            defId: targetDef.id,
+            kindBadge: stepKindBadge,
+            badgeClass: isCycle ? "cycle" : atDepthCap ? "unknown" : targetDef.kind === "html_document" ? "entry" : "",
+            label: isCycle ? `↺ ${dispName}` : dispName,
+            subtitle: `${targetDef.file}:L${targetDef.line}`,
+            meta: isCycle
+              ? "Cycle stopped (no infinite loop)"
+              : atDepthCap
+              ? `Depth limit (${hierMaxDepth}) reached`
+              : targetStepsCount === 0
+              ? `leaf · from L${step.line}`
+              : `${targetStepsCount} link${targetStepsCount === 1 ? "" : "s"} · from L${step.line}`,
+            filePath: targetDef.file,
+            line: targetDef.line,
+            column: targetDef.selectionColumn || targetDef.column || 1,
+            callLine: step.line,
+            callFile: srcFile,
+            diags: ownDiags,
+            ancestryLabels: nextLabels,
+            detail: step.detail || "",
+          },
+          parentChildren
+        );
+        if (cNode && expanded) {
+          buildDefChildren(targetDef, stepPathKey, [...ancestryIds, targetDef.id], nextLabels, depth, cNode.children);
+        }
+        return;
+      }
+
+      const isDyn = status === "dynamic";
+      const isExt = status === "external";
+      registerNode(
+        {
+          type: "node",
+          pathKey: stepPathKey,
+          depth,
+          expandable: false,
+          expanded: false,
+          kindBadge: isDyn ? "DYNAMIC" : isExt ? "STDLIB" : "UNKNOWN",
+          badgeClass: isDyn ? "dynamic" : isExt ? "" : "unknown",
+          label: step.label || "unknown call",
+          subtitle: `${srcFile}:L${step.line || 1}`,
+          meta: isDyn ? "Dynamic dispatch — stopped" : isExt ? "Builtin / stdlib call" : "Target unknown — stopped",
+          filePath: srcFile,
+          line: step.line || 1,
+          column: step.column || 1,
+          diags: [],
+          ancestryLabels: [...ancestryLabels, step.label || "unknown"],
+          detail: step.detail || "",
+        },
+        parentChildren
+      );
+    }
+
+    function buildDefNode(def, pathKey, depth, ancestryLabels, parentChildren) {
+      const steps = Array.isArray(def.steps) ? def.steps : [];
+      const hasSteps = steps.length > 0;
+      const expanded = hasSteps && state.hierarchyExpanded.has(pathKey);
+      const ownDiags = idx.diagsByDef.get(def.id) || [];
+      const isStart = def.kind === "entrypoint" || def.kind === "html_document";
+      const kindBadge = def.kind === "entrypoint"
+        ? "START"
+        : def.kind === "html_document"
+        ? "PAGE"
+        : def.kind === "css_stylesheet"
+        ? "CSS"
+        : def.kind === "html_element"
+        ? "EL"
+        : def.kind === "style_block"
+        ? "STYLE"
+        : def.kind === "css_rule"
+        ? "RULE"
+        : def.kind === "css_atrule"
+        ? "@RULE"
+        : def.kind === "class"
+        ? "CLASS"
+        : def.kind === "method"
+        ? "METHOD"
+        : def.kind === "nested_function"
+        ? "LOCAL"
+        : "FN";
+
+      const dNode = registerNode(
+        {
+          type: "node",
+          pathKey,
+          depth,
+          expandable: hasSteps,
+          expanded,
+          defId: def.id,
+          isStart,
+          kindBadge,
+          badgeClass: isStart ? "entry" : "",
+          label: def.qualname || def.name,
+          subtitle: `${def.file}:L${def.line}`,
+          meta: hasSteps ? `${steps.length} step${steps.length === 1 ? "" : "s"}` : "leaf definition",
+          filePath: def.file,
+          line: def.line,
+          column: def.selectionColumn || def.column || 1,
+          diags: ownDiags,
+          ancestryLabels,
+        },
+        parentChildren
+      );
+      if (dNode && expanded) {
+        buildDefChildren(def, pathKey, [def.id], ancestryLabels, depth, dNode.children);
+      }
+    }
+
+    function buildFileNode(f, depth, parentChildren) {
+      const fKey = `lib-file:${f.id}`;
+      const defs = (idx.defsByFile.get(f.id) || []).filter((d) => !d.parentId || d.kind === "class");
+      const allFileDefs = idx.defsByFile.get(f.id) || [];
+      const hasDefs = allFileDefs.length > 0;
+      const expanded = hasDefs && state.hierarchyExpanded.has(fKey);
+      const fileOwnDiags = idx.fileLevelDiagsByFile.get(f.id) || [];
+
+      const fNode = registerNode(
+        {
+          type: "node",
+          pathKey: fKey,
+          depth,
+          expandable: hasDefs,
+          expanded,
+          kindBadge: "FILE",
+          badgeClass: "file",
+          label: f.name,
+          subtitle: f.path,
+          meta: `${allFileDefs.length} symbol${allFileDefs.length === 1 ? "" : "s"}`,
+          filePath: f.id,
+          line: 1,
+          parseError: f.parseError || null,
+          diags: fileOwnDiags,
+          ancestryLabels: [f.path],
+        },
+        parentChildren
+      );
+      if (fNode && expanded) {
+        const fLimit = state.hierarchyPageLimits.get(fKey) || hierPageSize;
+        const visibleDefs = defs.slice(0, fLimit);
+        for (const d of visibleDefs) {
+          if (d.kind === "class") {
+            const methods = allFileDefs.filter((m) => m.parentId === d.id);
+            const cKey = `lib-def:${f.id}:${d.id}`;
+            const cExpanded = methods.length > 0 && state.hierarchyExpanded.has(cKey);
+            const clsDiags = idx.diagsByDef.get(d.id) || [];
+            const cNode = registerNode(
+              {
+                type: "node",
+                pathKey: cKey,
+                depth: depth + 1,
+                expandable: methods.length > 0,
+                expanded: cExpanded,
+                defId: d.id,
+                kindBadge: "CLASS",
+                badgeClass: "",
+                label: d.name,
+                subtitle: `${f.path}:L${d.line}`,
+                meta: `${methods.length} method${methods.length === 1 ? "" : "s"}`,
+                filePath: f.id,
+                line: d.line,
+                diags: clsDiags,
+                ancestryLabels: [f.path, d.name],
+              },
+              fNode.children
+            );
+            if (cNode && cExpanded) {
+              const mLimit = state.hierarchyPageLimits.get(cKey) || hierPageSize;
+              for (const m of methods.slice(0, mLimit)) {
+                buildDefNode(m, `lib-def:${f.id}:${m.id}`, depth + 2, [f.path, m.qualname], cNode.children);
+              }
+              if (methods.length > mLimit) {
+                pageCapped = true;
+                registerNode(
+                  {
+                    type: "more",
+                    pathKey: `${cKey}/more`,
+                    depth: depth + 2,
+                    pageKey: cKey,
+                    nextLimit: mLimit + hierPageSize,
+                    remaining: methods.length - mLimit,
+                  },
+                  cNode.children
+                );
+              }
+            }
+          } else {
+            buildDefNode(d, `lib-def:${f.id}:${d.id}`, depth + 1, [f.path, d.qualname || d.name], fNode.children);
+          }
+        }
+        if (defs.length > fLimit) {
+          pageCapped = true;
+          registerNode(
+            {
+              type: "more",
+              pathKey: `${fKey}/more`,
+              depth: depth + 1,
+              pageKey: fKey,
+              nextLimit: fLimit + hierPageSize,
+              remaining: defs.length - fLimit,
+            },
+            fNode.children
+          );
+        }
+      }
+    }
+
+    function folderHasVisibleFiles(folder) {
+      if (!folder) return false;
+      if ((folder.files || []).some(isFileVisibleByLanguage)) return true;
+      for (const sub of folder.folders.values()) {
+        if (folderHasVisibleFiles(sub)) return true;
+      }
+      return false;
+    }
+
+    function countVisibleFolderItems(folder) {
+      let count = (folder.files || []).filter(isFileVisibleByLanguage).length;
+      for (const sub of folder.folders.values()) {
+        if (folderHasVisibleFiles(sub)) count += 1;
+      }
+      return count;
+    }
+
+    function buildFolderNode(folder, pathPrefix, depth, parentChildren) {
+      const dirNames = Array.from(folder.folders.keys()).sort();
+      const folderFiles = (folder.files || []).filter(isFileVisibleByLanguage);
+      const combined = [
+        ...dirNames
+          .filter((dn) => folderHasVisibleFiles(folder.folders.get(dn)))
+          .map((dn) => ({ kind: "dir", folder: folder.folders.get(dn) })),
+        ...folderFiles.map((f) => ({ kind: "file", file: f })),
+      ];
+      const containerKey = pathPrefix || "__sec:library";
+      const limit = state.hierarchyPageLimits.get(containerKey) || hierPageSize;
+      const slice = combined.slice(0, limit);
+
+      for (const entry of slice) {
+        if (entry.kind === "dir") {
+          const dKey = `lib-dir:${entry.folder.path}`;
+          const expanded = state.hierarchyExpanded.has(dKey);
+          const count = countVisibleFolderItems(entry.folder);
+          const dirNode = registerNode(
+            {
+              type: "node",
+              pathKey: dKey,
+              depth,
+              expandable: count > 0,
+              expanded: count > 0 && expanded,
+              kindBadge: "PKG",
+              badgeClass: "folder",
+              label: entry.folder.name,
+              subtitle: `${entry.folder.path}/`,
+              meta: `${count} item${count === 1 ? "" : "s"}`,
+              diags: [],
+              ancestryLabels: [entry.folder.path],
+            },
+            parentChildren
+          );
+          if (dirNode && expanded) {
+            buildFolderNode(entry.folder, dKey, depth + 1, dirNode.children);
+          }
+        } else {
+          buildFileNode(entry.file, depth, parentChildren);
+        }
+      }
+
+      if (combined.length > limit) {
+        pageCapped = true;
+        registerNode(
+          {
+            type: "more",
+            pathKey: `${containerKey}/more`,
+            depth,
+            pageKey: containerKey,
+            nextLimit: limit + hierPageSize,
+            remaining: combined.length - limit,
+          },
+          parentChildren
+        );
+      }
+    }
+
+    const sections = [];
+
+    if (state.hierarchyFocusedRoot && state.hierarchyFocusedRoot.kind === "def") {
+      currentSectionId = "focus";
+      const fdef = idx.defById.get(state.hierarchyFocusedRoot.id);
+      if (fdef) {
+        const roots = [];
+        buildDefNode(fdef, `focus:${fdef.id}`, 0, [fdef.qualname || fdef.name], roots);
+        sections.push({ id: "focus", title: "Focused Path", roots });
+      }
+    } else if (state.hierarchyFocusedRoot && state.hierarchyFocusedRoot.kind === "file") {
+      currentSectionId = "focus";
+      const fobj = idx.fileById.get(state.hierarchyFocusedRoot.id);
+      if (fobj) {
+        const roots = [];
+        state.hierarchyExpanded.add(`lib-file:${fobj.id}`);
+        buildFileNode(fobj, 0, roots);
+        sections.push({ id: "focus", title: "Focused File", roots });
+      }
+    }
+
+    currentSectionId = "entries";
+    const entryRoots = [];
+    for (const seed of idx.entrySeeds) {
+      const def = idx.defById.get(seed.defId);
+      const seedFile = def ? idx.fileById.get(def.file) : null;
+      if (def && (!seedFile || isFileVisibleByLanguage(seedFile))) {
+        buildDefNode(def, `entry:${seed.defId}`, 0, [seed.label || def.qualname], entryRoots);
+      }
+    }
+    if (entryRoots.length > 0) {
+      sections.push({ id: "entries", title: `Entry Paths (${entryRoots.length})`, roots: entryRoots });
+    } else {
+      const langs = Array.isArray(state.graph?.languages) ? state.graph.languages : [];
+      const noEntryText =
+        langs.includes("css") && langs.length === 1
+          ? "No HTML entry pages — showing CSS stylesheets in Library & Files"
+          : langs.includes("cpp") && !langs.includes("python") && !langs.includes("html")
+          ? "No main() entry points — showing Library & Files"
+          : isMixedWorkspace()
+          ? "No entry paths — showing Library & Files"
+          : "No __main__ entry points — showing Library & Files";
+      const noticeRoots = [];
+      registerNode(
+        {
+          type: "notice",
+          pathKey: "__notice:no_entries",
+          depth: 0,
+          text: noEntryText,
+        },
+        noticeRoots
+      );
+      sections.push({ id: "entries", title: "Entry Paths (0)", roots: noticeRoots });
+    }
+
+    currentSectionId = "library";
+    const visibleLibFiles = files.filter(isFileVisibleByLanguage);
+    const libRoots = [];
+    if (entryRoots.length > 0) {
+      const libOpen = visibleLibFiles.length > 0 && state.hierarchyExpanded.has("__sec:library");
+      const libRootNode = registerNode(
+        {
+          type: "node",
+          pathKey: "__sec:library",
+          depth: 0,
+          expandable: visibleLibFiles.length > 0,
+          expanded: libOpen,
+          kindBadge: "LIB",
+          badgeClass: "folder",
+          label: "Library & Files",
+          subtitle: `${visibleLibFiles.length} file${visibleLibFiles.length === 1 ? "" : "s"} · ${idx.defById.size} defs`,
+          meta: libOpen ? "expanded — browse all files" : "collapsed — click to browse all files",
+          diags: [],
+          ancestryLabels: ["Library & Files"],
+        },
+        libRoots
+      );
+      if (libRootNode && libOpen) {
+        buildFolderNode(idx.folderRoot, "__sec:library", 1, libRootNode.children);
+      }
+      sections.push({ id: "library", title: `Library & Files (${visibleLibFiles.length})`, roots: libRoots });
+    } else if (visibleLibFiles.length > 0) {
+      // No entry seeds: show top-level library folders/files directly at depth 0 (collapsed initially)
+      buildFolderNode(idx.folderRoot, "__sec:library", 0, libRoots);
+      sections.push({ id: "library", title: `Library & Files (${visibleLibFiles.length})`, roots: libRoots });
+    }
+
+    return {
+      sections,
+      flatNodes,
+      domCapped,
+      depthCapped,
+      pageCapped,
+      totalEstimatedNodes,
+      renderedCardCount,
+      renderedOpenBranchCount,
+      renderedExpandedKeys,
+      hierPageSize,
+      hierDomCap,
+      hierMaxDepth,
+      cardW: HIER_CARD_W,
+      cardH: HIER_CARD_H,
+    };
+  }
+
+  function explodeAllHierarchy() {
+    if (!state.graph || !state.sharedIndex) return;
+    const { hierDomCap, hierMaxDepth } = getRuntimeOpts();
+    const idx = state.sharedIndex;
+    const hasEntries = idx.entrySeeds.length > 0;
+    const phases = hasEntries ? ["primary", "library"] : ["all"];
+    let lastModel = buildHierarchyModel();
+    const maxIters = hierMaxDepth + 8;
+
+    for (const phase of phases) {
+      for (let iter = 0; iter < maxIters && !lastModel.domCapped; iter += 1) {
+        const candidates = lastModel.flatNodes.filter((n) => {
+          if (!n.expandable || n.expanded) return false;
+          if (phase === "primary") return n.sectionId !== "library";
+          if (phase === "library") return n.sectionId === "library";
+          return true;
+        });
+        if (candidates.length === 0) break;
+        const budgetLeft = Math.max(0, hierDomCap - lastModel.renderedCardCount);
+        if (budgetLeft === 0) break;
+        let addedAny = false;
+        for (let i = 0; i < candidates.length && i < budgetLeft; i += 1) {
+          state.hierarchyExpanded.add(candidates[i].pathKey);
+          addedAny = true;
+        }
+        if (!addedAny) break;
+        lastModel = buildHierarchyModel();
+      }
+    }
+
+    state.hierarchyExpanded = new Set(lastModel.renderedExpandedKeys);
+    state.hierUserTransformed = false;
+    renderHierarchyView({ fit: true });
+  }
+
+  function collapseAllHierarchy() {
+    state.hierarchyExpanded = new Set();
+    state.hierarchyPageLimits.clear();
+    state.hierarchyFocusedRoot = null;
+    state.hierarchyHistory = [];
+    state.hierarchySelectedPathKey = null;
+    state.hierarchySelectedItem = null;
+    state.hierUserTransformed = false;
+    renderHierarchyView({ fit: true });
+  }
+
+  function renderHierarchyView(opts = {}) {
+    if (!els.hierarchyTree || !state.graph || !state.sharedIndex) return;
+    state.hierarchyNeedsRender = false;
+
+    const idx = state.sharedIndex;
+    const files = state.graph.files || [];
+
+    if (els.btnHierBack) {
+      els.btnHierBack.classList.toggle("hidden", state.hierarchyHistory.length === 0 && !state.hierarchyFocusedRoot);
+    }
+    if (els.hierarchyBreadcrumbs) {
+      const rootName = state.graph.workspaceRoot?.split(/[\\/]/).filter(Boolean).pop() || "Project";
+      els.hierarchyBreadcrumbs.textContent = state.hierarchyFocusedRoot
+        ? `${rootName} / ${state.hierarchyFocusedRoot.label}`
+        : `${rootName} · ${idx.entrySeeds.length} entry seed(s)`;
+    }
+
+    const model = buildHierarchyModel();
+    const {
+      sections,
+      flatNodes,
+      domCapped,
+      depthCapped,
+      pageCapped,
+      renderedCardCount,
+      renderedOpenBranchCount,
+      hierPageSize,
+      hierDomCap,
+      hierMaxDepth,
+      cardW: HIER_CARD_W,
+      cardH: HIER_CARD_H,
+    } = model;
+
+    syncHierToggleButton(renderedOpenBranchCount);
+
+    // If search/navigation targeted a row past hierDomCap, promote its file to Focused File so it stays reachable & bounded.
+    if (
+      opts.focusPathKey &&
+      opts.fallbackFocusItem &&
+      opts.fallbackFocusItem.fileId &&
+      !opts._focusedFallbackApplied &&
+      !flatNodes.some((r) => r.pathKey === opts.focusPathKey)
+    ) {
+      state.hierarchyFocusedRoot = {
+        kind: "file",
+        id: opts.fallbackFocusItem.fileId,
+        label: opts.fallbackFocusItem.fileId,
+      };
+      renderHierarchyView({ focusPathKey: opts.focusPathKey, _focusedFallbackApplied: true, fit: true });
+      return;
+    }
+
+    if (els.hierarchyCapsBanner) {
+      const caps = [];
+      if (state.graph.analysisProfile === "scalable-summary") caps.push("Scalable summary mode active");
+      if (state.graph.truncated) caps.push(`Files capped at ${files.length}/${state.graph.totalDiscoveredFiles}`);
+      if (state.graph.hierarchy && state.graph.hierarchy.defsTruncated) caps.push("Definitions index capped for memory safety");
+      if (domCapped) caps.push(`Card limit reached (${renderedCardCount}/${hierDomCap} cards shown — collapse branches to narrow)`);
+      if (depthCapped) caps.push(`Depth limit (${hierMaxDepth}) reached on deep branches`);
+      if (pageCapped) caps.push(`Branch items paged at ${hierPageSize} per level`);
+      els.hierarchyCapsBanner.textContent = caps.join(" · ");
+      els.hierarchyCapsBanner.classList.toggle("hidden", caps.length === 0);
+    }
+
+    const layoutTreeFn = window.CircuitLayout && typeof window.CircuitLayout.layoutHierarchyTree === "function"
+      ? window.CircuitLayout.layoutHierarchyTree
+      : null;
+    const treeLayout = layoutTreeFn
+      ? layoutTreeFn(sections, { cardW: HIER_CARD_W, cardH: HIER_CARD_H, colGap: 78, rowGap: 22, rootGap: 34, sectionGap: 44 })
+      : { positions: new Map(), edges: [], sectionHeaders: [], bounds: { minX: 0, minY: 0, width: 800, height: 600 } };
+
+    state.hierBounds = treeLayout.bounds;
+    state.hierPositions = treeLayout.positions;
+
+    // Render SVG card diagram
+    els.hierarchyTree.innerHTML = "";
+    const defsEl = svgEl("defs");
+    for (const mk of [
+      { id: "arrow-hier", color: "#4b5c78" },
+      { id: "arrow-hier-active", color: "#5eead4" },
+    ]) {
+      const marker = svgEl("marker", {
+        id: mk.id,
+        viewBox: "0 0 10 10",
+        refX: 8,
+        refY: 5,
+        markerWidth: 6,
+        markerHeight: 6,
+        orient: "auto",
+      });
+      marker.appendChild(svgEl("path", { d: "M 0 1.5 L 9 5 L 0 8.5 z", fill: mk.color }));
+      defsEl.appendChild(marker);
+    }
+    els.hierarchyTree.appendChild(defsEl);
+
+    const world = svgEl("g", { id: "hierarchy-world" });
+    const edgesLayer = svgEl("g", { class: "hier-edges-layer" });
+    const nodesLayer = svgEl("g", { class: "hier-nodes-layer" });
+    world.appendChild(edgesLayer);
+    world.appendChild(nodesLayer);
+    els.hierarchyTree.appendChild(world);
+
+    for (const sh of treeLayout.sectionHeaders || []) {
+      nodesLayer.appendChild(svgEl("text", { x: sh.x, y: sh.y + 14, class: "hier-section-label" }, sh.title));
+    }
+
+    // One clean directional arrow per direct parent -> child
+    for (const edge of treeLayout.edges || []) {
+      const isActiveEdge = state.hierarchySelectedPathKey === edge.targetId;
+      const eg = svgEl("g", {
+        class: `hier-edge-group${isActiveEdge ? " active" : ""}`,
+        "data-source": edge.sourceId,
+        "data-target": edge.targetId,
+      });
+      eg.appendChild(
+        svgEl("path", {
+          d: edge.d,
+          class: "hier-edge-path",
+          "marker-end": isActiveEdge ? "url(#arrow-hier-active)" : "url(#arrow-hier)",
+        })
+      );
+      edgesLayer.appendChild(eg);
+    }
+
+    let selectedRowObj = null;
+
+    function renderAuxCard(node) {
+      const pos = treeLayout.positions.get(node.id);
+      if (!pos) return;
+      if (node.type === "notice") {
+        const g = svgEl("g", { class: "hier-notice-card", transform: `translate(${pos.x}, ${pos.y})` });
+        g.appendChild(svgEl("rect", { x: 0, y: 0, width: pos.w, height: pos.h, class: "hier-notice-box" }));
+        g.appendChild(svgEl("text", { x: 12, y: 28, class: "chip-subtitle" }, truncate(node.text, 31)));
+        nodesLayer.appendChild(g);
+        return;
+      }
+      if (node.type === "more") {
+        const g = svgEl("g", { class: "hier-more-card", transform: `translate(${pos.x}, ${pos.y})` });
+        g.appendChild(svgEl("rect", { x: 0, y: 0, width: pos.w, height: pos.h, class: "hier-notice-box" }));
+        g.appendChild(
+          svgEl(
+            "text",
+            { x: 12, y: 28, fill: "#5eead4", class: "chip-subtitle" },
+            `Show ${Math.min(hierPageSize, node.remaining)} more (${node.remaining} left)…`
+          )
+        );
+        g.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          state.hierarchyPageLimits.set(node.pageKey, node.nextLimit);
+          renderHierarchyView();
+        });
+        nodesLayer.appendChild(g);
+      }
+    }
+
+    function renderTreeCards(list) {
+      for (const r of list) {
+        if (r.type !== "node") {
+          renderAuxCard(r);
+          renderTreeCards(r.children || []);
+          continue;
+        }
+        const pos = treeLayout.positions.get(r.id);
+        if (!pos) continue;
+
+        const isSelected = state.hierarchySelectedPathKey === r.pathKey;
+        if (isSelected) selectedRowObj = r;
+        r.diagSummary = summarizeDiagsBadge(r.diags);
+        const accent = hierAccentForSpec(r);
+        const sevClass = r.diagSummary
+          ? r.diagSummary.severity === "error"
+            ? " hier-has-error"
+            : " hier-has-warning"
+          : "";
+        const parseClass = r.parseError ? " hier-parse-error" : "";
+        const bodyDiagCls = r.diagSummary
+          ? ` has-diagnostic has-${r.diagSummary.severity}-diag`
+          : "";
+        const bodyRoleCls = r.isStart ? " role-entry" : "";
+
+        const g = createCardBaseSvg({
+          x: pos.x,
+          y: pos.y,
+          w: pos.w,
+          h: pos.h,
+          groupClass: `hier-card${isSelected ? " selected" : ""}${sevClass}${parseClass}`,
+          groupAttrs: {
+            role: "treeitem",
+            "aria-level": String((r.depth || 0) + 1),
+            tabindex: isSelected ? "0" : "-1",
+            "data-path-key": r.pathKey,
+            ...(r.expandable ? { "aria-expanded": r.expanded ? "true" : "false" } : {}),
+            ...(r.defId ? { "data-def-id": r.defId } : {}),
+            ...(r.filePath ? { "data-file-path": r.filePath } : {}),
+          },
+          bodyClass: `${bodyRoleCls}${bodyDiagCls}`.trim(),
+          accent,
+          pinMode: "sides",
+          tooltip: `${r.label} — ${r.subtitle || ""}`,
+          title: r.label,
+          titleX: 13,
+          titleY: 22,
+          titleMax: r.kindBadge && r.kindBadge.length > 5 ? 16 : 20,
+          badge: r.kindBadge
+            ? {
+                text: r.kindBadge,
+                pillBg: r.isStart ? "rgba(94, 234, 212, 0.16)" : "rgba(148, 163, 184, 0.12)",
+                color: r.isStart ? "#5eead4" : accent,
+              }
+            : null,
+          subtitle: r.subtitle || "",
+          subtitleY: 42,
+          subtitleMax: isMixedWorkspace() && r.filePath ? 21 : 28,
+          meta: r.diagSummary ? "" : r.meta || "",
+          metaY: 59,
+          metaMax: 28,
+        });
+
+        if (isMixedWorkspace() && r.filePath && state.sharedIndex) {
+          const hierFile = state.sharedIndex.fileById.get(r.filePath);
+          if (hierFile) {
+            const bInfo = fileLanguageBadgeInfo(hierFile);
+            appendChipLanguageBadge(g, bInfo.lang, pos.w - 10 - bInfo.width, 31, bInfo.text, bInfo.width);
+          }
+        }
+
+        let nextBottomX = 13;
+        if (r.parseError) {
+          const pw = 86;
+          const pg = svgEl("g", { class: "hier-diag-pill", transform: `translate(${nextBottomX}, 65)` });
+          pg.appendChild(svgEl("rect", { x: 0, y: 0, width: pw, height: 19, class: "hier-diag-bg" }));
+          pg.appendChild(svgEl("text", { x: 6, y: 13, class: "hier-diag-txt" }, `Syntax L${r.parseError.line}`));
+          g.appendChild(pg);
+          nextBottomX += pw + 6;
+        } else if (r.diagSummary) {
+          const dw = Math.min(130, Math.max(64, r.diagSummary.text.length * 6.2 + 12));
+          const dg = svgEl("g", {
+            class: `hier-diag-pill${r.diagSummary.severity === "warning" ? " warning" : ""}`,
+            transform: `translate(${nextBottomX}, 65)`,
+          });
+          dg.appendChild(svgEl("title", {}, r.diagSummary.diags[0].message || "Click for issue details"));
+          dg.appendChild(svgEl("rect", { x: 0, y: 0, width: dw, height: 19, class: "hier-diag-bg" }));
+          dg.appendChild(svgEl("text", { x: 6, y: 13, class: "hier-diag-txt" }, truncate(r.diagSummary.text, 18)));
+          dg.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            state.hierarchySelectedPathKey = r.pathKey;
+            state.hierarchySelectedItem = r;
+            renderHierarchyDetail(r);
+            ensureHierNodeVisible(r.pathKey);
+          });
+          g.appendChild(dg);
+          nextBottomX += dw + 6;
+        }
+
+        if (r.filePath) {
+          const lineTxt = `L${r.line || 1}`;
+          const lw = Math.max(32, lineTxt.length * 6.4 + 12);
+          const lg = svgEl("g", { class: "hier-line-btn", transform: `translate(${nextBottomX}, 65)` });
+          lg.appendChild(svgEl("title", {}, `Open ${r.filePath}:${r.line || 1}`));
+          lg.appendChild(svgEl("rect", { x: 0, y: 0, width: lw, height: 19, class: "hier-line-bg" }));
+          lg.appendChild(svgEl("text", { x: lw / 2, y: 13, "text-anchor": "middle", class: "hier-line-txt" }, lineTxt));
+          lg.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            post({
+              type: "openSource",
+              filePath: r.filePath,
+              line: r.line || 1,
+              column: r.column || 1,
+            });
+          });
+          g.appendChild(lg);
+        }
+
+        if (r.expandable) {
+          const tg = svgEl("g", {
+            class: "hier-toggle",
+            role: "button",
+            "aria-label": r.expanded ? `Collapse ${r.label}` : `Expand ${r.label}`,
+            transform: `translate(${pos.w - 31}, 64)`,
+          });
+          tg.appendChild(svgEl("rect", { x: 0, y: 0, width: 22, height: 20, class: "hier-toggle-bg" }));
+          tg.appendChild(
+            svgEl("text", { x: 11, y: 14, "text-anchor": "middle", class: "hier-toggle-txt" }, r.expanded ? "▾" : "▸")
+          );
+          tg.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            toggleHierPathKey(r.pathKey);
+            state.hierarchySelectedPathKey = r.pathKey;
+            state.hierarchySelectedItem = r;
+            renderHierarchyView({ focusPathKey: r.pathKey });
+          });
+          g.appendChild(tg);
+        }
+
+        g.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          state.hierarchySelectedPathKey = r.pathKey;
+          state.hierarchySelectedItem = r;
+          if (r.expandable && !state.hierarchyExpanded.has(r.pathKey)) {
+            state.hierarchyExpanded.add(r.pathKey);
+            renderHierarchyView({ focusPathKey: r.pathKey });
+          } else {
+            els.hierarchyTree.querySelectorAll(".hier-card").forEach((el) => {
+              const act = el.dataset.pathKey === r.pathKey;
+              el.classList.toggle("selected", act);
+              el.setAttribute("tabindex", act ? "0" : "-1");
+            });
+            els.hierarchyTree.querySelectorAll(".hier-edge-group").forEach((eg) => {
+              const act = eg.dataset.target === r.pathKey;
+              eg.classList.toggle("active", act);
+              const ep = eg.querySelector(".hier-edge-path");
+              if (ep) ep.setAttribute("marker-end", act ? "url(#arrow-hier-active)" : "url(#arrow-hier)");
+            });
+            renderHierarchyDetail(r);
+            ensureHierNodeVisible(r.pathKey);
+          }
+        });
+
+        g.addEventListener("dblclick", (ev) => {
+          ev.stopPropagation();
+          if (r.filePath) {
+            post({
+              type: "openSource",
+              filePath: r.filePath,
+              line: r.line || 1,
+              column: r.column || 1,
+            });
+          }
+        });
+
+        nodesLayer.appendChild(g);
+        renderTreeCards(r.children || []);
+      }
+    }
+
+    for (const sec of sections) {
+      renderTreeCards(sec.roots || []);
+    }
+
+    const allTreeItems = els.hierarchyTree.querySelectorAll('[role="treeitem"]');
+    if (allTreeItems.length > 0 && !selectedRowObj) {
+      allTreeItems[0].setAttribute("tabindex", "0");
+    }
+    if (selectedRowObj) {
+      state.hierarchySelectedItem = selectedRowObj;
+      renderHierarchyDetail(selectedRowObj);
+    } else if (!state.hierarchySelectedPathKey) {
+      state.hierarchySelectedItem = null;
+      renderHierarchyDetail(null);
+    } else if (state.hierarchySelectedItem) {
+      renderHierarchyDetail(state.hierarchySelectedItem);
+    }
+
+    if (opts.fit || !state.hierUserTransformed) {
+      fitHierarchyViewport(Boolean(opts.overviewFit));
+    } else {
+      applyHierarchyTransform();
+    }
+
+    const firstKey = allTreeItems.length > 0 ? allTreeItems[0].dataset.pathKey : null;
+    const ensureKey = opts.focusPathKey || (selectedRowObj ? selectedRowObj.pathKey : firstKey);
+    if (ensureKey && (opts.focusPathKey || selectedRowObj || opts.fit || !state.hierUserTransformed)) {
+      ensureHierNodeVisible(ensureKey);
+    }
+
+    if (opts.focusPathKey) {
+      const targetEl = Array.from(allTreeItems).find((el) => el.dataset.pathKey === opts.focusPathKey);
+      if (targetEl && typeof targetEl.focus === "function") {
+        targetEl.focus();
+      }
+    }
+  }
+
+  function renderBreadcrumbs() {
+    const crumbs = state.navigation.breadcrumbs || [];
+    els.breadcrumbs.innerHTML = "";
+    const rootName = state.graph.workspaceRoot?.split(/[\\/]/).filter(Boolean).pop() || "Project";
+    const inFile = state.navigation.view === "file";
+    els.btnBack.classList.toggle("hidden", !inFile);
+    const current = document.createElement("span");
+    current.textContent = inFile ? crumbs.at(-1)?.label || state.navigation.activeFileId : rootName;
+    current.title = current.textContent;
+    els.breadcrumbs.appendChild(current);
+  }
+
+  function renderCurrentView(opts = {}) {
+    if (!state.graph) return;
+    renderBreadcrumbs();
+
+    const layerKey = getCurrentLayerKey();
+    const layerChanged = state.lastWalkthroughLayerKey !== layerKey;
+    els.btnWalkthrough.textContent = "Walkthrough";
+
+    if (state.navigation.view === "file" && state.navigation.activeFileId) {
+      const file = (state.graph.files || []).find((f) => f.id === state.navigation.activeFileId);
+      if (file) {
+        renderFileInternalView(file, opts);
+        if (state.walkthroughActive) {
+          if (layerChanged) {
+            state.walkthroughIndex = 0;
+            state.lastWalkthroughLayerKey = layerKey;
+          }
+          els.walkthroughCard.classList.remove("hidden");
+          renderWalkthroughStep();
+        } else if (state.inspectorOpen && state.selectedId === file.id) {
+          inspectFileNode(file);
+        }
+        return;
+      }
+    }
+
+    renderWorkspaceView(opts);
+    if (state.walkthroughActive) {
+      if (layerChanged) {
+        state.walkthroughIndex = 0;
+        state.lastWalkthroughLayerKey = layerKey;
+      }
+      els.walkthroughCard.classList.remove("hidden");
+      renderWalkthroughStep();
+    }
+  }
+
+  function animatedZoomToFile(fileId, clientX, clientY, startWalkthrough = false) {
+    if (state.isTransitioning) return;
+    state.isTransitioning = true;
+    if (!state.preserveTraceOnNav) {
+      closeInspector();
+    }
+
+    const rect = els.viewport.getBoundingClientRect();
+    const ox = typeof clientX === "number" ? clientX - rect.left : rect.width / 2;
+    const oy = typeof clientY === "number" ? clientY - rect.top : rect.height / 2;
+    els.zoomLayer.style.transformOrigin = `${ox}px ${oy}px`;
+    els.zoomLayer.classList.add("zooming-in");
+
+    setTimeout(() => {
+      post({ type: "openFile", fileId, startWalkthrough: Boolean(startWalkthrough) });
+      els.zoomLayer.classList.remove("zooming-in");
+      els.zoomLayer.style.transformOrigin = "center center";
+      els.zoomLayer.classList.add("entering-file");
+      state.isTransitioning = false;
+      const clearEnter = () => els.zoomLayer.classList.remove("entering-file");
+      const fallbackTimer = setTimeout(clearEnter, 80);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          clearTimeout(fallbackTimer);
+          clearEnter();
+        });
+      });
+    }, 200);
+  }
+
+  function animatedZoomOutToWorkspace() {
+    if (state.isTransitioning) return;
+    state.isTransitioning = true;
+    if (!state.preserveTraceOnNav) {
+      closeInspector();
+    }
+    els.zoomLayer.style.transformOrigin = "center center";
+    els.zoomLayer.classList.add("zooming-out");
+
+    setTimeout(() => {
+      post({ type: "goToWorkspace" });
+      els.zoomLayer.classList.remove("zooming-out");
+      state.isTransitioning = false;
+    }, 200);
+  }
+
+  // Shared pan & zoom interaction for Circuit Map and Hierarchy
+  function bindCanvasPanZoom(vpEl, getTransform, setUserTransformed, applyFn, ignoreSelector, onEmptyClick) {
+    if (!vpEl) return;
+    let dragging = false;
+    let dragMoved = false;
+    let dragStart = { x: 0, y: 0 };
+
+    vpEl.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0 || (ignoreSelector && ev.target.closest(ignoreSelector))) return;
+      const t = getTransform();
+      dragging = true;
+      dragMoved = false;
+      dragStart = { x: ev.clientX - t.x, y: ev.clientY - t.y };
+      vpEl.classList.add("dragging");
+    });
+
+    window.addEventListener("mousemove", (ev) => {
+      if (!dragging) return;
+      const t = getTransform();
+      const nx = ev.clientX - dragStart.x;
+      const ny = ev.clientY - dragStart.y;
+      if (Math.hypot(nx - t.x, ny - t.y) > 4) {
+        dragMoved = true;
+        setUserTransformed(true);
+      }
+      t.x = nx;
+      t.y = ny;
+      applyFn();
+    });
+
+    window.addEventListener("mouseup", (ev) => {
+      if (dragging && !dragMoved && onEmptyClick) {
+        onEmptyClick(ev);
+      }
+      dragging = false;
+      vpEl.classList.remove("dragging");
+    });
+
+    vpEl.addEventListener(
+      "wheel",
+      (ev) => {
+        if (ignoreSelector && ev.target.closest(ignoreSelector)) return;
+        ev.preventDefault();
+        const rect = vpEl.getBoundingClientRect();
+        const factor = ev.deltaY < 0 ? 1.12 : 0.89;
+        setUserTransformed(true);
+        zoomTransformAt(vpEl, getTransform(), factor, ev.clientX - rect.left, ev.clientY - rect.top);
+        applyFn();
+      },
+      { passive: false }
+    );
+  }
+
+  bindCanvasPanZoom(
+    els.viewport,
+    () => state.transform,
+    (v) => { state.userTransformed = v; },
+    applyViewportTransform,
+    "#minimap-container, #walkthrough-card, #zoom-controls, #web-page-controls, #inspector",
+    (ev) => {
+      if (state.inspectorOpen && !ev.target.closest(".chip-group, .wire-group")) {
+        closeInspector();
+      }
+    }
+  );
+
+  bindCanvasPanZoom(
+    els.hierarchyTreeScroll,
+    () => state.hierTransform,
+    (v) => { state.hierUserTransformed = v; },
+    applyHierarchyTransform,
+    "#hierarchy-zoom-controls, #hierarchy-detail",
+    (ev) => {
+      const target = ev.target;
+      const inCard = target && typeof target.closest === "function" && target.closest(".hier-card, .hier-more-card");
+      if (state.hierarchySelectedItem && !inCard) {
+        state.hierarchySelectedPathKey = null;
+        state.hierarchySelectedItem = null;
+        els.hierarchyTree?.querySelectorAll(".hier-card.selected").forEach((el) => el.classList.remove("selected"));
+        els.hierarchyTree?.querySelectorAll(".hier-edge-group.active").forEach((eg) => eg.classList.remove("active"));
+        renderHierarchyDetail(null);
+      }
+    }
+  );
+
+  // Minimap click & drag navigation
+  let minimapDragging = false;
+  els.minimapSvg.addEventListener("mousedown", (ev) => {
+    ev.stopPropagation();
+    minimapDragging = true;
+    panFromMinimapEvent(ev);
+  });
+  window.addEventListener("mousemove", (ev) => {
+    if (!minimapDragging) return;
+    panFromMinimapEvent(ev);
+  });
+  window.addEventListener("mouseup", () => {
+    minimapDragging = false;
+  });
+
+  // Tab & Hierarchy event bindings
+  if (els.tabCircuitMap) {
+    els.tabCircuitMap.addEventListener("click", () => switchTab("circuit"));
+  }
+  if (els.tabHierarchy) {
+    els.tabHierarchy.addEventListener("click", () => switchTab("hierarchy"));
+  }
+  if (els.viewTabs) {
+    els.viewTabs.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowRight" || ev.key === "ArrowLeft" || ev.key === "Home" || ev.key === "End") {
+        ev.preventDefault();
+        const next =
+          ev.key === "Home"
+            ? "circuit"
+            : ev.key === "End"
+            ? "hierarchy"
+            : state.activeTab === "circuit"
+            ? "hierarchy"
+            : "circuit";
+        switchTab(next);
+        const btn = next === "hierarchy" ? els.tabHierarchy : els.tabCircuitMap;
+        if (btn && typeof btn.focus === "function") btn.focus();
+      }
+    });
+  }
+  if (els.btnHierBack) {
+    els.btnHierBack.addEventListener("click", goBackInHierarchy);
+  }
+  if (els.btnHierCollapseAll) {
+    els.btnHierCollapseAll.addEventListener("click", () => {
+      if (state.hierHasOpenBranch) {
+        collapseAllHierarchy();
+      } else {
+        explodeAllHierarchy();
+      }
+    });
+  }
+  if (els.btnHierDetailClose) {
+    els.btnHierDetailClose.addEventListener("click", () => {
+      state.hierarchySelectedPathKey = null;
+      state.hierarchySelectedItem = null;
+      els.hierarchyTree?.querySelectorAll(".hier-card.selected").forEach((el) => el.classList.remove("selected"));
+      renderHierarchyDetail(null);
+    });
+  }
+  if (els.btnHierZoomIn) {
+    els.btnHierZoomIn.addEventListener("click", () => {
+      state.hierUserTransformed = true;
+      zoomTransformAt(els.hierarchyTreeScroll, state.hierTransform, 1.2);
+      applyHierarchyTransform();
+    });
+  }
+  if (els.btnHierZoomOut) {
+    els.btnHierZoomOut.addEventListener("click", () => {
+      state.hierUserTransformed = true;
+      zoomTransformAt(els.hierarchyTreeScroll, state.hierTransform, 0.83);
+      applyHierarchyTransform();
+    });
+  }
+  if (els.btnHierFit) {
+    els.btnHierFit.addEventListener("click", () => {
+      state.hierUserTransformed = false;
+      fitHierarchyViewport(true);
+    });
+  }
+  if (els.hierarchyTree) {
+    const activateTreeEl = (el, doFocus = true) => {
+      if (!el) return;
+      if (doFocus && typeof el.focus === "function") el.focus();
+      if (typeof el.click === "function") el.click();
+      else if (typeof MouseEvent === "function") el.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    };
+    els.hierarchyTree.addEventListener("keydown", (ev) => {
+      const items = Array.from(els.hierarchyTree.querySelectorAll('[role="treeitem"]'));
+      if (items.length === 0) return;
+      const activeEl = items.find((el) => el === document.activeElement) || items.find((el) => el.dataset.pathKey === state.hierarchySelectedPathKey) || items[0];
+      const idx = items.indexOf(activeEl);
+      const pathKey = activeEl ? activeEl.dataset.pathKey : null;
+
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        activateTreeEl(items[Math.min(items.length - 1, idx + 1)]);
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        activateTreeEl(items[Math.max(0, idx - 1)]);
+      } else if (ev.key === "Home") {
+        ev.preventDefault();
+        activateTreeEl(items[0]);
+      } else if (ev.key === "End") {
+        ev.preventDefault();
+        activateTreeEl(items[items.length - 1]);
+      } else if (ev.key === "ArrowRight") {
+        ev.preventDefault();
+        if (!activeEl || !pathKey) return;
+        const expanded = activeEl.getAttribute("aria-expanded");
+        if (expanded === "false") {
+          state.hierarchyExpanded.add(pathKey);
+          state.hierarchySelectedPathKey = pathKey;
+          renderHierarchyView({ focusPathKey: pathKey });
+        } else if (expanded === "true" && idx + 1 < items.length) {
+          const curLevel = Number(activeEl.getAttribute("aria-level") || "1");
+          const nxtLevel = Number(items[idx + 1].getAttribute("aria-level") || "1");
+          if (nxtLevel > curLevel) {
+            activateTreeEl(items[idx + 1]);
+          }
+        }
+      } else if (ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        if (!activeEl || !pathKey) return;
+        const expanded = activeEl.getAttribute("aria-expanded");
+        if (expanded === "true") {
+          collapseHierPathKey(pathKey);
+          state.hierarchySelectedPathKey = pathKey;
+          renderHierarchyView({ focusPathKey: pathKey });
+        } else {
+          const curLevel = Number(activeEl.getAttribute("aria-level") || "1");
+          for (let j = idx - 1; j >= 0; j -= 1) {
+            const pLevel = Number(items[j].getAttribute("aria-level") || "1");
+            if (pLevel < curLevel) {
+              activateTreeEl(items[j]);
+              break;
+            }
+          }
+        }
+      } else if (ev.key === " ") {
+        ev.preventDefault();
+        if (!activeEl || !pathKey) return;
+        if (activeEl.hasAttribute("aria-expanded")) {
+          toggleHierPathKey(pathKey);
+          state.hierarchySelectedPathKey = pathKey;
+          renderHierarchyView({ focusPathKey: pathKey });
+        }
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        if (!activeEl) return;
+        const lineBtn = activeEl.querySelector(".hier-line-btn");
+        if (lineBtn) {
+          activateTreeEl(lineBtn, false);
+        } else if (activeEl.hasAttribute("aria-expanded") && pathKey) {
+          toggleHierPathKey(pathKey);
+          state.hierarchySelectedPathKey = pathKey;
+          renderHierarchyView({ focusPathKey: pathKey });
+        }
+      }
+    });
+  }
+
+  // View popover controls
+  function setViewPopoverOpen(open) {
+    els.viewPopover.classList.toggle("hidden", !open);
+    els.btnView.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  els.btnView.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const isHidden = els.viewPopover.classList.contains("hidden");
+    setViewPopoverOpen(isHidden);
+  });
+
+  // Toolbar, walkthrough, inspector, and search bindings
+  els.btnBack.addEventListener("click", animatedZoomOutToWorkspace);
+  els.btnFit.addEventListener("click", () => {
+    state.userTransformed = false;
+    fitToViewport({ overview: true });
+    if (state.virtualMap) syncVirtualizedMapDom();
+  });
+  els.btnRefresh.addEventListener("click", () => post({ type: "refresh" }));
+  els.btnZoomIn.addEventListener("click", () => zoomByFactor(1.2));
+  els.btnZoomOut.addEventListener("click", () => zoomByFactor(0.83));
+  const changeWebPage = (delta) => {
+    const ctx = state.webPagingContext;
+    if (!ctx || !ctx.active || state.navigation.view !== "file") return;
+    const nextIdx = Math.max(0, Math.min(ctx.totalPages - 1, ctx.pageIdx + delta));
+    if (nextIdx === ctx.pageIdx) return;
+    state.webFilePage.set(ctx.fileId, nextIdx);
+    state.selectedId = null;
+    state.lastSelectionContext = null;
+    closeInspector();
+    renderCurrentView({ preserveTransform: false });
+  };
+  els.btnWebPrevPage?.addEventListener("click", () => changeWebPage(-1));
+  els.btnWebNextPage?.addEventListener("click", () => changeWebPage(1));
+  els.btnInspectorClose.addEventListener("click", closeInspector);
+
+  els.btnFlow.addEventListener("click", () => {
+    state.flowEnabled = !state.flowEnabled;
+    setTogglePill(els.btnFlow, state.flowEnabled ? "On" : "Off", state.flowEnabled);
+    els.viewport.classList.toggle("flow-disabled", !state.flowEnabled);
+  });
+
+  els.btnWireMode.addEventListener("click", () => {
+    state.wireMode = state.wireMode === "detailed" ? "simple" : "detailed";
+    syncWireModeUi();
+    persistUiState();
+    post({ type: "setWireMode", wireMode: state.wireMode });
+    renderCurrentView({ preserveTransform: true });
+  });
+
+  els.btnMinimap.addEventListener("click", () => {
+    state.minimapEnabled = !state.minimapEnabled;
+    setTogglePill(els.btnMinimap, state.minimapEnabled ? "On" : "Off", state.minimapEnabled);
+    renderMinimap();
+  });
+
+  els.btnWalkthrough.addEventListener("click", () => {
+    if (state.walkthroughActive) {
+      closeWalkthrough();
+    } else {
+      openWalkthrough(0);
+    }
+  });
+
+  els.btnWtPrev.addEventListener("click", () => {
+    if (state.walkthroughIndex > 0) {
+      state.walkthroughIndex -= 1;
+      renderWalkthroughStep();
+    }
+  });
+
+  els.btnWtNext.addEventListener("click", () => {
+    const steps = getActiveWalkthroughSteps();
+    if (state.walkthroughIndex < steps.length - 1) {
+      state.walkthroughIndex += 1;
+      renderWalkthroughStep();
+    } else {
+      closeWalkthrough();
+    }
+  });
+
+  els.btnWtInside.addEventListener("click", () => {
+    const steps = getActiveWalkthroughSteps();
+    const step = steps[state.walkthroughIndex];
+    if (!step) return;
+    if (step.layer === "file") {
+      post({ type: "openSource", filePath: step.filePath, line: step.line || 1 });
+    } else if (step.fileId) {
+      animatedZoomToFile(step.fileId);
+    }
+  });
+
+  els.btnWtClose.addEventListener("click", closeWalkthrough);
+
+  if (els.btnWtReturn) {
+    els.btnWtReturn.addEventListener("click", () => {
+      state.activeFunctionWalkthrough = null;
+      post({ type: "clearFunctionWalkthrough" });
+      state.walkthroughIndex = 0;
+      state.lastWalkthroughLayerKey = getCurrentLayerKey();
+      const steps = getActiveWalkthroughSteps();
+      if (steps.length > 0) {
+        renderWalkthroughStep();
+      } else {
+        closeWalkthrough();
+      }
+    });
+  }
+
+  if (els.levelSwitch) {
+    const levelBtns = Array.from(els.levelSwitch.querySelectorAll(".level-btn"));
+    levelBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setExperienceLevel(btn.dataset.level);
+      });
+    });
+    els.levelSwitch.addEventListener("keydown", (ev) => {
+      const levels = presApi.EXPERIENCE_LEVELS || ["beginner", "developer", "expert"];
+      const idx = levels.indexOf(state.experienceLevel);
+      let nextIdx = -1;
+      if (ev.key === "ArrowRight" || ev.key === "ArrowDown") {
+        nextIdx = (idx + 1) % levels.length;
+      } else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") {
+        nextIdx = (idx - 1 + levels.length) % levels.length;
+      } else if (ev.key === "Home") {
+        nextIdx = 0;
+      } else if (ev.key === "End") {
+        nextIdx = levels.length - 1;
+      } else if (ev.key === "Enter" || ev.key === " ") {
+        const focused = levelBtns.find((b) => b === document.activeElement);
+        if (focused) {
+          ev.preventDefault();
+          setExperienceLevel(focused.dataset.level);
+        }
+        return;
+      }
+      if (nextIdx >= 0) {
+        ev.preventDefault();
+        const nextLevel = levels[nextIdx];
+        setExperienceLevel(nextLevel);
+        const targetBtn = levelBtns.find((b) => b.dataset.level === nextLevel);
+        if (targetBtn && typeof targetBtn.focus === "function") {
+          targetBtn.focus();
+        }
+      }
+    });
+  }
+
+  if (els.btnWtMode) {
+    els.btnWtMode.addEventListener("click", () => {
+      if (state.walkthroughMode === "quick") {
+        state.walkthroughMode = "full";
+        if (Array.isArray(state.walkthroughFull)) {
+          state.walkthroughIndex = 0;
+          renderWalkthroughStep();
+        } else {
+          post({ type: "requestFullWalkthrough" });
+        }
+      } else {
+        state.walkthroughMode = "quick";
+        state.walkthroughFull = null;
+        state.walkthroughIndex = 0;
+        renderWalkthroughStep();
+      }
+    });
+  }
+
+  els.searchInput.addEventListener("input", (ev) => renderSearchResults(ev.target.value));
+  els.searchInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      const firstBtn = els.searchResults.querySelector(".search-item");
+      if (firstBtn && !els.searchResults.classList.contains("hidden")) {
+        firstBtn.click();
+      }
+    }
+  });
+
+  document.addEventListener("click", (ev) => {
+    if (!ev.target.closest(".search-box")) {
+      els.searchResults.classList.add("hidden");
+    }
+    if (!ev.target.closest(".view-menu-wrap")) {
+      setViewPopoverOpen(false);
+    }
+  });
+
+  els.btnOpenSource.addEventListener("click", () => {
+    if (state.openSourceTarget) {
+      post({
+        type: "openSource",
+        filePath: state.openSourceTarget.filePath,
+        line: state.openSourceTarget.line,
+        column: state.openSourceTarget.column || 1,
+      });
+    }
+  });
+
+  document.querySelectorAll("[data-filter]").forEach((cb) => {
+    cb.addEventListener("change", (ev) => {
+      const key = ev.target.dataset.filter;
+      closeInspector();
+      state.filters[key] = Boolean(ev.target.checked);
+      renderCurrentView();
+    });
+  });
+
+  if (els.langFilterBar) {
+    els.langFilterBar.querySelectorAll("[data-lang-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextLang = btn.dataset.langFilter || "all";
+        if (state.langFilter === nextLang) return;
+        state.langFilter = nextLang;
+        closeInspector();
+        renderLanguageFilterBar();
+        if (state.activeTab === "circuit" && state.navigation.view === "file") {
+          post({ type: "goToWorkspace" });
+        } else {
+          renderCurrentView({ preserveTransform: false });
+        }
+        if (state.activeTab === "hierarchy") {
+          renderHierarchyView({ fit: true });
+        } else {
+          state.hierarchyNeedsRender = true;
+        }
+      });
+    });
+  }
+
+  els.btnIssuesList?.addEventListener("click", () => renderAllIssuesInspector());
+  els.btnIssuePrev?.addEventListener("click", () => {
+    const diags = state.diagnostics || [];
+    if (diags.length === 0) return;
+    const cur = state.activeDiagId ? diags.findIndex((d) => d.id === state.activeDiagId) : 0;
+    jumpToIssueIndex(cur <= 0 ? diags.length - 1 : cur - 1);
+  });
+  els.btnIssueNext?.addEventListener("click", () => {
+    const diags = state.diagnostics || [];
+    if (diags.length === 0) return;
+    const cur = state.activeDiagId ? diags.findIndex((d) => d.id === state.activeDiagId) : -1;
+    jumpToIssueIndex(cur + 1);
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "/" && document.activeElement !== els.searchInput) {
+      ev.preventDefault();
+      els.searchInput.focus();
+      return;
+    }
+    if ((ev.key === "]" || ev.key === "[") && document.activeElement !== els.searchInput && (state.diagnostics || []).length > 0) {
+      ev.preventDefault();
+      if (ev.key === "]") els.btnIssueNext?.click();
+      else els.btnIssuePrev?.click();
+      return;
+    }
+    if (ev.key === "Escape") {
+      if (!els.viewPopover.classList.contains("hidden")) {
+        setViewPopoverOpen(false);
+      } else if (!els.searchResults.classList.contains("hidden") || document.activeElement === els.searchInput) {
+        els.searchResults.classList.add("hidden");
+        els.searchInput.blur();
+      } else if (state.activeTab === "hierarchy") {
+        if (state.hierarchySelectedItem) {
+          state.hierarchySelectedPathKey = null;
+          state.hierarchySelectedItem = null;
+          els.hierarchyTree?.querySelectorAll(".hier-card.selected").forEach((el) => el.classList.remove("selected"));
+          renderHierarchyDetail(null);
+        }
+      } else if (state.inspectorOpen) {
+        closeInspector();
+      } else if (state.walkthroughActive) {
+        closeWalkthrough();
+      } else if (state.navigation.view === "file") {
+        animatedZoomOutToWorkspace();
+      }
+    }
+  });
+
+  window.addEventListener("resize", () => {
+    if (state.graph && state.activeTab === "circuit") {
+      if (!state.userTransformed) {
+        fitToViewport();
+      }
+      if (state.virtualMap) {
+        syncVirtualizedMapDom();
+      }
+    } else if (state.graph && state.activeTab === "hierarchy" && !state.hierUserTransformed) {
+      fitHierarchyViewport();
+    }
+  });
+
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg.type !== "string") return;
+
+    if (msg.type === "loading") {
+      els.statusSummary.textContent = msg.message || "Scanning...";
+    } else if (msg.type === "error") {
+      els.emptyState.textContent = msg.message || "An error occurred.";
+      els.emptyState.classList.remove("hidden");
+      els.statusSummary.textContent = "Scan failed";
+    } else if (msg.type === "graphData") {
+      closeInspector();
+      clearHighlight();
+      state.selectedId = null;
+      state.lastSelectionContext = null;
+      state.dfIndex = null;
+      state.searchIndex = null;
+      state.workspaceColorTable = null;
+      state.fileColorTables.clear();
+      state.webFilePage.clear();
+      state.webPagingContext = null;
+      syncWebPageControls({ active: false });
+      state.walkthroughFull = null;
+      state.activeFileWalkthrough = null;
+      state.activeFunctionWalkthrough = null;
+      state.pendingFocusDiagId = null;
+      state.pendingFocusNodeId = null;
+      state.pendingFocusCallable = null;
+      state.pendingFocusFileId = null;
+      state.pendingFileDetailId = null;
+      state.fileDetailLru = [];
+      state.userTransformed = false;
+      state.hierUserTransformed = false;
+      state.hierarchyFocusedRoot = null;
+      state.hierarchyHistory = [];
+      state.hierarchySelectedPathKey = null;
+      state.hierarchySelectedItem = null;
+      state.hierarchyExpanded = new Set();
+      state.hierarchyPageLimits.clear();
+      state.hierarchyNeedsRender = true;
+      state.langFilter = "all";
+      state.activeUnknownCallId = null;
+      state.activeUnknownGroupCalls = null;
+      if (msg.experienceLevel) {
+        state.experienceLevel = dfApi.normalizeLevel(msg.experienceLevel);
+      }
+      if (msg.wireMode === "simple" || msg.wireMode === "detailed") {
+        state.wireMode = msg.wireMode;
+      }
+      syncLevelButtons(state.experienceLevel);
+      syncWireModeUi();
+      syncWalkthroughTabVisibility();
+      persistUiState();
+      state.graph = msg.graph;
+      state.diagnosticsMeta = msg.diagnosticsMeta || (msg.graph && msg.graph.diagnosticsMeta) || null;
+      state.diagnostics = Array.isArray(msg.graph && msg.graph.diagnostics) ? msg.graph.diagnostics : [];
+      state.sharedIndex = buildSharedIndex(msg.graph);
+      state.dfIndex = dfApi.buildDataFlowIndex(msg.graph && msg.graph.dataFlow);
+      state.navigation = msg.navigation || state.navigation;
+      state.walkthrough = Array.isArray(msg.walkthrough) ? msg.walkthrough : [];
+      state.walkthroughFull = Array.isArray(msg.walkthroughFull) ? msg.walkthroughFull : null;
+      state.walkthroughMode = "quick";
+      state.activeFileWalkthrough = Array.isArray(msg.fileWalkthrough) ? msg.fileWalkthrough : null;
+      renderProviderNotices();
+      updateIssuesNav();
+      renderCurrentView();
+      if (state.activeTab === "hierarchy") {
+        renderHierarchyView();
+      }
+    } else if (msg.type === "fileDetailData") {
+      const wasWaitingInitial = state.pendingFileDetailId === msg.fileId;
+      applyFileDetailPayload(msg);
+      if (wasWaitingInitial) {
+        state.pendingFileDetailId = null;
+      }
+      if (state.navigation.view === "file" && state.navigation.activeFileId === msg.fileId) {
+        renderCurrentView({ preserveTransform: !wasWaitingInitial });
+      }
+    } else if (msg.type === "diagnosticsPatch") {
+      if (!state.graph) return;
+      if (msg.diagnosticsMeta) {
+        state.diagnosticsMeta = msg.diagnosticsMeta;
+        state.graph.diagnosticsMeta = msg.diagnosticsMeta;
+      }
+      const changed = msg.replaceAll ? msg.files || {} : msg.changedFiles || {};
+      const nextAll = [];
+      for (const file of state.graph.files || []) {
+        if (msg.replaceAll || Object.prototype.hasOwnProperty.call(changed, file.id)) {
+          const items = Array.isArray(changed[file.id]) ? changed[file.id] : [];
+          file.diagnostics = items;
+          file.metrics = file.metrics || {};
+          file.metrics.diagnosticCount = items.length;
+        }
+        if (Array.isArray(file.diagnostics)) {
+          for (const d of file.diagnostics) nextAll.push(d);
+        }
+      }
+      state.diagnostics = nextAll;
+      state.graph.diagnostics = nextAll;
+      state.graph.summary = state.graph.summary || {};
+      state.graph.summary.diagnosticCount = nextAll.length;
+      if (state.sharedIndex) {
+        reindexSharedDiagnostics(state.sharedIndex, state.graph);
+      }
+
+      const wasInspectingDiag =
+        state.inspectorOpen && state.lastSelectionContext && state.lastSelectionContext.type === "diagnostic";
+      const diagMode = wasInspectingDiag ? state.lastSelectionContext.mode : null;
+      const prevActiveDiagId = state.activeDiagId;
+
+      if (wasInspectingDiag && diagMode === "wire") {
+        const stillExists = prevActiveDiagId && nextAll.some((d) => d.id === prevActiveDiagId);
+        if (!stillExists) {
+          closeInspector();
+          updateIssuesNav();
+          renderCurrentView({ preserveTransform: true });
+          if (state.activeTab === "hierarchy") renderHierarchyView();
+          else state.hierarchyNeedsRender = true;
+          return;
+        }
+      } else if (wasInspectingDiag && diagMode === "all" && nextAll.length === 0) {
+        closeInspector();
+        updateIssuesNav();
+        renderCurrentView({ preserveTransform: true });
+        if (state.activeTab === "hierarchy") renderHierarchyView();
+        else state.hierarchyNeedsRender = true;
+        return;
+      }
+
+      updateIssuesNav();
+      renderCurrentView({ preserveTransform: true });
+      if (state.activeTab === "hierarchy") {
+        renderHierarchyView();
+      } else {
+        state.hierarchyNeedsRender = true;
+      }
+
+      if (wasInspectingDiag && diagMode === "wire" && prevActiveDiagId) {
+        const wire = findDanglingWireForDiag(prevActiveDiagId);
+        if (wire) {
+          state.selectedId = wire.spec.id;
+          state.activeWireGroupDiags = wire.spec.diagnostics;
+          inspectDiagnostics(wire.spec.diagnostics, prevActiveDiagId);
+          updateSelectionClasses();
+        } else {
+          const diag = nextAll.find((d) => d.id === prevActiveDiagId);
+          if (diag) {
+            inspectDiagnostics([diag], diag.id);
+          } else {
+            closeInspector();
+          }
+        }
+      } else if (wasInspectingDiag && diagMode === "all") {
+        if (prevActiveDiagId && !nextAll.some((d) => d.id === prevActiveDiagId)) {
+          state.activeDiagId = nextAll[0] ? nextAll[0].id : null;
+        }
+        renderAllIssuesInspector();
+      } else if (state.inspectorOpen && state.lastSelectionContext && state.lastSelectionContext.type === "file") {
+        const file = state.sharedIndex
+          ? state.sharedIndex.fileById.get(state.lastSelectionContext.fileId)
+          : (state.graph.files || []).find((f) => f.id === state.lastSelectionContext.fileId);
+        if (file) {
+          inspectFileNode(file, fileRoleInfo(file, state.graph.workspaceEdges || []));
+        }
+      }
+    } else if (msg.type === "navigationUpdate") {
+      const keepTrace = state.preserveTraceOnNav && state.activeTrace;
+      const prevNavFileId = state.navigation.activeFileId;
+      state.preserveTraceOnNav = false;
+      state.activeFunctionWalkthrough = null;
+      if (!keepTrace) {
+        state.selectedId = null;
+        state.lastSelectionContext = null;
+        closeInspector();
+      }
+      if (msg.fileDetail) {
+        applyFileDetailPayload(msg.fileDetail);
+      }
+      state.navigation = msg.navigation || state.navigation;
+      if (state.navigation.view !== "file" || state.navigation.activeFileId !== prevNavFileId) {
+        state.webFilePage.clear();
+      }
+      state.activeFileWalkthrough =
+        state.navigation.view === "file" && Array.isArray(msg.fileWalkthrough) ? msg.fileWalkthrough : null;
+      renderCurrentView();
+      if (msg.openWalkthrough || state.pendingTourStart) {
+        state.pendingTourStart = false;
+        openWalkthrough(0);
+      }
+      if (keepTrace) {
+        openInspector();
+        renderValueTraceInspector();
+        applyTraceHighlight();
+      }
+    } else if (msg.type === "fullWalkthroughData") {
+      state.walkthroughFull = Array.isArray(msg.steps) ? msg.steps : [];
+      state.walkthroughMode = "full";
+      state.walkthroughIndex = 0;
+      if (state.walkthroughActive) {
+        renderWalkthroughStep();
+      }
+    } else if (msg.type === "functionWalkthroughData") {
+      state.navigation = msg.navigation || state.navigation;
+      if (Array.isArray(msg.fileWalkthrough)) {
+        state.activeFileWalkthrough = msg.fileWalkthrough;
+      }
+      state.activeFunctionWalkthrough = {
+        fileId: msg.fileId,
+        callableId: msg.callableId,
+        steps: Array.isArray(msg.steps) ? msg.steps : [],
+      };
+      renderCurrentView();
+      openWalkthrough(0);
+    } else if (msg.type === "levelData") {
+      const prevSteps = getActiveWalkthroughSteps();
+      const prevKey = prevSteps[state.walkthroughIndex]?.stepKey || null;
+      if (msg.level) {
+        state.experienceLevel = dfApi.normalizeLevel(msg.level);
+        syncLevelButtons(state.experienceLevel);
+      }
+      if (Array.isArray(msg.walkthrough)) {
+        state.walkthrough = msg.walkthrough;
+      }
+      if (Array.isArray(msg.walkthroughFull)) {
+        state.walkthroughFull = msg.walkthroughFull;
+      } else if (state.walkthroughMode === "quick") {
+        state.walkthroughFull = null;
+      }
+      if (msg.fileWalkthrough !== undefined) {
+        state.activeFileWalkthrough = Array.isArray(msg.fileWalkthrough) ? msg.fileWalkthrough : null;
+      }
+      if (state.activeFunctionWalkthrough && Array.isArray(msg.functionWalkthrough)) {
+        state.activeFunctionWalkthrough.steps = msg.functionWalkthrough;
+      }
+      refreshCurrentContextForLevel();
+      if (state.walkthroughActive) {
+        const nextSteps = getActiveWalkthroughSteps();
+        if (prevKey) {
+          const matchIdx = nextSteps.findIndex((s) => s.stepKey === prevKey);
+          if (matchIdx >= 0) state.walkthroughIndex = matchIdx;
+        }
+        state.walkthroughIndex = Math.max(0, Math.min(state.walkthroughIndex, Math.max(0, nextSteps.length - 1)));
+        renderWalkthroughStep();
+      }
+    }
+  });
+
+  syncLevelButtons(state.experienceLevel);
+  syncWireModeUi();
+  syncWalkthroughTabVisibility();
+  post({ type: "ready" });
+})();

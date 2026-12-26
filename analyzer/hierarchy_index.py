@@ -1,0 +1,1628 @@
+#!/usr/bin/env python3
+"""
+Compact Call-Path & Hierarchy Indexer for CircuitLens.
+
+Extracts lightweight, AST-free per-file symbol and call-site summaries in a single
+pass so AST trees can be released immediately, then resolves cross-file aliases,
+re-exports, local nested functions, class methods, and conditional call sites
+without eager tree materialization.
+"""
+
+from __future__ import annotations
+
+import ast
+import builtins
+from collections import defaultdict
+from typing import Any
+
+BUILTINS_SET = set(dir(builtins)) | {"super"}
+TRIVIAL_BUILTINS = {
+    "abs", "all", "any", "ascii", "bin", "bool", "breakpoint", "bytearray", "bytes",
+    "callable", "chr", "classmethod", "complex", "dict", "dir", "divmod", "enumerate",
+    "filter", "float", "format", "frozenset", "globals", "hasattr", "hash", "hex",
+    "id", "input", "int", "isinstance", "issubclass", "iter", "len", "list", "locals",
+    "map", "max", "memoryview", "min", "next", "object", "oct", "open", "ord", "pow",
+    "print", "property", "range", "repr", "reversed", "round", "set", "slice", "sorted",
+    "staticmethod", "str", "sum", "super", "tuple", "type", "vars", "zip",
+    "BaseException", "Exception", "ValueError", "TypeError", "KeyError", "IndexError",
+    "AttributeError", "RuntimeError", "OSError", "FileNotFoundError", "StopIteration",
+    "NotImplementedError", "AssertionError",
+}
+COMMON_VALUE_METHODS = {
+    "append", "extend", "insert", "pop", "remove", "clear", "copy", "count", "index",
+    "sort", "reverse", "get", "items", "keys", "values", "update", "setdefault",
+    "strip", "lstrip", "rstrip", "split", "rsplit", "join", "replace", "lower",
+    "upper", "title", "startswith", "endswith", "format", "encode", "decode",
+    "add", "discard", "union", "intersection", "difference", "read", "write",
+    "readline", "readlines", "close", "seek", "flush", "splitlines", "isdigit",
+    "isalpha", "isalnum", "isspace",
+}
+DYNAMIC_CALL_NAMES = {"getattr", "setattr", "delattr", "__import__", "eval", "exec"}
+DYNAMIC_MODULE_CALLS = {("importlib", "import_module"), ("importlib", "reload")}
+
+AMBIGUOUS_TYPE = "__AMBIGUOUS__"
+
+MAX_SCALABLE_DEFS = 500000
+MAX_SCALABLE_WS_EDGES = 250000
+MAX_STEPS_PER_DEF = 80
+MAX_REEXPORT_HOPS = 8
+
+
+def _clip(text: str | None, limit: int = 72) -> str:
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 3] + "..."
+
+
+def _unparse(node: ast.AST | None, limit: int = 64) -> str:
+    if node is None:
+        return ""
+    try:
+        return _clip(ast.unparse(node), limit)
+    except Exception:
+        return ""
+
+
+def _attr_chain(node: ast.AST | None) -> list[str] | None:
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return parts
+    return None
+
+
+def _is_main_guard(stmt: ast.If) -> bool:
+    test = stmt.test
+    if (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+        and len(test.comparators) == 1
+    ):
+        left, right = test.left, test.comparators[0]
+        if isinstance(left, ast.Name) and left.id == "__name__" and isinstance(right, ast.Constant) and right.value == "__main__":
+            return True
+        if isinstance(right, ast.Name) and right.id == "__name__" and isinstance(left, ast.Constant) and left.value == "__main__":
+            return True
+    return False
+
+
+def _is_type_checking_guard(stmt: ast.If) -> bool:
+    test = stmt.test
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
+def _first_doc(node: ast.AST) -> str:
+    if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        return ""
+    doc = ast.get_docstring(node)
+    if not doc:
+        return ""
+    for line in doc.splitlines():
+        s = line.strip()
+        if s:
+            return _clip(s, 110)
+    return ""
+
+
+def _collect_local_vars(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+            names.add(a.arg)
+        if node.args.vararg:
+            names.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            names.add(node.args.kwarg.arg)
+
+    def walk_non_nested(stmts: list[ast.stmt]) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(st.name)
+                continue
+            for sub in ast.walk(st):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub is not st:
+                    continue
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    names.add(sub.id)
+                elif isinstance(sub, ast.ExceptHandler) and sub.name:
+                    names.add(sub.name)
+
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+        walk_non_nested(node.body)
+    elif isinstance(node, list):
+        walk_non_nested(node)
+    return names
+
+
+def _walk_calls_in_expr_order(node: ast.AST) -> list[ast.Call]:
+    """Collect Call nodes inside an expression/statement without descending into nested defs/classes."""
+    calls: list[ast.Call] = []
+
+    def visit(n: ast.AST) -> None:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(n, ast.Call):
+            for arg in n.args:
+                visit(arg)
+            for kw in n.keywords:
+                visit(kw.value)
+            if isinstance(n.func, ast.Call):
+                visit(n.func)
+            elif isinstance(n.func, ast.Attribute):
+                visit(n.func.value)
+            elif isinstance(n.func, ast.Subscript):
+                visit(n.func.value)
+                visit(n.func.slice)
+            calls.append(n)
+            return
+        for child in ast.iter_child_nodes(n):
+            visit(child)
+
+    visit(node)
+    calls.sort(key=lambda c: (getattr(c, "lineno", 1), getattr(c, "col_offset", 0)))
+    return calls
+
+
+def _merge_var_types(base: dict[str, str], branch_maps: list[dict[str, str]]) -> dict[str, str]:
+    merged = dict(base)
+    all_keys: set[str] = set()
+    for bm in branch_maps:
+        all_keys.update(bm.keys())
+    for k in all_keys:
+        vals = {bm[k] for bm in branch_maps if k in bm}
+        if k in base:
+            vals.add(base[k])
+        if len(vals) == 1:
+            merged[k] = next(iter(vals))
+        elif len(vals) > 1:
+            merged[k] = AMBIGUOUS_TYPE
+    return merged
+
+
+def _build_raw_call_record(
+    call: ast.Call,
+    *,
+    rel: str,
+    owner_class: str,
+    local_vars: set[str],
+    nested_defs: dict[str, str],
+    var_types: dict[str, str],
+    top_functions: dict[str, Any],
+    top_classes: dict[str, Any],
+    bindings: dict[str, Any],
+) -> dict[str, Any] | None:
+    line = getattr(call, "lineno", 1)
+    col = (getattr(call, "col_offset", 0) or 0) + 1
+    func = call.func
+
+    if isinstance(func, (ast.Subscript, ast.Call, ast.Lambda)):
+        expr = _unparse(func, 42) or "dynamic"
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": f"{expr}()",
+            "resolution": "dynamic",
+            "detail": f"Dynamic runtime call '{expr}()'",
+        }
+
+    chain = _attr_chain(func)
+    if not chain:
+        if (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Call)
+            and isinstance(func.value.func, ast.Name)
+            and func.value.func.id == "super"
+            and owner_class
+        ):
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": f"super().{func.attr}",
+                "resolution": "super_call",
+                "ownerClass": owner_class,
+                "attr": func.attr,
+            }
+        expr = _unparse(func, 42) or "call"
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": f"{expr}()",
+            "resolution": "dynamic",
+            "detail": f"Dynamic call '{expr}()'",
+        }
+
+    root = chain[0]
+    full = ".".join(chain)
+
+    if (len(chain) == 1 and root in DYNAMIC_CALL_NAMES) or (
+        len(chain) >= 2 and (root, chain[1]) in DYNAMIC_MODULE_CALLS
+    ):
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": f"{full}()",
+            "resolution": "dynamic",
+            "detail": f"Dynamic runtime dispatch via {full}()",
+        }
+
+    if len(chain) == 1:
+        if root in nested_defs:
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": f"{root}()",
+                "resolution": "local_def",
+                "targetDefId": nested_defs[root],
+                "targetFile": rel,
+            }
+        if root in top_functions:
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": f"{root}()",
+                "resolution": "local_def",
+                "targetDefId": top_functions[root]["id"],
+                "targetFile": rel,
+            }
+        if root in top_classes:
+            cls = top_classes[root]
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": f"{root}()",
+                "resolution": "local_class",
+                "targetFile": rel,
+                "className": root,
+                "classDefId": cls["id"],
+            }
+        if root in bindings:
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": f"{root}()",
+                "resolution": "binding_call",
+                "bindingName": root,
+                "bindingId": bindings[root].get("id"),
+                "chain": [root],
+            }
+        if root in TRIVIAL_BUILTINS:
+            return None
+        if root in BUILTINS_SET:
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": f"{root}()",
+                "resolution": "external",
+                "detail": f"Python builtin {root}()",
+            }
+        if root in local_vars:
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": f"{root}()",
+                "resolution": "dynamic",
+                "detail": f"Callback/local callable '{root}' resolved at runtime",
+            }
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": f"{root}()",
+            "resolution": "unresolved",
+            "detail": f"Unresolved identifier '{root}'",
+        }
+
+    # Dotted attribute call: root.attr(...)
+    if root == "self" and owner_class:
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": full,
+            "resolution": "self_method",
+            "ownerClass": owner_class,
+            "methodName": chain[1],
+            "chain": chain,
+        }
+    if root == "cls" and owner_class:
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": full,
+            "resolution": "self_method",
+            "ownerClass": owner_class,
+            "methodName": chain[1],
+            "chain": chain,
+        }
+    if root in top_classes and len(chain) == 2:
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": full,
+            "resolution": "class_method",
+            "targetFile": rel,
+            "className": root,
+            "methodName": chain[1],
+        }
+    if root in bindings:
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": full,
+            "resolution": "binding_attr_call",
+            "bindingName": root,
+            "bindingId": bindings[root].get("id"),
+            "chain": chain,
+        }
+    if root in var_types:
+        vtype = var_types[root]
+        if vtype == AMBIGUOUS_TYPE:
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": f"{full}()",
+                "resolution": "unresolved",
+                "detail": f"Ambiguous receiver type for '{root}' across branches; target not guessed",
+            }
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": full,
+            "resolution": "typed_method",
+            "typeName": vtype,
+            "methodName": chain[1],
+            "chain": chain,
+        }
+    if chain[-1] in COMMON_VALUE_METHODS and root in local_vars:
+        return None
+    if root in local_vars:
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": f"{full}()",
+            "resolution": "unresolved",
+            "detail": f"Untyped receiver '{root}'; target of '.{chain[1]}()' is unknown statically",
+        }
+    return {
+        "kind": "call",
+        "line": line,
+        "column": col,
+        "label": f"{full}()",
+        "resolution": "unresolved",
+        "detail": f"Unresolved attribute call '{full}()'",
+    }
+
+
+def _extract_steps_from_stmts(
+    stmts: list[ast.stmt],
+    *,
+    rel: str,
+    owner_class: str,
+    parent_qual: str,
+    parent_def_id: str,
+    local_vars: set[str],
+    outer_nested: dict[str, str],
+    initial_var_types: dict[str, str],
+    top_functions: dict[str, Any],
+    top_classes: dict[str, Any],
+    bindings: dict[str, Any],
+    out_defs: list[dict[str, Any]],
+    used_def_ids: set[str],
+    depth: int = 0,
+) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    nested_defs = dict(outer_nested)
+    var_types = dict(initial_var_types)
+
+    # Pre-register nested functions at this statement block level (preserving uniqueness)
+    local_nested_nodes: dict[int, tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]] = {}
+    for st in stmts:
+        if isinstance(st, (ast.Import, ast.ImportFrom)):
+            if isinstance(st, ast.Import):
+                for alias in st.names:
+                    lname = alias.asname or alias.name.split(".")[0]
+                    bindings[lname] = {
+                        "id": f"imp:{rel}:{st.lineno}:{lname}",
+                        "module": alias.name,
+                        "localName": lname,
+                        "line": st.lineno,
+                    }
+            else:
+                base_m = st.module or ""
+                for alias in st.names:
+                    if alias.name == "*":
+                        continue
+                    lname = alias.asname or alias.name
+                    bindings[lname] = {
+                        "id": f"imp:{rel}:{st.lineno}:{lname}",
+                        "module": ("." * st.level) + base_m,
+                        "localName": lname,
+                        "line": st.lineno,
+                    }
+            continue
+
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            qual = f"{parent_qual}.{st.name}" if parent_qual else st.name
+            base_id = f"nested:{rel}:{qual}"
+            nid = base_id if base_id not in used_def_ids else f"{base_id}@{st.lineno}"
+            used_def_ids.add(nid)
+            nested_defs[st.name] = nid
+            local_nested_nodes[id(st)] = (st, nid)
+
+    def add_calls_from_node(expr_or_stmt: ast.AST) -> None:
+        for call in _walk_calls_in_expr_order(expr_or_stmt):
+            if len(steps) >= MAX_STEPS_PER_DEF:
+                break
+            rec = _build_raw_call_record(
+                call,
+                rel=rel,
+                owner_class=owner_class,
+                local_vars=local_vars,
+                nested_defs=nested_defs,
+                var_types=var_types,
+                top_functions=top_functions,
+                top_classes=top_classes,
+                bindings=bindings,
+            )
+            if rec is not None:
+                steps.append(rec)
+
+    def update_var_types_from_assign(stmt: ast.stmt) -> None:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            var_name = stmt.targets[0].id
+            new_type: str | None = None
+            if isinstance(stmt.value, ast.Call):
+                ch = _attr_chain(stmt.value.func)
+                if ch and len(ch) == 1 and (ch[0] in top_classes or ch[0] in bindings):
+                    new_type = ch[0]
+            if new_type:
+                prev = var_types.get(var_name)
+                if prev is None:
+                    var_types[var_name] = new_type
+                elif prev != new_type:
+                    var_types[var_name] = AMBIGUOUS_TYPE
+            else:
+                if var_name in var_types:
+                    var_types[var_name] = AMBIGUOUS_TYPE
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            var_name = stmt.target.id
+            ch = _attr_chain(stmt.annotation)
+            if ch and len(ch) == 1 and (ch[0] in top_classes or ch[0] in bindings):
+                prev = var_types.get(var_name)
+                if prev is None:
+                    var_types[var_name] = ch[0]
+                elif prev != ch[0]:
+                    var_types[var_name] = AMBIGUOUS_TYPE
+
+    for idx, st in enumerate(stmts):
+        if (
+            idx == 0
+            and isinstance(st, ast.Expr)
+            and isinstance(st.value, ast.Constant)
+            and isinstance(st.value.value, str)
+        ):
+            continue
+
+        if isinstance(st, (ast.Import, ast.ImportFrom)):
+            if isinstance(st, ast.Import):
+                for alias in st.names:
+                    lname = alias.asname or alias.name.split(".")[0]
+                    bindings[lname] = {
+                        "id": f"imp:{rel}:{st.lineno}:{lname}",
+                        "module": alias.name,
+                        "localName": lname,
+                        "line": st.lineno,
+                    }
+            else:
+                base_m = st.module or ""
+                for alias in st.names:
+                    if alias.name == "*":
+                        continue
+                    lname = alias.asname or alias.name
+                    bindings[lname] = {
+                        "id": f"imp:{rel}:{st.lineno}:{lname}",
+                        "module": ("." * st.level) + base_m,
+                        "localName": lname,
+                        "line": st.lineno,
+                    }
+            continue
+
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if id(st) in local_nested_nodes and depth < 4:
+                fn_node, nid = local_nested_nodes[id(st)]
+                _extract_callable_def(
+                    fn_node,
+                    def_id=nid,
+                    kind="nested_function",
+                    qualname=f"{parent_qual}.{fn_node.name}" if parent_qual else fn_node.name,
+                    owner_class=owner_class,
+                    parent_id=parent_def_id,
+                    rel=rel,
+                    outer_nested=nested_defs,
+                    outer_var_types=var_types,
+                    top_functions=top_functions,
+                    top_classes=top_classes,
+                    bindings=bindings,
+                    out_defs=out_defs,
+                    used_def_ids=used_def_ids,
+                    depth=depth + 1,
+                )
+            continue
+
+        if isinstance(st, ast.ClassDef):
+            continue
+
+        if isinstance(st, ast.If):
+            if _is_type_checking_guard(st):
+                continue
+            # Unroll if / elif / else chain
+            branches: list[dict[str, Any]] = []
+            branch_vtypes: list[dict[str, str]] = []
+            cur_if: ast.If | None = st
+            is_first = True
+            while cur_if is not None:
+                add_calls_from_node(cur_if.test)
+                cond_txt = _unparse(cur_if.test, 46) or "condition"
+                lbl = f"if {cond_txt}" if is_first else f"elif {cond_txt}"
+                is_first = False
+                b_steps = _extract_steps_from_stmts(
+                    cur_if.body,
+                    rel=rel,
+                    owner_class=owner_class,
+                    parent_qual=parent_qual,
+                    parent_def_id=parent_def_id,
+                    local_vars=local_vars,
+                    outer_nested=nested_defs,
+                    initial_var_types=var_types,
+                    top_functions=top_functions,
+                    top_classes=top_classes,
+                    bindings=bindings,
+                    out_defs=out_defs,
+                    used_def_ids=used_def_ids,
+                    depth=depth,
+                )
+                branches.append({
+                    "label": lbl,
+                    "line": cur_if.lineno,
+                    "steps": b_steps,
+                })
+                # Track variable assignments inside branch for ambiguity detection
+                bm = dict(var_types)
+                for b_st in cur_if.body:
+                    if isinstance(b_st, ast.Assign) and len(b_st.targets) == 1 and isinstance(b_st.targets[0], ast.Name):
+                        vname = b_st.targets[0].id
+                        if isinstance(b_st.value, ast.Call):
+                            ch = _attr_chain(b_st.value.func)
+                            if ch and len(ch) == 1 and (ch[0] in top_classes or ch[0] in bindings):
+                                bm[vname] = ch[0]
+                            else:
+                                bm[vname] = AMBIGUOUS_TYPE
+                        else:
+                            bm[vname] = AMBIGUOUS_TYPE
+                branch_vtypes.append(bm)
+
+                if len(cur_if.orelse) == 1 and isinstance(cur_if.orelse[0], ast.If):
+                    cur_if = cur_if.orelse[0]
+                else:
+                    if cur_if.orelse:
+                        e_line = getattr(cur_if.orelse[0], "lineno", cur_if.lineno)
+                        e_steps = _extract_steps_from_stmts(
+                            cur_if.orelse,
+                            rel=rel,
+                            owner_class=owner_class,
+                            parent_qual=parent_qual,
+                            parent_def_id=parent_def_id,
+                            local_vars=local_vars,
+                            outer_nested=nested_defs,
+                            initial_var_types=var_types,
+                            top_functions=top_functions,
+                            top_classes=top_classes,
+                            bindings=bindings,
+                            out_defs=out_defs,
+                            used_def_ids=used_def_ids,
+                            depth=depth,
+                        )
+                        branches.append({
+                            "label": "else",
+                            "line": e_line,
+                            "steps": e_steps,
+                        })
+                        em = dict(var_types)
+                        for b_st in cur_if.orelse:
+                            if isinstance(b_st, ast.Assign) and len(b_st.targets) == 1 and isinstance(b_st.targets[0], ast.Name):
+                                vname = b_st.targets[0].id
+                                if isinstance(b_st.value, ast.Call):
+                                    ch = _attr_chain(b_st.value.func)
+                                    if ch and len(ch) == 1 and (ch[0] in top_classes or ch[0] in bindings):
+                                        em[vname] = ch[0]
+                                    else:
+                                        em[vname] = AMBIGUOUS_TYPE
+                                else:
+                                    em[vname] = AMBIGUOUS_TYPE
+                        branch_vtypes.append(em)
+                    cur_if = None
+
+            if branch_vtypes:
+                var_types = _merge_var_types(var_types, branch_vtypes)
+            if any(b["steps"] for b in branches) and len(steps) < MAX_STEPS_PER_DEF:
+                steps.append({
+                    "kind": "branch",
+                    "branchKind": "if",
+                    "line": st.lineno,
+                    "label": branches[0]["label"],
+                    "branches": branches,
+                })
+            continue
+
+        if isinstance(st, ast.Try) or (hasattr(ast, "TryStar") and isinstance(st, ast.TryStar)):
+            t_branches: list[dict[str, Any]] = []
+            body_steps = _extract_steps_from_stmts(
+                st.body,
+                rel=rel,
+                owner_class=owner_class,
+                parent_qual=parent_qual,
+                parent_def_id=parent_def_id,
+                local_vars=local_vars,
+                outer_nested=nested_defs,
+                initial_var_types=var_types,
+                top_functions=top_functions,
+                top_classes=top_classes,
+                bindings=bindings,
+                out_defs=out_defs,
+                used_def_ids=used_def_ids,
+                depth=depth,
+            )
+            t_branches.append({"label": "try", "line": st.lineno, "steps": body_steps})
+            for h in st.handlers:
+                htype = _unparse(h.type, 36) if h.type else ""
+                hlbl = f"except {htype}" if htype else "except"
+                h_steps = _extract_steps_from_stmts(
+                    h.body,
+                    rel=rel,
+                    owner_class=owner_class,
+                    parent_qual=parent_qual,
+                    parent_def_id=parent_def_id,
+                    local_vars=local_vars,
+                    outer_nested=nested_defs,
+                    initial_var_types=var_types,
+                    top_functions=top_functions,
+                    top_classes=top_classes,
+                    bindings=bindings,
+                    out_defs=out_defs,
+                    used_def_ids=used_def_ids,
+                    depth=depth,
+                )
+                t_branches.append({"label": hlbl, "line": h.lineno, "steps": h_steps})
+            if st.orelse:
+                o_steps = _extract_steps_from_stmts(
+                    st.orelse,
+                    rel=rel,
+                    owner_class=owner_class,
+                    parent_qual=parent_qual,
+                    parent_def_id=parent_def_id,
+                    local_vars=local_vars,
+                    outer_nested=nested_defs,
+                    initial_var_types=var_types,
+                    top_functions=top_functions,
+                    top_classes=top_classes,
+                    bindings=bindings,
+                    out_defs=out_defs,
+                    used_def_ids=used_def_ids,
+                    depth=depth,
+                )
+                t_branches.append({"label": "else", "line": st.orelse[0].lineno, "steps": o_steps})
+            if st.finalbody:
+                f_steps = _extract_steps_from_stmts(
+                    st.finalbody,
+                    rel=rel,
+                    owner_class=owner_class,
+                    parent_qual=parent_qual,
+                    parent_def_id=parent_def_id,
+                    local_vars=local_vars,
+                    outer_nested=nested_defs,
+                    initial_var_types=var_types,
+                    top_functions=top_functions,
+                    top_classes=top_classes,
+                    bindings=bindings,
+                    out_defs=out_defs,
+                    used_def_ids=used_def_ids,
+                    depth=depth,
+                )
+                t_branches.append({"label": "finally", "line": st.finalbody[0].lineno, "steps": f_steps})
+            if any(b["steps"] for b in t_branches) and len(steps) < MAX_STEPS_PER_DEF:
+                steps.append({
+                    "kind": "branch",
+                    "branchKind": "try",
+                    "line": st.lineno,
+                    "label": "try / except",
+                    "branches": t_branches,
+                })
+            continue
+
+        if hasattr(ast, "Match") and isinstance(st, ast.Match):
+            add_calls_from_node(st.subject)
+            m_branches: list[dict[str, Any]] = []
+            for mc in st.cases:
+                pat = _unparse(mc.pattern, 36) or "_"
+                c_steps = _extract_steps_from_stmts(
+                    mc.body,
+                    rel=rel,
+                    owner_class=owner_class,
+                    parent_qual=parent_qual,
+                    parent_def_id=parent_def_id,
+                    local_vars=local_vars,
+                    outer_nested=nested_defs,
+                    initial_var_types=var_types,
+                    top_functions=top_functions,
+                    top_classes=top_classes,
+                    bindings=bindings,
+                    out_defs=out_defs,
+                    used_def_ids=used_def_ids,
+                    depth=depth,
+                )
+                c_line = mc.body[0].lineno if mc.body else st.lineno
+                m_branches.append({"label": f"case {pat}", "line": c_line, "steps": c_steps})
+            if any(b["steps"] for b in m_branches) and len(steps) < MAX_STEPS_PER_DEF:
+                steps.append({
+                    "kind": "branch",
+                    "branchKind": "match",
+                    "line": st.lineno,
+                    "label": f"match {_unparse(st.subject, 36)}",
+                    "branches": m_branches,
+                })
+            continue
+
+        if isinstance(st, (ast.For, ast.AsyncFor)):
+            add_calls_from_node(st.iter)
+            sub_steps = _extract_steps_from_stmts(
+                st.body + st.orelse,
+                rel=rel,
+                owner_class=owner_class,
+                parent_qual=parent_qual,
+                parent_def_id=parent_def_id,
+                local_vars=local_vars,
+                outer_nested=nested_defs,
+                initial_var_types=var_types,
+                top_functions=top_functions,
+                top_classes=top_classes,
+                bindings=bindings,
+                out_defs=out_defs,
+                used_def_ids=used_def_ids,
+                depth=depth,
+            )
+            steps.extend(sub_steps[: max(0, MAX_STEPS_PER_DEF - len(steps))])
+            continue
+
+        if isinstance(st, ast.While):
+            add_calls_from_node(st.test)
+            sub_steps = _extract_steps_from_stmts(
+                st.body + st.orelse,
+                rel=rel,
+                owner_class=owner_class,
+                parent_qual=parent_qual,
+                parent_def_id=parent_def_id,
+                local_vars=local_vars,
+                outer_nested=nested_defs,
+                initial_var_types=var_types,
+                top_functions=top_functions,
+                top_classes=top_classes,
+                bindings=bindings,
+                out_defs=out_defs,
+                used_def_ids=used_def_ids,
+                depth=depth,
+            )
+            steps.extend(sub_steps[: max(0, MAX_STEPS_PER_DEF - len(steps))])
+            continue
+
+        if isinstance(st, (ast.With, ast.AsyncWith)):
+            for item in st.items:
+                add_calls_from_node(item.context_expr)
+            sub_steps = _extract_steps_from_stmts(
+                st.body,
+                rel=rel,
+                owner_class=owner_class,
+                parent_qual=parent_qual,
+                parent_def_id=parent_def_id,
+                local_vars=local_vars,
+                outer_nested=nested_defs,
+                initial_var_types=var_types,
+                top_functions=top_functions,
+                top_classes=top_classes,
+                bindings=bindings,
+                out_defs=out_defs,
+                used_def_ids=used_def_ids,
+                depth=depth,
+            )
+            steps.extend(sub_steps[: max(0, MAX_STEPS_PER_DEF - len(steps))])
+            continue
+
+        add_calls_from_node(st)
+        update_var_types_from_assign(st)
+
+    return steps
+
+
+def _extract_callable_def(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    def_id: str,
+    kind: str,
+    qualname: str,
+    owner_class: str,
+    parent_id: str,
+    rel: str,
+    outer_nested: dict[str, str],
+    outer_var_types: dict[str, str],
+    top_functions: dict[str, Any],
+    top_classes: dict[str, Any],
+    bindings: dict[str, Any],
+    out_defs: list[dict[str, Any]],
+    used_def_ids: set[str],
+    depth: int = 0,
+) -> None:
+    local_vars = _collect_local_vars(fn_node)
+    var_types = dict(outer_var_types)
+    for arg in fn_node.args.posonlyargs + fn_node.args.args + fn_node.args.kwonlyargs:
+        ch = _attr_chain(arg.annotation) if arg.annotation else None
+        if ch and len(ch) == 1 and (ch[0] in top_classes or ch[0] in bindings):
+            var_types[arg.arg] = ch[0]
+
+    steps = _extract_steps_from_stmts(
+        fn_node.body,
+        rel=rel,
+        owner_class=owner_class,
+        parent_qual=qualname,
+        parent_def_id=def_id,
+        local_vars=local_vars,
+        outer_nested=outer_nested,
+        initial_var_types=var_types,
+        top_functions=top_functions,
+        top_classes=top_classes,
+        bindings=dict(bindings),
+        out_defs=out_defs,
+        used_def_ids=used_def_ids,
+        depth=depth,
+    )
+
+    args = [a.arg for a in fn_node.args.args if a.arg not in ("self", "cls")] if owner_class else [a.arg for a in fn_node.args.args]
+    rec: dict[str, Any] = {
+        "id": def_id,
+        "file": rel,
+        "kind": kind,
+        "name": fn_node.name,
+        "qualname": qualname,
+        "line": fn_node.lineno,
+        "endLine": getattr(fn_node, "end_lineno", fn_node.lineno) or fn_node.lineno,
+        "args": args[:8],
+        "steps": steps,
+    }
+    if isinstance(fn_node, ast.AsyncFunctionDef):
+        rec["isAsync"] = True
+    if owner_class:
+        rec["ownerClass"] = owner_class
+    if parent_id:
+        rec["parentId"] = parent_id
+    doc = _first_doc(fn_node)
+    if doc:
+        rec["docstring"] = doc
+    out_defs.append(rec)
+
+
+def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
+    """
+    Extract compact AST-free call-path definitions & guarded entry blocks for one file.
+    Safe to run immediately after ast.parse() before releasing the AST tree.
+    """
+    rel = file_info["id"]
+    tree = file_info.get("tree")
+    if tree is None:
+        return {"definitions": [], "entrySeeds": [], "topLevelCallEdges": []}
+
+    top_functions = file_info.get("functions", {})
+    top_classes = file_info.get("classes", {})
+    bindings = file_info.get("bindings", {})
+
+    out_defs: list[dict[str, Any]] = []
+    entry_seeds: list[dict[str, Any]] = []
+    used_def_ids: set[str] = set()
+
+    # Track top-level module var types (for calls inside if __name__ == '__main__' or __main__.py)
+    mod_var_types: dict[str, str] = {}
+    mod_locals = _collect_local_vars(tree)
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            cid = f"fn:{rel}:{stmt.name}"
+            if cid in used_def_ids:
+                cid = f"{cid}@{stmt.lineno}"
+            used_def_ids.add(cid)
+            _extract_callable_def(
+                stmt,
+                def_id=cid,
+                kind="function",
+                qualname=stmt.name,
+                owner_class="",
+                parent_id="",
+                rel=rel,
+                outer_nested={},
+                outer_var_types={},
+                top_functions=top_functions,
+                top_classes=top_classes,
+                bindings=bindings,
+                out_defs=out_defs,
+                used_def_ids=used_def_ids,
+            )
+        elif isinstance(stmt, ast.ClassDef):
+            cls_id = f"cls:{rel}:{stmt.name}"
+            used_def_ids.add(cls_id)
+            cls_info = top_classes.get(stmt.name, {})
+            bases_raw: list[str] = []
+            for b in stmt.bases:
+                ch = _attr_chain(b)
+                if ch:
+                    bases_raw.append(".".join(ch))
+            out_defs.append({
+                "id": cls_id,
+                "file": rel,
+                "kind": "class",
+                "name": stmt.name,
+                "qualname": stmt.name,
+                "line": stmt.lineno,
+                "endLine": getattr(stmt, "end_lineno", stmt.lineno) or stmt.lineno,
+                "basesRaw": bases_raw,
+                "steps": [],
+            })
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    qual = f"{stmt.name}.{item.name}"
+                    mid = f"method:{rel}:{qual}"
+                    if mid in used_def_ids:
+                        mid = f"{mid}@{item.lineno}"
+                    used_def_ids.add(mid)
+                    _extract_callable_def(
+                        item,
+                        def_id=mid,
+                        kind="method",
+                        qualname=qual,
+                        owner_class=stmt.name,
+                        parent_id=cls_id,
+                        rel=rel,
+                        outer_nested={},
+                        outer_var_types={},
+                        top_functions=top_functions,
+                        top_classes=top_classes,
+                        bindings=bindings,
+                        out_defs=out_defs,
+                        used_def_ids=used_def_ids,
+                    )
+
+    # Extract guarded __main__ blocks (multiple per file supported!)
+    main_guard_idx = 0
+    non_guard_stmts: list[ast.stmt] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.If) and _is_main_guard(stmt):
+            main_guard_idx += 1
+            entry_id = f"entry:{rel}:__main__" if main_guard_idx == 1 else f"entry:{rel}:__main__@{stmt.lineno}"
+            used_def_ids.add(entry_id)
+            end_line = getattr(stmt, "end_lineno", stmt.lineno) or stmt.lineno
+            g_steps = _extract_steps_from_stmts(
+                stmt.body,
+                rel=rel,
+                owner_class="",
+                parent_qual="__main__",
+                parent_def_id=entry_id,
+                local_vars=mod_locals,
+                outer_nested={},
+                initial_var_types=mod_var_types,
+                top_functions=top_functions,
+                top_classes=top_classes,
+                bindings=bindings,
+                out_defs=out_defs,
+                used_def_ids=used_def_ids,
+            )
+            entry_rec = {
+                "id": entry_id,
+                "file": rel,
+                "kind": "entrypoint",
+                "entryKind": "main_guard",
+                "name": "__main__",
+                "qualname": f"{file_info['name']} (__main__)",
+                "line": stmt.lineno,
+                "endLine": end_line,
+                "steps": g_steps,
+            }
+            out_defs.append(entry_rec)
+            entry_seeds.append({
+                "defId": entry_id,
+                "file": rel,
+                "entryKind": "main_guard",
+                "label": f"{rel} :: __main__",
+                "line": stmt.lineno,
+                "endLine": end_line,
+            })
+        else:
+            non_guard_stmts.append(stmt)
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                if isinstance(stmt.value, ast.Call):
+                    ch = _attr_chain(stmt.value.func)
+                    if ch and len(ch) == 1 and (ch[0] in top_classes or ch[0] in bindings):
+                        mod_var_types[stmt.targets[0].id] = ch[0]
+
+    # __main__.py package entry module (if it has top-level calls outside a guard)
+    is_main_module = rel == "__main__.py" or rel.endswith("/__main__.py")
+    if is_main_module and non_guard_stmts:
+        m_steps = _extract_steps_from_stmts(
+            non_guard_stmts,
+            rel=rel,
+            owner_class="",
+            parent_qual="__main__",
+            parent_def_id=f"entry:{rel}:__module__",
+            local_vars=mod_locals,
+            outer_nested={},
+            initial_var_types=mod_var_types,
+            top_functions=top_functions,
+            top_classes=top_classes,
+            bindings=bindings,
+            out_defs=out_defs,
+            used_def_ids=used_def_ids,
+        )
+        if m_steps or main_guard_idx == 0:
+            mod_entry_id = f"entry:{rel}:__module__"
+            first_line = getattr(non_guard_stmts[0], "lineno", 1) if non_guard_stmts else 1
+            last_line = getattr(non_guard_stmts[-1], "end_lineno", file_info.get("lineCount", 1)) or first_line
+            out_defs.append({
+                "id": mod_entry_id,
+                "file": rel,
+                "kind": "entrypoint",
+                "entryKind": "main_module",
+                "name": "__main__.py",
+                "qualname": rel,
+                "line": first_line,
+                "endLine": last_line,
+                "steps": m_steps,
+            })
+            entry_seeds.append({
+                "defId": mod_entry_id,
+                "file": rel,
+                "entryKind": "main_module",
+                "label": f"{rel} (module entry)",
+                "line": first_line,
+                "endLine": last_line,
+            })
+
+    return {
+        "definitions": out_defs,
+        "entrySeeds": entry_seeds,
+    }
+
+
+def link_hierarchy_definitions(
+    summaries_by_file: dict[str, dict[str, Any]],
+    module_index: dict[str, str],
+    resolve_module_fn: Any,
+    *,
+    max_defs: int = MAX_SCALABLE_DEFS,
+) -> dict[str, Any]:
+    """
+    Resolve cross-file aliases, re-exports, class constructors, and method calls
+    across compact file summaries in O(D + calls) with cycle guards and zero ASTs.
+    """
+    # Build lookup indexes across all files
+    top_def_by_file_name: dict[tuple[str, str], dict[str, Any]] = {}
+    def_by_id: dict[str, dict[str, Any]] = {}
+    classes_by_file_name: dict[tuple[str, str], dict[str, Any]] = {}
+    bindings_by_file: dict[str, dict[str, dict[str, Any]]] = {}
+    bindings_by_id: dict[str, dict[str, dict[str, Any]]] = {}
+    prefixes_by_file: dict[str, dict[str, str]] = {}
+    entry_seeds: list[dict[str, Any]] = []
+    truncated_defs = False
+
+    # Recompute import status against current module_index so incremental cache stays 100% fresh on renames/deletes
+    for rel, fsum in summaries_by_file.items():
+        bindings: dict[str, dict[str, Any]] = {}
+        id_bindings: dict[str, dict[str, Any]] = {}
+        mod_prefixes: dict[str, str] = {}
+        for imp in fsum.get("rawImports", []):
+            kind = imp["kind"]
+            is_local = bool(imp.get("isLocal", False))
+            if kind == "import":
+                status, tfile, rmod = resolve_module_fn(imp["module"], 0, rel, module_index)
+                rec = {
+                    "id": imp["id"],
+                    "status": status,
+                    "targetFile": tfile,
+                    "resolvedModule": rmod,
+                    "symbol": None,
+                    "module": imp["module"],
+                    "localName": imp["localName"],
+                    "line": imp["line"],
+                }
+                id_bindings[imp["id"]] = rec
+                if not is_local:
+                    bindings[imp["localName"]] = rec
+                    if status == "resolved" and tfile and imp.get("noAlias"):
+                        mod_prefixes[imp["module"]] = tfile
+            else:
+                base_mod = imp.get("baseModule", "")
+                sym = imp.get("rawSymbol", "")
+                level = imp.get("level", 0)
+                combined = f"{base_mod}.{sym}" if base_mod and sym != "*" else (sym if sym != "*" else base_mod)
+                status, tfile, rmod = resolve_module_fn(combined, level, rel, module_index)
+                is_sub = status == "resolved" and tfile is not None and (
+                    base_mod == "" or rmod.endswith(f".{sym}") or rmod == sym
+                )
+                if not is_sub:
+                    status, tfile, rmod = resolve_module_fn(base_mod, level, rel, module_index)
+                rec = {
+                    "id": imp["id"],
+                    "status": status,
+                    "targetFile": tfile,
+                    "resolvedModule": rmod,
+                    "symbol": None if is_sub else sym,
+                    "module": imp["module"],
+                    "localName": imp["localName"],
+                    "line": imp["line"],
+                    "isStar": sym == "*",
+                }
+                id_bindings[imp["id"]] = rec
+                if sym != "*" and not is_local:
+                    bindings[imp["localName"]] = rec
+        bindings_by_file[rel] = bindings
+        bindings_by_id[rel] = id_bindings
+        prefixes_by_file[rel] = mod_prefixes
+
+        hraw = fsum.get("hierarchyRaw") or {}
+        for d in hraw.get("definitions", []):
+            if len(def_by_id) >= max_defs:
+                truncated_defs = True
+                break
+            d_copy = dict(d)
+            def_by_id[d["id"]] = d_copy
+            if d["kind"] in ("function", "class"):
+                top_def_by_file_name[(rel, d["name"])] = d_copy
+                if d["kind"] == "class":
+                    classes_by_file_name[(rel, d["name"])] = d_copy
+            elif d["kind"] == "method":
+                top_def_by_file_name[(rel, d["qualname"])] = d_copy
+        for seed in hraw.get("entrySeeds", []):
+            entry_seeds.append(seed)
+
+    def resolve_reexport(file_rel: str, symbol: str) -> tuple[str, str | None]:
+        """Follow cross-file re-exports/aliases with cycle guard."""
+        cur_file = file_rel
+        cur_sym: str | None = symbol
+        visited: set[tuple[str, str | None]] = set()
+        for _ in range(MAX_REEXPORT_HOPS):
+            key = (cur_file, cur_sym)
+            if key in visited:
+                return cur_file, cur_sym
+            visited.add(key)
+            if cur_sym is None:
+                return cur_file, None
+            if (cur_file, cur_sym) in top_def_by_file_name:
+                return cur_file, cur_sym
+            b = bindings_by_file.get(cur_file, {}).get(cur_sym)
+            if not b or b["status"] != "resolved" or not b.get("targetFile"):
+                return cur_file, cur_sym
+            cur_file = b["targetFile"]
+            cur_sym = b.get("symbol") or cur_sym
+        return cur_file, cur_sym
+
+    def resolve_class_target(file_rel: str, name: str) -> tuple[str, str] | None:
+        if (file_rel, name) in classes_by_file_name:
+            return (file_rel, name)
+        b = bindings_by_file.get(file_rel, {}).get(name)
+        if b and b["status"] == "resolved" and b.get("targetFile"):
+            tf, sym = resolve_reexport(b["targetFile"], b.get("symbol") or name)
+            if sym and (tf, sym) in classes_by_file_name:
+                return (tf, sym)
+        return None
+
+    def find_method_on_class(cls_file: str, cls_name: str, method_name: str, seen: set[tuple[str, str]] | None = None) -> dict[str, Any] | None:
+        if seen is None:
+            seen = set()
+        if (cls_file, cls_name) in seen:
+            return None
+        seen.add((cls_file, cls_name))
+        m = top_def_by_file_name.get((cls_file, f"{cls_name}.{method_name}"))
+        if m:
+            return m
+        cls_def = classes_by_file_name.get((cls_file, cls_name))
+        if not cls_def:
+            return None
+        for base_raw in cls_def.get("basesRaw", []):
+            parts = base_raw.split(".")
+            if len(parts) == 1:
+                bc = resolve_class_target(cls_file, parts[0])
+                if bc:
+                    found = find_method_on_class(bc[0], bc[1], method_name, seen)
+                    if found:
+                        return found
+        return None
+
+    cross_file_calls: list[tuple[str, str, str, int]] = []  # (src_file, target_file, symbol, line)
+
+    def resolve_step(step: dict[str, Any], src_file: str) -> dict[str, Any]:
+        if step["kind"] == "branch":
+            resolved_branches = []
+            for br in step.get("branches", []):
+                r_steps = [resolve_step(s, src_file) for s in br.get("steps", [])]
+                resolved_branches.append({
+                    "label": br["label"],
+                    "line": br["line"],
+                    "steps": r_steps,
+                })
+            return {
+                "kind": "branch",
+                "branchKind": step.get("branchKind", "if"),
+                "line": step["line"],
+                "label": step["label"],
+                "branches": resolved_branches,
+            }
+
+        res_type = step.get("resolution", "")
+        line = step.get("line", 1)
+        col = step.get("column", 1)
+        label = step.get("label", "")
+
+        if res_type == "local_def":
+            tid = step.get("targetDefId", "")
+            tdef = def_by_id.get(tid)
+            if tdef:
+                return {
+                    "kind": "call",
+                    "line": line,
+                    "column": col,
+                    "label": label,
+                    "status": "resolved",
+                    "targetDefId": tid,
+                    "targetFile": src_file,
+                    "targetLine": tdef["line"],
+                    "targetName": tdef["qualname"],
+                }
+
+        elif res_type == "local_class":
+            cname = step.get("className", "")
+            init_def = top_def_by_file_name.get((src_file, f"{cname}.__init__"))
+            cls_def = classes_by_file_name.get((src_file, cname))
+            tdef = init_def or cls_def
+            if tdef:
+                return {
+                    "kind": "call",
+                    "line": line,
+                    "column": col,
+                    "label": label,
+                    "status": "resolved",
+                    "targetDefId": tdef["id"],
+                    "targetFile": src_file,
+                    "targetLine": tdef["line"],
+                    "targetName": tdef["qualname"],
+                    "isClass": True,
+                }
+
+        elif res_type == "self_method":
+            owner_cls = step.get("ownerClass", "")
+            mname = step.get("methodName", "")
+            mdef = find_method_on_class(src_file, owner_cls, mname)
+            if mdef:
+                if mdef["file"] != src_file:
+                    cross_file_calls.append((src_file, mdef["file"], mdef["qualname"], line))
+                return {
+                    "kind": "call",
+                    "line": line,
+                    "column": col,
+                    "label": f"{owner_cls}.{mname}()",
+                    "status": "resolved",
+                    "targetDefId": mdef["id"],
+                    "targetFile": mdef["file"],
+                    "targetLine": mdef["line"],
+                    "targetName": mdef["qualname"],
+                }
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": label,
+                "status": "unresolved",
+                "detail": f"Method '{mname}' not statically found on {owner_cls}",
+            }
+
+        elif res_type == "super_call":
+            owner_cls = step.get("ownerClass", "")
+            attr = step.get("attr", "")
+            cls_def = classes_by_file_name.get((src_file, owner_cls))
+            if cls_def:
+                for base_raw in cls_def.get("basesRaw", []):
+                    bc = resolve_class_target(src_file, base_raw.split(".")[0])
+                    if bc:
+                        mdef = find_method_on_class(bc[0], bc[1], attr)
+                        if mdef:
+                            if mdef["file"] != src_file:
+                                cross_file_calls.append((src_file, mdef["file"], mdef["qualname"], line))
+                            return {
+                                "kind": "call",
+                                "line": line,
+                                "column": col,
+                                "label": f"super().{attr}()",
+                                "status": "resolved",
+                                "targetDefId": mdef["id"],
+                                "targetFile": mdef["file"],
+                                "targetLine": mdef["line"],
+                                "targetName": mdef["qualname"],
+                            }
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": label,
+                "status": "unresolved",
+                "detail": f"super().{attr} target not statically resolved",
+            }
+
+        elif res_type == "class_method":
+            cname = step.get("className", "")
+            mname = step.get("methodName", "")
+            mdef = find_method_on_class(src_file, cname, mname)
+            if mdef:
+                return {
+                    "kind": "call",
+                    "line": line,
+                    "column": col,
+                    "label": label,
+                    "status": "resolved",
+                    "targetDefId": mdef["id"],
+                    "targetFile": mdef["file"],
+                    "targetLine": mdef["line"],
+                    "targetName": mdef["qualname"],
+                }
+
+        elif res_type == "typed_method":
+            tname = step.get("typeName", "")
+            mname = step.get("methodName", "")
+            ct = resolve_class_target(src_file, tname)
+            if ct:
+                mdef = find_method_on_class(ct[0], ct[1], mname)
+                if mdef:
+                    if mdef["file"] != src_file:
+                        cross_file_calls.append((src_file, mdef["file"], mdef["qualname"], line))
+                    return {
+                        "kind": "call",
+                        "line": line,
+                        "column": col,
+                        "label": f"{ct[1]}.{mname}()",
+                        "status": "resolved",
+                        "targetDefId": mdef["id"],
+                        "targetFile": mdef["file"],
+                        "targetLine": mdef["line"],
+                        "targetName": mdef["qualname"],
+                    }
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": label,
+                "status": "unresolved",
+                "detail": f"Method '.{mname}()' on '{tname}' could not be statically resolved",
+            }
+
+        elif res_type == "binding_call":
+            bname = step.get("bindingName", "")
+            bid = step.get("bindingId")
+            b = (bindings_by_id.get(src_file, {}).get(bid) if bid else None) or bindings_by_file.get(src_file, {}).get(bname)
+            if b:
+                if b["status"] == "resolved" and b.get("targetFile"):
+                    sym = b.get("symbol") or bname
+                    tf, rsym = resolve_reexport(b["targetFile"], sym)
+                    if rsym:
+                        tdef = top_def_by_file_name.get((tf, rsym))
+                        if tdef and tdef["kind"] == "class":
+                            init_def = top_def_by_file_name.get((tf, f"{rsym}.__init__"))
+                            chosen = init_def or tdef
+                            if tf != src_file:
+                                cross_file_calls.append((src_file, tf, rsym, line))
+                            return {
+                                "kind": "call",
+                                "line": line,
+                                "column": col,
+                                "label": label,
+                                "status": "resolved",
+                                "targetDefId": chosen["id"],
+                                "targetFile": tf,
+                                "targetLine": chosen["line"],
+                                "targetName": chosen["qualname"],
+                                "isClass": True,
+                            }
+                        if tdef:
+                            if tf != src_file:
+                                cross_file_calls.append((src_file, tf, rsym, line))
+                            return {
+                                "kind": "call",
+                                "line": line,
+                                "column": col,
+                                "label": label,
+                                "status": "resolved",
+                                "targetDefId": tdef["id"],
+                                "targetFile": tf,
+                                "targetLine": tdef["line"],
+                                "targetName": tdef["qualname"],
+                            }
+                    return {
+                        "kind": "call",
+                        "line": line,
+                        "column": col,
+                        "label": label,
+                        "status": "unresolved",
+                        "detail": f"Imported symbol '{sym}' not defined in {tf}",
+                    }
+                return {
+                    "kind": "call",
+                    "line": line,
+                    "column": col,
+                    "label": label,
+                    "status": b["status"],
+                    "detail": f"Imported from {b['module']} ({b['status']})",
+                }
+
+        elif res_type == "binding_attr_call":
+            bname = step.get("bindingName", "")
+            bid = step.get("bindingId")
+            chain = step.get("chain", [])
+            b = (bindings_by_id.get(src_file, {}).get(bid) if bid else None) or bindings_by_file.get(src_file, {}).get(bname)
+            if b:
+                if b["status"] == "resolved" and b.get("targetFile") and len(chain) >= 2:
+                    tf = b["targetFile"]
+                    sym = chain[1]
+                    mod_prefixes = prefixes_by_file.get(src_file, {})
+                    for plen in range(len(chain) - 1, 0, -1):
+                        pfx = ".".join(chain[:plen])
+                        if pfx in mod_prefixes and plen < len(chain):
+                            tf = mod_prefixes[pfx]
+                            sym = chain[plen]
+                            break
+                    # Check if b imports a class (e.g. from models import Processor; Processor.create())
+                    if b.get("symbol"):
+                        cls_t = resolve_class_target(b["targetFile"], b["symbol"])
+                        if cls_t:
+                            mdef = find_method_on_class(cls_t[0], cls_t[1], chain[1])
+                            if mdef:
+                                if mdef["file"] != src_file:
+                                    cross_file_calls.append((src_file, mdef["file"], mdef["qualname"], line))
+                                return {
+                                    "kind": "call",
+                                    "line": line,
+                                    "column": col,
+                                    "label": label,
+                                    "status": "resolved",
+                                    "targetDefId": mdef["id"],
+                                    "targetFile": mdef["file"],
+                                    "targetLine": mdef["line"],
+                                    "targetName": mdef["qualname"],
+                                }
+                    rtf, rsym = resolve_reexport(tf, sym)
+                    if rsym:
+                        tdef = top_def_by_file_name.get((rtf, rsym))
+                        if tdef and tdef["kind"] == "class":
+                            init_def = top_def_by_file_name.get((rtf, f"{rsym}.__init__"))
+                            chosen = init_def or tdef
+                            if rtf != src_file:
+                                cross_file_calls.append((src_file, rtf, rsym, line))
+                            return {
+                                "kind": "call",
+                                "line": line,
+                                "column": col,
+                                "label": label,
+                                "status": "resolved",
+                                "targetDefId": chosen["id"],
+                                "targetFile": rtf,
+                                "targetLine": chosen["line"],
+                                "targetName": chosen["qualname"],
+                                "isClass": True,
+                            }
+                        if tdef:
+                            if rtf != src_file:
+                                cross_file_calls.append((src_file, rtf, rsym, line))
+                            return {
+                                "kind": "call",
+                                "line": line,
+                                "column": col,
+                                "label": label,
+                                "status": "resolved",
+                                "targetDefId": tdef["id"],
+                                "targetFile": rtf,
+                                "targetLine": tdef["line"],
+                                "targetName": tdef["qualname"],
+                            }
+                    return {
+                        "kind": "call",
+                        "line": line,
+                        "column": col,
+                        "label": label,
+                        "status": "unresolved",
+                        "detail": f"Symbol '{sym}' not statically found in {rtf}",
+                    }
+                return {
+                    "kind": "call",
+                    "line": line,
+                    "column": col,
+                    "label": label,
+                    "status": b["status"],
+                    "detail": f"Call on {b['module']} ({b['status']})",
+                }
+
+        return {
+            "kind": "call",
+            "line": line,
+            "column": col,
+            "label": label,
+            "status": step.get("resolution", "unresolved") if step.get("resolution") in ("dynamic", "external", "unresolved") else "unresolved",
+            "detail": step.get("detail", ""),
+        }
+
+    # Resolve all definitions' steps cleanly
+    definitions_out: list[dict[str, Any]] = []
+    for def_id in sorted(def_by_id.keys()):
+        d = def_by_id[def_id]
+        r_steps = [resolve_step(s, d["file"]) for s in d.get("steps", [])]
+        rec = {
+            "id": d["id"],
+            "file": d["file"],
+            "kind": d["kind"],
+            "name": d["name"],
+            "qualname": d["qualname"],
+            "line": d["line"],
+            "endLine": d["endLine"],
+            "steps": r_steps,
+        }
+        if d.get("args"):
+            rec["args"] = d["args"]
+        if d.get("isAsync"):
+            rec["isAsync"] = True
+        if d.get("ownerClass"):
+            rec["ownerClass"] = d["ownerClass"]
+        if d.get("parentId"):
+            rec["parentId"] = d["parentId"]
+        if d.get("entryKind"):
+            rec["entryKind"] = d["entryKind"]
+        if d.get("docstring"):
+            rec["docstring"] = d["docstring"]
+        definitions_out.append(rec)
+
+    entry_seeds.sort(key=lambda s: (s["file"], s["line"], s["defId"]))
+
+    return {
+        "definitions": definitions_out,
+        "entrySeeds": entry_seeds,
+        "crossFileCalls": cross_file_calls,
+        "bindingsByFile": bindings_by_file,
+        "rawImportBindings": bindings_by_id,
+        "defsTruncated": truncated_defs,
+    }
