@@ -1,0 +1,16 @@
+table.signal-matrix {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+table.signal-matrix th,
+table.signal-matrix td {
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid #2b3847;
+}
+
+@media (min-width: 1200px) {
+  table.signal-matrix {
+    font-size: 0.95rem;
+  }
+}

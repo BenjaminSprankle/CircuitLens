@@ -1,0 +1,9 @@
+/* Hard negative control: duplicate basename legacy/tokens.css, unused by active templates */
+:root {
+  --sf-bg: #111111;
+  --sf-accent: #999999;
+}
+
+.rack-telemetry-card {
+  border-style: dashed;
+}

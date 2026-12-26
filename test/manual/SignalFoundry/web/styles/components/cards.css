@@ -1,0 +1,15 @@
+.rack-telemetry-card {
+  background: var(--sf-surface);
+  border: 1px solid #2b3847;
+  border-radius: 6px;
+  padding: 1rem;
+}
+
+.rack-telemetry-card:hover,
+.rack-telemetry-card:focus-within {
+  border-color: var(--sf-accent);
+}
+
+.rack-telemetry-card[data-state="fault"] {
+  border-left: 4px solid var(--sf-fault);
+}

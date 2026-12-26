@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>SignalFoundry Control Room</title>
+  <link rel="stylesheet" href="../styles/base/tokens.css">
+  <link rel="stylesheet" href="../styles/layout/console.css">
+  <link rel="stylesheet" href="../styles/theme/cycle_a.css">
+</head>
+<body class="sf-console">
+  <header class="console-banner">
+    <div class="banner-inner">
+      <h1>Plant Control Room</h1>
+      <nav class="console-nav">
+        <a href="dashboard.html">Dashboard</a>
+        <a href="node_inspector.html">Inspector</a>
+        <a href="reports/fault_matrix.html">Fault Matrix</a>
+      </nav>
+    </div>
+  </header>
+  <main class="console-shell">
+    <section class="bay-group" data-bay="north">
+      <header class="bay-header">
+        <h2>North Telemetry Bay</h2>
+        <span class="badge-live">ONLINE</span>
+      </header>
+      <div class="bay-columns">
+        <article class="node-bay" id="bay-alpha">
+          <div class="bay-frame">
+            <fieldset class="sensor-cluster">
+              <legend>Rack Alpha</legend>
+              <table class="signal-matrix">
+                <thead>
+                  <tr>
+                    <th>Channel</th>
+                    <th>Amplitude</th>
+                    <th>SNR</th>
+                    <th>State</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr data-severity="low">
+                    <td class="channel-cell"><span>CH-01</span></td>
+                    <td class="metric-cell"><code>12.4</code></td>
+                    <td class="metric-cell"><code>31.2 dB</code></td>
+                    <td class="state-cell"><strong>NOMINAL</strong></td>
+                  </tr>
+                  <tr data-severity="high">
+                    <td class="channel-cell"><span>CH-02</span></td>
+                    <td class="metric-cell"><code>48.9</code></td>
+                    <td class="metric-cell"><code>14.1 dB</code></td>
+                    <td class="state-cell"><strong>FAULT</strong></td>
+                  </tr>
+                  <tr data-severity="medium">
+                    <td class="channel-cell"><span>CH-03</span></td>
+                    <td class="metric-cell"><code>19.7</code></td>
+                    <td class="metric-cell"><code>22.8 dB</code></td>
+                    <td class="state-cell"><strong>DEGRADED</strong></td>
+                  </tr>
+                </tbody>
+              </table>
+              <div class="topology-tree">
+                <ul class="tree-root">
+                  <li class="tree-branch">
+                    <span class="node-label">Node-0</span>
+                    <ul class="tree-children">
+                      <li class="tree-leaf"><span>Link 0-&gt;1</span><em>2.0ms</em></li>
+                      <li class="tree-leaf"><span>Link 0-&gt;2</span><em>1.8ms</em></li>
+                    </ul>
+                  </li>
+                  <li class="tree-branch">
+                    <span class="node-label">Node-4</span>
+                    <ul class="tree-children">
+                      <li class="tree-leaf"><span>Ingress A</span><em>180Mbps</em></li>
+                      <li class="tree-leaf"><span>Ingress B</span><em>210Mbps</em></li>
+                    </ul>
+                  </li>
+                </ul>
+              </div>
+            </fieldset>
+          </div>
+        </article>
+      </div>
+    </section>
+    <footer class="console-footer">
+      <p>SignalFoundry Deterministic Telemetry Grid</p>
+      <small>Offline Verification Console</small>
+    </footer>
+  </main>
+</body>
+</html>

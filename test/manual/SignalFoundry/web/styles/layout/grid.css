@@ -1,0 +1,18 @@
+@import "../base/tokens.css";
+
+#sf-main-grid.panel-grid {
+  display: block;
+  padding: 1rem;
+}
+
+@supports (display: grid) {
+  #sf-main-grid.panel-grid {
+    display: grid;
+    grid-template-columns: 240px 1fr;
+    gap: 1.25rem;
+  }
+}
+
+.panel-grid > .dashboard-main {
+  min-width: 0;
+}

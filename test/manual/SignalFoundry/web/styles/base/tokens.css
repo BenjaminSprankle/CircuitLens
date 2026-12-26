@@ -1,0 +1,21 @@
+:root {
+  --sf-bg: #0f141a;
+  --sf-surface: #18202a;
+  --sf-accent: #38bdf8;
+  --sf-fault: #ef4444;
+  --sf-text: #e2e8f0;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --sf-bg: #f8fafc;
+    --sf-surface: #ffffff;
+    --sf-text: #0f172a;
+  }
+}
+
+body.sf-shell {
+  background: var(--sf-bg);
+  color: var(--sf-text);
+  font-family: system-ui, sans-serif;
+}

@@ -1,0 +1,5 @@
+@import "cycle_b.css";
+
+.console-banner {
+  border-bottom: 2px solid var(--sf-accent);
+}

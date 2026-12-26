@@ -1,0 +1,13 @@
+main.console-shell section.bay-group {
+  background: var(--sf-surface);
+  padding: 1.5rem;
+}
+
+main.console-shell section.bay-group article.node-bay table.signal-matrix tbody tr[data-severity="high"] td.metric-cell {
+  color: var(--sf-fault);
+  font-weight: 700;
+}
+
+.topology-tree ul.tree-root > li.tree-branch {
+  margin-bottom: 0.5rem;
+}

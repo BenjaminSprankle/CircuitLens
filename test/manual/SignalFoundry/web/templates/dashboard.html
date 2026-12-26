@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>SignalFoundry Telemetry Dashboard</title>
+  <link rel="stylesheet" href="../styles/base/tokens.css">
+  <link rel="stylesheet" href="../styles/layout/grid.css">
+  <link rel="stylesheet" href="../styles/components/cards.css">
+  <!-- Negative control: commented-out stylesheet must not link
+  <link rel="stylesheet" href="../styles/unused_ghost.css">
+  -->
+</head>
+<body class="sf-shell">
+  {{HEADER}}
+  <div id="sf-main-grid" class="panel-grid">
+    {{SIDEBAR}}
+    <main class="dashboard-main">
+      <section class="rack-telemetry-card" data-state="nominal">
+        <h2>Active Line Summary</h2>
+        {{SUMMARY}}
+      </section>
+      <section class="rack-telemetry-card" data-state="fault">
+        <h3>Channel Stream</h3>
+        <ul class="channel-feed">
+          {{ROWS}}
+        </ul>
+      </section>
+      <nav class="subpage-links">
+        <a href="control_room.html">Control Room</a>
+        <a href="node_inspector.html">Node Inspector</a>
+        <a href="reports/audit_view.html">Audit View</a>
+      </nav>
+    </main>
+  </div>
+</body>
+</html>

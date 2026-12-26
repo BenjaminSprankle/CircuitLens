@@ -1,0 +1,8 @@
+/* Hard negative control: never imported or linked by active UI */
+.rack-telemetry-card {
+  opacity: 0.42;
+}
+
+#ghost-banner-unused {
+  display: none;
+}
