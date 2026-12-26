@@ -338,6 +338,39 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
   const totalDiscoveredFiles = languages.reduce((sum, l) => sum + (effTotals[l] || 0), 0);
   const truncated = languages.some((l) => (effTotals[l] || 0) > (budgets[l] || 0));
 
+  let omittedFiles = [];
+  let omittedByLanguage = null;
+  if (truncated) {
+    const MAX_OMITTED_SAMPLE = 50;
+    const candidates = [];
+    if (languages.includes("python") && pySample.length > pySelected.length) {
+      for (const p of pySample.slice(pySelected.length)) candidates.push({ path: p, language: "python" });
+    }
+    if (languages.includes("cpp") && cppAll.length > cppSelected.length) {
+      for (const p of cppAll.slice(cppSelected.length)) candidates.push({ path: p, language: "cpp" });
+    }
+    if (languages.includes("html") && htmlAll.length > htmlSelected.length) {
+      for (const p of htmlAll.slice(htmlSelected.length)) candidates.push({ path: p, language: "html" });
+    }
+    if (languages.includes("css") && cssAll.length > cssSelected.length) {
+      for (const p of cssAll.slice(cssSelected.length)) candidates.push({ path: p, language: "css" });
+    }
+    candidates.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    omittedFiles = candidates.slice(0, MAX_OMITTED_SAMPLE);
+    omittedByLanguage = {};
+    const selectedMap = {
+      python: pySelected.length,
+      cpp: cppSelected.length,
+      html: htmlSelected.length,
+      css: cssSelected.length,
+    };
+    for (const lang of languages) {
+      if ((effTotals[lang] || 0) > (selectedMap[lang] || 0)) {
+        omittedByLanguage[lang] = { scanned: selectedMap[lang] || 0, total: effTotals[lang] || 0 };
+      }
+    }
+  }
+
   return {
     mode,
     selectedLanguage,
@@ -359,6 +392,8 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
     hasCppContext,
     truncated,
     totalDiscoveredFiles,
+    omittedFiles,
+    omittedByLanguage,
     unsupportedCount,
   };
 }

@@ -1741,25 +1741,331 @@
     }
   }
 
+  function collectGraphCapSummary(graph, hierModel = null) {
+    if (!graph) {
+      return { hasAnyCap: false };
+    }
+    const caps = graph.caps || {};
+    const files = Array.isArray(graph.files) ? graph.files : [];
+    const totalDiscovered = graph.totalDiscoveredFiles || graph.summary?.totalDiscoveredFiles || files.length;
+    const filesTruncated = Boolean(graph.truncated || caps.filesTruncated);
+    const omittedSample = Array.isArray(caps.omittedFilesSample)
+      ? caps.omittedFilesSample
+      : Array.isArray(graph.omittedFiles)
+      ? graph.omittedFiles
+      : [];
+    const omittedFileCount = Number.isInteger(caps.omittedFileCount)
+      ? caps.omittedFileCount
+      : Math.max(0, totalDiscovered - files.length);
+    const defsTruncated = Boolean(caps.defsTruncated || graph.hierarchy?.defsTruncated);
+    const defsTruncatedFiles = Array.isArray(caps.defsTruncatedFiles) ? caps.defsTruncatedFiles : [];
+    const htmlElementsCappedFiles = Array.isArray(caps.htmlElementsCappedFiles) && caps.htmlElementsCappedFiles.length > 0
+      ? caps.htmlElementsCappedFiles
+      : files
+          .filter((f) => f.language === "html" && f.webMeta?.elementsCapped)
+          .map((f) => ({
+            file: f.id,
+            parsed: f.webMeta.totalParsed || f.metrics?.elements || 0,
+            seen: f.webMeta.totalSeen || f.metrics?.elements || 0,
+            limit: f.webMeta.parseCapLimit || 4000,
+            truncatedAtLine: f.webMeta.truncatedAtLine || null,
+          }));
+    const cssRulesCappedFiles = Array.isArray(caps.cssRulesCappedFiles) && caps.cssRulesCappedFiles.length > 0
+      ? caps.cssRulesCappedFiles
+      : files
+          .filter((f) => f.language === "css" && f.webMeta?.rulesCapped)
+          .map((f) => ({
+            file: f.id,
+            parsed: f.webMeta.totalParsed || f.metrics?.rules || 0,
+            seen: f.webMeta.totalSeen || f.metrics?.rules || 0,
+            limit: f.webMeta.parseCapLimit || 3000,
+            truncatedAtLine: f.webMeta.truncatedAtLine || null,
+          }));
+    const webEdgesCappedFiles = Array.isArray(caps.webEdgesCappedFiles) ? caps.webEdgesCappedFiles : [];
+    const webPropagationCappedFiles = Array.isArray(caps.webPropagationCappedFiles) ? caps.webPropagationCappedFiles : [];
+    const oversizedFiles = Array.isArray(caps.oversizedFiles) ? caps.oversizedFiles : [];
+    const hierDomCapped = Boolean(hierModel && hierModel.domCapped);
+    const hierDepthCapped = Boolean(hierModel && hierModel.depthCapped);
+    const hierPageCapped = Boolean(hierModel && hierModel.pageCapped);
+
+    const hasAnyCap = Boolean(
+      filesTruncated ||
+      defsTruncated ||
+      htmlElementsCappedFiles.length > 0 ||
+      cssRulesCappedFiles.length > 0 ||
+      webEdgesCappedFiles.length > 0 ||
+      webPropagationCappedFiles.length > 0 ||
+      oversizedFiles.length > 0 ||
+      hierDomCapped ||
+      hierDepthCapped ||
+      hierPageCapped ||
+      graph.analysisProfile === "scalable-summary"
+    );
+
+    return {
+      hasAnyCap,
+      filesTruncated,
+      scannedCount: files.length,
+      totalDiscovered,
+      maxFiles: graph.maxFiles || caps.maxFiles || files.length,
+      omittedFileCount,
+      omittedSample,
+      omittedByLanguage: caps.omittedByLanguage || null,
+      defsTruncated,
+      defsTruncatedFiles,
+      htmlElementsCappedFiles,
+      cssRulesCappedFiles,
+      webEdgesCappedFiles,
+      webPropagationCappedFiles,
+      oversizedFiles,
+      hierDomCapped,
+      hierDepthCapped,
+      hierPageCapped,
+      hierModel,
+    };
+  }
+
+  function buildCoverageLimitsHtml(capInfo) {
+    const sections = [];
+    if (capInfo.filesTruncated) {
+      const langRows = capInfo.omittedByLanguage
+        ? Object.entries(capInfo.omittedByLanguage)
+            .map(([lang, st]) => `${lang}: ${st.scanned}/${st.total}`)
+            .join(" · ")
+        : "";
+      const omittedListHtml = capInfo.omittedSample.length > 0
+        ? `<ul class="detail-list" style="margin-top:6px">${capInfo.omittedSample
+            .slice(0, 30)
+            .map((o) => {
+              const p = typeof o === "string" ? o : o.path;
+              const l = typeof o === "object" && o.language ? o.language.toUpperCase() : "";
+              return `<li class="method-row">
+                <span class="method-row-label" title="${escapeHtml(p)}">${l ? `[${escapeHtml(l)}] ` : ""}${escapeHtml(p)}</span>
+                <span class="method-row-actions">
+                  <button type="button" class="btn-mini" data-inspect-omitted="${escapeHtml(p)}">Inspect</button>
+                  <button type="button" class="btn-mini accent" data-open-omitted="${escapeHtml(p)}">Open</button>
+                </span>
+              </li>`;
+            })
+            .join("")}</ul>`
+        : `<p class="muted">Individual omitted paths were not listed beyond scan cap.</p>`;
+      const moreNote = capInfo.omittedFileCount > capInfo.omittedSample.length
+        ? `<p class="muted" style="margin-top:4px">Showing first ${capInfo.omittedSample.length} of ${capInfo.omittedFileCount} omitted files. Raise <code>circuitlens.maxFiles</code> in Settings to scan more.</p>`
+        : `<p class="muted" style="margin-top:4px">Raise <code>circuitlens.maxFiles</code> in Settings to scan more files automatically.</p>`;
+      sections.push(`<div class="detail-section">
+        <h3>File Discovery Cap (${capInfo.scannedCount}/${capInfo.totalDiscovered} scanned)</h3>
+        ${langRows ? `<div class="plain-callout" style="margin-bottom:6px">${escapeHtml(langRows)}</div>` : ""}
+        ${omittedListHtml}
+        ${moreNote}
+      </div>`);
+    }
+
+    const webCappedAll = [
+      ...capInfo.htmlElementsCappedFiles.map((e) => ({ ...e, kind: "HTML elements" })),
+      ...capInfo.cssRulesCappedFiles.map((e) => ({ ...e, kind: "CSS rules" })),
+    ];
+    if (webCappedAll.length > 0) {
+      sections.push(`<div class="detail-section">
+        <h3>HTML / CSS Parse Caps (${webCappedAll.length} file${webCappedAll.length === 1 ? "" : "s"})</h3>
+        <ul class="detail-list">${webCappedAll
+          .map((e) => `<li class="method-row">
+            <span class="method-row-label" title="${escapeHtml(e.file)}">${escapeHtml(e.file)} · ${escapeHtml(e.kind)}: ${e.parsed}/${e.seen || e.parsed} (cap ${e.limit})</span>
+            <span class="method-row-actions">
+              <button type="button" class="btn-mini" data-expand-web-file="${escapeHtml(e.file)}">Load More</button>
+              <button type="button" class="btn-mini accent" data-open-file-line="${escapeHtml(e.file)}" data-open-line="${e.truncatedAtLine || 1}">L${e.truncatedAtLine || 1}</button>
+            </span>
+          </li>`)
+          .join("")}</ul>
+      </div>`);
+    }
+
+    if (capInfo.defsTruncated || capInfo.hierDomCapped || capInfo.hierDepthCapped || capInfo.hierPageCapped) {
+      const hRows = [];
+      if (capInfo.defsTruncated) hRows.push("Definitions index reached its safety cap.");
+      if (capInfo.hierDomCapped && capInfo.hierModel) {
+        hRows.push(`Hierarchy canvas capped at ${capInfo.hierModel.renderedCardCount}/${capInfo.hierModel.hierDomCap} cards.`);
+      }
+      if (capInfo.hierDepthCapped && capInfo.hierModel) {
+        hRows.push(`Deep call chains stopped at depth ${capInfo.hierModel.hierMaxDepth}.`);
+      }
+      if (capInfo.hierPageCapped && capInfo.hierModel) {
+        hRows.push(`Branch lists paged at ${capInfo.hierModel.hierPageSize} per level.`);
+      }
+      const affDefs = capInfo.defsTruncatedFiles.length > 0
+        ? `<ul class="detail-list" style="margin-top:6px">${capInfo.defsTruncatedFiles
+            .slice(0, 20)
+            .map((fid) => `<li class="method-row">
+              <span class="method-row-label">${escapeHtml(fid)}</span>
+              <span class="method-row-actions">
+                <button type="button" class="btn-mini" data-focus-affected-file="${escapeHtml(fid)}">Inspect</button>
+                <button type="button" class="btn-mini accent" data-open-omitted="${escapeHtml(fid)}">Open</button>
+              </span>
+            </li>`)
+            .join("")}</ul>`
+        : "";
+      sections.push(`<div class="detail-section">
+        <h3>Hierarchy &amp; Detail Caps</h3>
+        <ul class="detail-list">${hRows.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>
+        ${affDefs}
+      </div>`);
+    }
+
+    if (capInfo.oversizedFiles.length > 0 || capInfo.webEdgesCappedFiles.length > 0 || capInfo.webPropagationCappedFiles.length > 0) {
+      const extra = [
+        ...capInfo.oversizedFiles.map((f) => `${f} skipped (file size limit)`),
+        ...capInfo.webEdgesCappedFiles.map((e) => `${e.file} internal style wires capped at ${e.limit}`),
+        ...capInfo.webPropagationCappedFiles.map((e) => `${e.file} CSS @import propagation capped at ${e.limit} sheets`),
+      ];
+      sections.push(`<div class="detail-section">
+        <h3>Other Bounded Limits</h3>
+        <ul class="detail-list">${extra.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>
+      </div>`);
+    }
+
+    return sections.length > 0
+      ? sections.join("")
+      : `<p class="muted">No discovery, hierarchy, or parse caps are active on this workspace.</p>`;
+  }
+
+  function wireCoverageLimitsHandlers(container) {
+    if (!container) return;
+    container.querySelectorAll("[data-open-omitted]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        post({ type: "openSource", filePath: btn.dataset.openOmitted, line: 1, column: 1 });
+      });
+    });
+    container.querySelectorAll("[data-inspect-omitted]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        post({ type: "inspectOmittedFile", filePath: btn.dataset.inspectOmitted });
+      });
+    });
+    container.querySelectorAll("[data-expand-web-file]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        post({ type: "requestExpandedFileDetail", fileId: btn.dataset.expandWebFile });
+      });
+    });
+    container.querySelectorAll("[data-open-file-line]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        post({
+          type: "openSource",
+          filePath: btn.dataset.openFileLine,
+          line: Number(btn.dataset.openLine) || 1,
+          column: 1,
+        });
+      });
+    });
+    container.querySelectorAll("[data-focus-affected-file]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const fid = btn.dataset.focusAffectedFile;
+        const f = state.sharedIndex ? state.sharedIndex.fileById.get(fid) : null;
+        if (f) {
+          if (state.activeTab === "hierarchy") {
+            focusHierarchyRoot("file", f.id, f.id, `lib-file:${f.id}`);
+          } else {
+            state.selectedId = f.id;
+            inspectFileNode(f, fileRoleInfo(f, state.graph?.workspaceEdges || []));
+            openInspector();
+          }
+        }
+      });
+    });
+  }
+
+  function inspectCoverageAndLimits() {
+    if (!state.graph) return;
+    state.activeTrace = null;
+    clearTraceHighlight();
+    state.lastSelectionContext = { type: "coverageLimits" };
+    els.inspectorTitle.textContent = "Coverage & Limits";
+    setOpenSourceButton(null, 1);
+    const capInfo = collectGraphCapSummary(state.graph);
+    els.inspectorBody.innerHTML = `
+      <div class="plain-callout">
+        <strong>Honest Completeness</strong><br/>
+        Bounded scan limits keep large workspaces fast and memory-safe. Inspect affected files on demand or open omitted source files directly.
+      </div>
+      ${buildCoverageLimitsHtml(capInfo)}
+      <div id="omitted-file-preview-slot"></div>
+    `;
+    wireCoverageLimitsHandlers(els.inspectorBody);
+    openInspector();
+  }
+
+  function renderOmittedFileDetail(detail, container) {
+    if (!detail || !container) return;
+    const f = detail.file || detail;
+    const fp = detail.filePath || f.fileId || f.path || "";
+    const callables = Array.isArray(f.callables) ? f.callables : [];
+    const inputs = Array.isArray(f.internal?.inputs) ? f.internal.inputs : [];
+    const itemsHtml = callables.slice(0, 30).map((c) => `
+      <li class="method-row">
+        <span class="method-row-label" title="${escapeHtml(c.qualname || c.name)}">${escapeHtml(c.qualname || c.name)} · L${c.line || 1}</span>
+        <span class="method-row-actions">
+          <button type="button" class="btn-mini accent" data-open-omitted-line="${c.line || 1}" data-open-omitted-col="${c.selectionColumn || c.column || 1}">L${c.line || 1}</button>
+        </span>
+      </li>
+    `).join("");
+    const impHtml = inputs.slice(0, 12).map((inp) => `<li>${escapeHtml(inp.label || inp.name)} (L${inp.line || 1})</li>`).join("");
+
+    container.innerHTML = `
+      <div class="detail-section">
+        <h3>On-Demand Inspection: ${escapeHtml(fp)}</h3>
+        <div class="plain-callout">
+          <strong>${escapeHtml(fp)}</strong><br/>
+          ${detail.providerOnly ? "C++ file omitted by file cap — open in editor to inspect with active C++ provider." : escapeHtml(f.docstring || `${f.lineCount || 0} lines · ${inputs.length} input(s) · ${callables.length} symbol(s)/block(s)`)}
+        </div>
+        <button id="btn-omitted-open-top" type="button" class="btn btn-accent btn-block" style="margin-bottom:8px">Open ${escapeHtml(fp)} in Editor</button>
+        ${itemsHtml ? `<ul class="detail-list">${itemsHtml}</ul>` : ""}
+        ${impHtml ? `<h3 style="margin-top:10px">Imports / Links (${inputs.length})</h3><ul class="detail-list">${impHtml}</ul>` : ""}
+      </div>
+    `;
+    document.getElementById("btn-omitted-open-top")?.addEventListener("click", () => {
+      post({ type: "openSource", filePath: fp, line: 1, column: 1 });
+    });
+    container.querySelectorAll("[data-open-omitted-line]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        post({
+          type: "openSource",
+          filePath: fp,
+          line: Number(btn.dataset.openOmittedLine) || 1,
+          column: Number(btn.dataset.openOmittedCol) || 1,
+        });
+      });
+    });
+  }
+
   function renderProviderNotices() {
     if (!els.providerNotice) return;
     const notices = Array.isArray(state.graph?.providerNotices) ? state.graph.providerNotices : [];
-    if (notices.length === 0) {
+    const capInfo = collectGraphCapSummary(state.graph);
+    if (notices.length === 0 && !capInfo.hasAnyCap) {
       els.providerNotice.classList.add("hidden");
       els.providerNotice.classList.remove("level-warning");
       els.providerNotice.innerHTML = "";
       return;
     }
-    const primary = notices.find((n) => n.level === "warning") || notices[0];
+    const primary = notices.find((n) => n.level === "warning") || notices[0] || {
+      level: "info",
+      message: capInfo.filesTruncated
+        ? `Partial workspace scan: showing ${capInfo.scannedCount} of ${capInfo.totalDiscovered} files (limit ${capInfo.maxFiles}).`
+        : "Analysis caps active on this workspace.",
+      canRetry: false,
+    };
     const extraCount = notices.length > 1 ? ` (+${notices.length - 1} more)` : "";
     const retryBtn = primary.canRetry
       ? `<button id="btn-provider-retry" type="button" class="btn-mini accent">Retry / Rescan</button>`
       : "";
-    els.providerNotice.innerHTML = `<span>${escapeHtml(primary.message + extraCount)}</span>${retryBtn}`;
+    const limitsBtn = capInfo.hasAnyCap
+      ? `<button id="btn-inspect-limits" type="button" class="btn-mini">Inspect Limits…</button>`
+      : "";
+    els.providerNotice.innerHTML = `<span>${escapeHtml(primary.message + extraCount)}</span><span class="provider-notice-actions">${limitsBtn}${retryBtn}</span>`;
     els.providerNotice.classList.toggle("level-warning", primary.level === "warning");
     els.providerNotice.classList.remove("hidden");
     document.getElementById("btn-provider-retry")?.addEventListener("click", () => {
       post({ type: "refresh" });
+    });
+    document.getElementById("btn-inspect-limits")?.addEventListener("click", () => {
+      inspectCoverageAndLimits();
     });
   }
 
@@ -4665,16 +4971,26 @@
       webNoticeLines.push(`${webMeta.unavailableStylesheets.length} stylesheet ref(s) external/missing/dynamic (not statically resolved).`);
     }
     if (webMeta.elementsCapped) {
-      webNoticeLines.push(`HTML element parse cap (${webMeta.parseCapLimit || 4000}) reached — elements past cap were not parsed.`);
+      const seenText = webMeta.totalSeen ? ` of ${webMeta.totalSeen}` : "";
+      const lineText = webMeta.truncatedAtLine ? ` (stopped at L${webMeta.truncatedAtLine})` : "";
+      webNoticeLines.push(`HTML element parse cap: ${webMeta.totalParsed || m.elements || 0}${seenText} elements parsed (limit ${webMeta.parseCapLimit || 4000})${lineText}.`);
     }
     if (webMeta.rulesCapped) {
-      webNoticeLines.push(`CSS rule parse cap (${webMeta.parseCapLimit || 3000}) reached — rules past cap were not parsed.`);
+      const seenText = webMeta.totalSeen ? ` of ${webMeta.totalSeen}` : "";
+      const lineText = webMeta.truncatedAtLine ? ` (stopped at L${webMeta.truncatedAtLine})` : "";
+      webNoticeLines.push(`CSS rule parse cap: ${webMeta.totalParsed || m.rules || 0}${seenText} rules parsed (limit ${webMeta.parseCapLimit || 3000})${lineText}.`);
     }
     if (webMeta.edgesCapped) {
       webNoticeLines.push("Internal style wire limit reached — remaining selector matches are visible in element/rule inspectors.");
     }
+    const webCapActionsHtml = (webMeta.elementsCapped || webMeta.rulesCapped)
+      ? `<div class="inspector-tour-row" style="margin-top:6px">
+          <button id="btn-web-expand-detail" type="button" class="btn btn-mini accent">Load More Detail (up to 12k)</button>
+          ${webMeta.truncatedAtLine ? `<button id="btn-web-open-cap-line" type="button" class="btn btn-mini">Open at L${webMeta.truncatedAtLine}</button>` : ""}
+        </div>`
+      : "";
     const webNoticeHtml = webNoticeLines.length > 0
-      ? `<div class="detail-section"><h3>Static Web Scope</h3><ul class="detail-list">${webNoticeLines.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}</ul></div>`
+      ? `<div class="detail-section"><h3>Static Web Scope</h3><ul class="detail-list">${webNoticeLines.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}</ul>${webCapActionsHtml}</div>`
       : "";
 
     const fileLangInfo = fileLanguageBadgeInfo(file);
@@ -4726,6 +5042,12 @@
     });
     document.getElementById("btn-tour-file")?.addEventListener("click", () => requestFileTour(file.id));
     document.getElementById("btn-inspect-zoom")?.addEventListener("click", () => animatedZoomToFile(file.id));
+    document.getElementById("btn-web-expand-detail")?.addEventListener("click", () => {
+      post({ type: "requestExpandedFileDetail", fileId: file.id });
+    });
+    document.getElementById("btn-web-open-cap-line")?.addEventListener("click", () => {
+      post({ type: "openSource", filePath: file.path, line: webMeta.truncatedAtLine || 1, column: 1 });
+    });
     els.inspectorBody.querySelectorAll("[data-inspect-callable]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const c = (file.callables || []).find((x) => x.id === btn.dataset.inspectCallable);
@@ -6260,15 +6582,49 @@
     }
 
     if (els.hierarchyCapsBanner) {
+      const capInfo = collectGraphCapSummary(state.graph, model);
       const caps = [];
       if (state.graph.analysisProfile === "scalable-summary") caps.push("Scalable summary mode active");
-      if (state.graph.truncated) caps.push(`Files capped at ${files.length}/${state.graph.totalDiscoveredFiles}`);
-      if (state.graph.hierarchy && state.graph.hierarchy.defsTruncated) caps.push("Definitions index capped for memory safety");
+      if (capInfo.filesTruncated) caps.push(`Files capped at ${files.length}/${capInfo.totalDiscovered}`);
+      if (capInfo.htmlElementsCappedFiles.length > 0) {
+        const names = capInfo.htmlElementsCappedFiles.slice(0, 2).map((x) => x.file).join(", ");
+        caps.push(`HTML element cap on ${names}${capInfo.htmlElementsCappedFiles.length > 2 ? ` (+${capInfo.htmlElementsCappedFiles.length - 2})` : ""}`);
+      }
+      if (capInfo.cssRulesCappedFiles.length > 0) {
+        const names = capInfo.cssRulesCappedFiles.slice(0, 2).map((x) => x.file).join(", ");
+        caps.push(`CSS rule cap on ${names}${capInfo.cssRulesCappedFiles.length > 2 ? ` (+${capInfo.cssRulesCappedFiles.length - 2})` : ""}`);
+      }
+      if (capInfo.defsTruncated) {
+        const defNote = capInfo.defsTruncatedFiles.length > 0
+          ? ` (${capInfo.defsTruncatedFiles.slice(0, 2).join(", ")}${capInfo.defsTruncatedFiles.length > 2 ? ` +${capInfo.defsTruncatedFiles.length - 2}` : ""})`
+          : "";
+        caps.push(`Definitions index capped for memory safety${defNote}`);
+      }
       if (domCapped) caps.push(`Card limit reached (${renderedCardCount}/${hierDomCap} cards shown — collapse branches to narrow)`);
       if (depthCapped) caps.push(`Depth limit (${hierMaxDepth}) reached on deep branches`);
       if (pageCapped) caps.push(`Branch items paged at ${hierPageSize} per level`);
-      els.hierarchyCapsBanner.textContent = caps.join(" · ");
-      els.hierarchyCapsBanner.classList.toggle("hidden", caps.length === 0);
+
+      if (caps.length === 0) {
+        els.hierarchyCapsBanner.textContent = "";
+        els.hierarchyCapsBanner.classList.add("hidden");
+      } else {
+        els.hierarchyCapsBanner.innerHTML = `<span>${escapeHtml(caps.join(" · "))}</span><button id="btn-hier-limits-detail" type="button" class="btn-mini">Details / Omitted…</button>`;
+        els.hierarchyCapsBanner.classList.remove("hidden");
+        document.getElementById("btn-hier-limits-detail")?.addEventListener("click", () => {
+          if (!els.hierarchyDetail) return;
+          const bodyEl = els.hierarchyDetailBody || els.hierarchyDetail;
+          els.hierarchyDetail.classList.remove("closed");
+          bodyEl.innerHTML = `
+            <div class="plain-callout">
+              <strong>Coverage &amp; Truncation Details</strong><br/>
+              Bounded limits protect UI responsiveness. Inspect affected files on demand or open omitted source files directly.
+            </div>
+            ${buildCoverageLimitsHtml(capInfo)}
+            <div id="hier-omitted-preview-slot"></div>
+          `;
+          wireCoverageLimitsHandlers(bodyEl);
+        });
+      }
     }
 
     const layoutTreeFn = window.CircuitLayout && typeof window.CircuitLayout.layoutHierarchyTree === "function"
@@ -7228,6 +7584,17 @@
       clearHighlight();
       state.selectedId = null;
       state.lastSelectionContext = null;
+      state.cachedWorkspaceLayout = null;
+      state.virtualMap = null;
+      state.currentDanglingWires = [];
+      state.currentUnknownWires = [];
+      state.currentVisibleEdges = [];
+      state.currentPositions = new Map();
+      state.hierPositions = new Map();
+      state.traceHistory = [];
+      state.activeTrace = null;
+      state.activeWireGroupDiags = null;
+      state.activeUnknownGroupCalls = null;
       state.dfIndex = null;
       state.searchIndex = null;
       state.workspaceColorTable = null;
@@ -7253,6 +7620,9 @@
       state.hierarchyExpanded = new Set();
       state.hierarchyPageLimits.clear();
       state.hierarchyNeedsRender = true;
+      if (state.activeTab !== "hierarchy" && els.hierarchyTree) {
+        els.hierarchyTree.innerHTML = "";
+      }
       state.langFilter = "all";
       state.activeUnknownCallId = null;
       state.activeUnknownGroupCalls = null;
@@ -7290,6 +7660,48 @@
       }
       if (state.navigation.view === "file" && state.navigation.activeFileId === msg.fileId) {
         renderCurrentView({ preserveTransform: !wasWaitingInitial });
+      }
+    } else if (msg.type === "expandedFileDetailData") {
+      if (!state.graph || !msg.fileId || !msg.file) return;
+      const idx = (state.graph.files || []).findIndex((f) => f.id === msg.fileId);
+      if (idx >= 0) {
+        state.graph.files[idx] = msg.file;
+      }
+      if (Array.isArray(msg.definitions) && state.graph.hierarchy && Array.isArray(state.graph.hierarchy.definitions)) {
+        state.graph.hierarchy.definitions = state.graph.hierarchy.definitions
+          .filter((d) => d.file !== msg.fileId)
+          .concat(msg.definitions);
+      }
+      state.sharedIndex = buildSharedIndex(state.graph);
+      state.fileColorTables.delete(msg.fileId);
+      rebuildSearchIndex();
+      renderProviderNotices();
+      if (state.navigation.view === "file" && state.navigation.activeFileId === msg.fileId) {
+        renderCurrentView({ preserveTransform: true });
+      }
+      if (state.inspectorOpen && state.lastSelectionContext?.type === "file" && state.lastSelectionContext.fileId === msg.fileId) {
+        inspectFileNode(msg.file, fileRoleInfo(msg.file, state.graph.workspaceEdges || []));
+      } else if (state.inspectorOpen && state.lastSelectionContext?.type === "coverageLimits") {
+        inspectCoverageAndLimits();
+      }
+      if (state.activeTab === "hierarchy") {
+        renderHierarchyView({ preserveTransform: true });
+      } else {
+        state.hierarchyNeedsRender = true;
+      }
+    } else if (msg.type === "omittedFileDetailData") {
+      const previewSlot =
+        state.activeTab === "hierarchy"
+          ? document.getElementById("hier-omitted-preview-slot")
+          : document.getElementById("omitted-file-preview-slot");
+      if (previewSlot) {
+        renderOmittedFileDetail(msg.detail, previewSlot);
+      } else if (state.activeTab === "circuit") {
+        els.inspectorTitle.textContent = msg.filePath || "Omitted File";
+        setOpenSourceButton(msg.filePath, 1);
+        els.inspectorBody.innerHTML = `<div id="omitted-file-preview-slot"></div>`;
+        renderOmittedFileDetail(msg.detail, document.getElementById("omitted-file-preview-slot"));
+        openInspector();
       }
     } else if (msg.type === "diagnosticsPatch") {
       if (!state.graph) return;

@@ -27,7 +27,17 @@ let liveDiagManager = null;
 let currentCacheFile = null;
 let cacheSeq = 0;
 let pendingActiveTarget = null;
+let panelDisposables = [];
 const fileDetailCache = new Map();
+
+function disposePanelListeners() {
+  while (panelDisposables.length > 0) {
+    const d = panelDisposables.pop();
+    try {
+      if (d && typeof d.dispose === "function") d.dispose();
+    } catch (_) {}
+  }
+}
 
 const SUPPORTED_LANGUAGES = new Set(["python", "cpp", "html", "css"]);
 
@@ -454,26 +464,29 @@ function openPanel(context, initialFileRel = null) {
     scriptUri: scriptUri.toString(),
   });
 
-  panel.onDidDispose(
-    () => {
+  disposePanelListeners();
+
+  panelDisposables.push(
+    panel.onDidDispose(() => {
       if (liveDiagManager) {
         liveDiagManager.setPanelInactive();
       }
+      disposePanelListeners();
       currentPanel = null;
       panelRoot = null;
+      pendingActiveTarget = null;
       clearPass1CacheFile();
       fileDetailCache.clear();
       currentNav = null;
       currentGraph = null;
       currentDfIndex = null;
       currentCallableTarget = null;
-    },
-    null,
-    context.subscriptions
+    })
   );
 
-  panel.webview.onDidReceiveMessage(
-    async (msg) => {
+  panelDisposables.push(
+    panel.webview.onDidReceiveMessage(
+      async (msg) => {
       if (!msg || typeof msg.type !== "string") {
         return;
       }
@@ -641,15 +654,77 @@ function openPanel(context, initialFileRel = null) {
           });
           break;
         }
+        case "requestExpandedFileDetail":
+          if (currentNav && currentGraph && panelRoot && typeof msg.fileId === "string") {
+            const scanIdAtReq = scanSequence;
+            const targetFile = currentNav.fileIndex.get(msg.fileId);
+            if (!targetFile) break;
+            try {
+              const linkedCssFiles = Array.isArray(targetFile.webMeta?.reachableCss)
+                ? targetFile.webMeta.reachableCss
+                : [];
+              const expanded = await inspectWorkspaceFile(panelRoot, msg.fileId, {
+                extensionRoot: context.extensionPath,
+                expanded: true,
+                maxHtmlElements: 12000,
+                maxCssRules: 12000,
+                linkedCssFiles,
+                shouldCancel: () => panel !== currentPanel || scanIdAtReq !== scanSequence,
+              });
+              if (panel !== currentPanel || scanIdAtReq !== scanSequence || !currentGraph) break;
+              if (expanded && expanded.file) {
+                const updated = expanded.file;
+                targetFile.internal = updated.internal;
+                targetFile.callables = updated.callables;
+                targetFile.metrics = { ...(targetFile.metrics || {}), ...(updated.metrics || {}) };
+                targetFile.webMeta = { ...(targetFile.webMeta || {}), ...(updated.webMeta || {}), expandedOnDemand: true };
+                if (Array.isArray(expanded.definitions) && currentGraph.hierarchy && Array.isArray(currentGraph.hierarchy.definitions)) {
+                  const kept = currentGraph.hierarchy.definitions.filter((d) => d.file !== msg.fileId);
+                  currentGraph.hierarchy.definitions = kept.concat(expanded.definitions);
+                }
+                panel.webview.postMessage({
+                  type: "expandedFileDetailData",
+                  fileId: msg.fileId,
+                  file: targetFile,
+                  definitions: expanded.definitions || [],
+                });
+              }
+            } catch (_) {}
+          }
+          break;
+        case "inspectOmittedFile":
+          if (currentNav && panelRoot && typeof msg.filePath === "string") {
+            const scanIdAtReq = scanSequence;
+            const locCheck = currentNav.resolveSourceLocation(msg.filePath, 1, 1);
+            if (!locCheck.ok) break;
+            try {
+              const config = vscode.workspace.getConfiguration("circuitlens");
+              const pythonPath = config.get("pythonPath", "");
+              const detail = await inspectWorkspaceFile(panelRoot, msg.filePath, {
+                extensionRoot: context.extensionPath,
+                pythonPath,
+                forOmitted: true,
+                maxHtmlElements: 4000,
+                maxCssRules: 3000,
+                shouldCancel: () => panel !== currentPanel || scanIdAtReq !== scanSequence,
+              });
+              if (panel === currentPanel && scanIdAtReq === scanSequence && detail && !detail.error) {
+                panel.webview.postMessage({
+                  type: "omittedFileDetailData",
+                  filePath: msg.filePath,
+                  detail,
+                });
+              }
+            } catch (_) {}
+          }
+          break;
         case "openSource":
           await openSourceInEditor(msg.filePath, msg.line || 1, msg.column || 1);
           break;
         default:
           break;
       }
-    },
-    null,
-    context.subscriptions
+    })
   );
 }
 
@@ -779,6 +854,8 @@ function activate(context) {
 }
 
 function deactivate() {
+  disposePanelListeners();
+  pendingActiveTarget = null;
   clearPass1CacheFile();
   if (liveDiagManager) {
     liveDiagManager.setPanelInactive();

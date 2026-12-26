@@ -142,8 +142,13 @@ def extract_all_exports(tree: ast.Module) -> list[str] | None:
     return None
 
 
-def discover_python_files(root: Path, max_files: int) -> tuple[list[Path], bool, int]:
+def discover_python_files_with_omitted(
+    root: Path,
+    max_files: int,
+    omitted_limit: int = 50,
+) -> tuple[list[Path], bool, int, list[str]]:
     found: list[Path] = []
+    omitted_sample: list[str] = []
     total_discovered = 0
     truncated = False
     count_cap = max(max_files + 5000, 10000)
@@ -152,12 +157,20 @@ def discover_python_files(root: Path, max_files: int) -> tuple[list[Path], bool,
         for fname in sorted(filenames):
             if fname.endswith(".py"):
                 total_discovered += 1
+                fp = Path(dirpath) / fname
                 if len(found) < max_files:
-                    found.append(Path(dirpath) / fname)
+                    found.append(fp)
                 else:
                     truncated = True
+                    if len(omitted_sample) < omitted_limit:
+                        omitted_sample.append(to_posix_rel(fp, root))
                     if total_discovered >= count_cap:
-                        return found, truncated, total_discovered
+                        return found, truncated, total_discovered, omitted_sample
+    return found, truncated, total_discovered, omitted_sample
+
+
+def discover_python_files(root: Path, max_files: int) -> tuple[list[Path], bool, int]:
+    found, truncated, total_discovered, _ = discover_python_files_with_omitted(root, max_files, omitted_limit=0)
     return found, truncated, total_discovered
 
 
@@ -589,9 +602,13 @@ def analyze_workspace(
         }
 
     if _precomputed_scan is not None:
-        py_files, truncated, total_discovered = _precomputed_scan
+        if len(_precomputed_scan) == 4:
+            py_files, truncated, total_discovered, omitted_py_sample = _precomputed_scan  # type: ignore[misc]
+        else:
+            py_files, truncated, total_discovered = _precomputed_scan  # type: ignore[misc]
+            omitted_py_sample = []
     else:
-        py_files, truncated, total_discovered = discover_python_files(root, max_files)
+        py_files, truncated, total_discovered, omitted_py_sample = discover_python_files_with_omitted(root, max_files)
     module_index = build_module_index(root, py_files)
     pkg_meta = build_workspace_package_meta(root, py_files)
 
@@ -999,15 +1016,40 @@ def analyze_workspace(
     callables_by_file.clear()
     ws_edge_buckets.clear()
 
+    omitted_entries = [{"path": p, "language": "python"} for p in omitted_py_sample] if truncated else []
+    provider_notices: list[dict[str, Any]] = []
+    if truncated:
+        preview = ", ".join(p for p in omitted_py_sample[:3])
+        extra = f" (+{max(0, total_discovered - len(files_output) - len(omitted_py_sample[:3]))} more)" if total_discovered - len(files_output) > 3 else ""
+        omitted_note = f" Omitted include: {preview}{extra}." if preview else ""
+        provider_notices.append({
+            "level": "info",
+            "language": "python",
+            "state": "partial",
+            "message": f"Python file discovery cap: showing {len(files_output)} of {total_discovered} files (limit {max_files}).{omitted_note}",
+            "canRetry": False,
+        })
+
     return {
         "schemaVersion": "1.3.0",
         "analysisMode": "static-ast",
         "analysisProfile": "full",
         "executedTargetCode": False,
+        "providerNotices": provider_notices,
         "workspaceRoot": str(root),
         "truncated": truncated,
         "maxFiles": max_files,
         "totalDiscoveredFiles": total_discovered,
+        "omittedFiles": omitted_entries,
+        "caps": {
+            "filesTruncated": truncated,
+            "maxFiles": max_files,
+            "totalDiscoveredFiles": total_discovered,
+            "omittedFileCount": max(0, total_discovered - len(files_output)),
+            "omittedFilesSample": omitted_entries,
+            "defsTruncated": hierarchy_data["defsTruncated"],
+            "defsTruncatedFiles": hierarchy_data.get("defsTruncatedFiles", []),
+        },
         "summary": {
             "fileCount": len(files_output),
             "totalDiscoveredFiles": total_discovered,
@@ -1127,7 +1169,7 @@ def analyze_scalable_workspace(
             "workspaceEdges": [],
         }
 
-    py_files, truncated, total_discovered = discover_python_files(root, summary_max_files)
+    py_files, truncated, total_discovered, omitted_py_sample = discover_python_files_with_omitted(root, summary_max_files)
     module_index = build_module_index(root, py_files)
 
     if cache_input is None and cache_file and os.path.isfile(cache_file):
@@ -1361,6 +1403,7 @@ def analyze_scalable_workspace(
         })
     workspace_edges.sort(key=lambda e: (e["source"], e["target"], e["kind"]))
 
+    omitted_entries = [{"path": p, "language": "python"} for p in omitted_py_sample] if truncated else []
     result: dict[str, Any] = {
         "schemaVersion": "1.3.0",
         "analysisMode": "static-ast",
@@ -1372,10 +1415,14 @@ def analyze_scalable_workspace(
         "maxFiles": summary_max_files,
         "detailedLimit": detailed_limit,
         "totalDiscoveredFiles": total_discovered,
+        "omittedFiles": omitted_entries,
         "caps": {
             "filesTruncated": truncated,
             "summaryMaxFiles": summary_max_files,
+            "omittedFileCount": max(0, total_discovered - len(files_output)),
+            "omittedFilesSample": omitted_entries,
             "defsTruncated": linked["defsTruncated"],
+            "defsTruncatedFiles": linked.get("defsTruncatedFiles", []),
             "maxDefs": MAX_SCALABLE_DEFS,
             "edgesTruncated": edges_truncated,
             "maxWsEdges": MAX_SCALABLE_WS_EDGES,
@@ -1819,6 +1866,11 @@ def inspect_single_file(workspace_root: str, rel_path: str, summary_max_files: i
 
     return {
         "fileId": rel_norm,
+        "path": rel_norm,
+        "name": target_info["name"],
+        "language": "python",
+        "lineCount": target_info["lineCount"],
+        "docstring": target_info["docstring"],
         "detailLoaded": True,
         "parseError": target_info["parseError"],
         "entryInfo": target_info["entryInfo"],

@@ -1145,6 +1145,7 @@ def link_hierarchy_definitions(
     prefixes_by_file: dict[str, dict[str, str]] = {}
     entry_seeds: list[dict[str, Any]] = []
     truncated_defs = False
+    defs_truncated_files: set[str] = set()
 
     # Recompute import status against current module_index so incremental cache stays 100% fresh on renames/deletes
     for rel, fsum in summaries_by_file.items():
@@ -1204,6 +1205,8 @@ def link_hierarchy_definitions(
         for d in hraw.get("definitions", []):
             if len(def_by_id) >= max_defs:
                 truncated_defs = True
+                if len(defs_truncated_files) < 50:
+                    defs_truncated_files.add(rel)
                 break
             d_copy = dict(d)
             def_by_id[d["id"]] = d_copy
@@ -1625,4 +1628,5 @@ def link_hierarchy_definitions(
         "bindingsByFile": bindings_by_file,
         "rawImportBindings": bindings_by_id,
         "defsTruncated": truncated_defs,
+        "defsTruncatedFiles": sorted(defs_truncated_files),
     }
