@@ -1,5 +1,79 @@
 # CircuitLens
 
-CircuitLens maps Python, C++, HTML, and CSS projects in Visual Studio Code. Open a project folder and run **CircuitLens: Open Workspace Circuit Map** from the Command Palette.
+**Explore an unfamiliar codebase inside VS Code.** CircuitLens draws a map of the files in a project, shows the connections it can identify, and lets you follow a path back to the source.
 
-This repository starts with the v1.0.0 source snapshot. Earlier prototype history was not recorded in Git.
+It supports Python, C++, HTML, and CSS in the same workspace. Analysis runs locally. CircuitLens builds the map without executing the project or sending its source to an AI service.
+
+![Circuit Map showing a Python entry point, four services, and their shared dependencies](docs/map-simple-preview.png)
+
+## Try it on a small project
+
+The [sample project](sample-project/main.py) reads sensor data and turns unusual values into alerts. Start with one question. **Why does a reading of 130 trigger a critical alert while 88 only triggers a warning?**
+
+1. Open this repository in VS Code 1.85 or later. Have Python 3.10+ available for the sample.
+2. In **Run and Debug**, select **Run CircuitLens Extension (Sample Project)** and press **F5**.
+3. In the new window, open the Command Palette and run **CircuitLens: Open Workspace Circuit Map**.
+4. Press `/` on the map and search for `run_pipeline`. Follow `detect_anomalies` into [pipeline/transform.py](sample-project/pipeline/transform.py), then inspect `AnomalyDetector.evaluate`.
+
+The default threshold comes from [models.py](sample-project/models.py). The detector multiplies 75 by 1.5, so the critical threshold is 112.5. You can trace where the number came from and see exactly which comparison to change.
+
+## Choose a view
+
+| Question | Where to look |
+| --- | --- |
+| Which files depend on this one? | **Circuit Map** uses arrows between files. **Simple** colors wires by source. **Detailed** distinguishes connection types and shows unresolved calls. |
+| What can happen after this function runs? | **Hierarchy** expands one path at a time. Follow a branch or jump to its source line. |
+| What does this code do? | **Walkthrough** explains a project, file, or callable. Switch between **Beginner**, **Developer**, and **Expert** for different levels of detail. |
+| Where did this value come from? | Select a value to trace supported assignments and consumers across Python files. |
+| Which block contains a reported problem? | Select a problem marker to inspect the location reported by VS Code or a paused debug session. |
+
+<details>
+<summary>See a hierarchy with a branch and two unresolved calls</summary>
+
+![A hierarchy follows the entry point through three calls, then shows a conditional branch and two paths whose destinations cannot be established](docs/hierarchy-diagram-preview.png)
+
+</details>
+
+## Install locally
+
+From the repository root, build a VSIX with Python 3. No package installation is required for the builder.
+
+```sh
+python -I scripts/pack_vsix.py
+```
+
+In VS Code, run **Extensions: Install from VSIX...**, choose the generated `circuitlens-<version>.vsix`, and reload the window. Open a folder, then run **CircuitLens: Open Workspace Circuit Map** or **CircuitLens: Inspect Active File**. Save your changes and select **Rescan** to refresh the structure.
+
+## What the map can tell you
+
+A wire represents evidence in the source or information supplied by a language provider. A path through the hierarchy is one possible route. The inputs, environment, and state of a running program determine which route it takes.
+
+| Language | Evidence used | Where coverage can stop |
+| --- | --- | --- |
+| Python | Python's standard-library syntax tree, imports, call sites, and assignments | Dynamic dispatch, generated code, and values with several possible sources |
+| C++ | Include directives and symbols, definitions, and calls supplied by VS Code | Without a configured C++ provider, expect file-level includes and less symbol detail |
+| HTML | Local links, resources, stylesheet references, and document structure | Runtime-generated markup and remote resources |
+| CSS | Local imports and supported selectors on reachable stylesheets | Browser state, unsupported selectors, and runtime style changes |
+
+CircuitLens also looks for explicit Python-to-C++ registrations and local web resource references. A module import alone cannot establish which native function ran. An unknown destination stays unresolved. VS Code supplies live diagnostics and debugger stops. A clean map cannot establish that the program is error-free.
+
+### Configuration
+
+- `circuitlens.pythonPath` selects the Python interpreter. Leave it empty for automatic discovery. Python is only needed to analyze Python source.
+- `circuitlens.maxFiles` sets the workspace scan limit. The default is **250**. Larger projects can have a partial map.
+
+## Development
+
+Run the regression suite with Node.js and Python available on your path.
+
+```sh
+npm test
+```
+
+The [analyzers](src/) and [Python analysis modules](analyzer/) produce the graph. The [extension host](extension.js) connects it to VS Code, and the [webview](media/) handles layout, navigation, and presentation. The [tests](test/) include a [four-language workspace](test/manual/SignalFoundry/) for exploring cross-file behavior.
+
+The Git history starts with the v1.0.0 source snapshot. Earlier prototypes were developed outside Git.
+
+## License
+
+[MIT](LICENSE)
