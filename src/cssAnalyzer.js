@@ -564,6 +564,7 @@ function parseCssText(cssText, options = {}) {
   const raw = String(cssText || "");
   const baseLine = Number.isInteger(options.baseLine) ? options.baseLine : 1;
   const baseCol = Number.isInteger(options.baseCol) ? options.baseCol : 1;
+  const maxRules = Number.isInteger(options.maxRules) && options.maxRules > 0 ? options.maxRules : MAX_CSS_RULES;
   const lineStarts = buildLineIndex(raw);
   const clean = stripCssCommentsPreserveSpaces(raw);
 
@@ -571,6 +572,8 @@ function parseCssText(cssText, options = {}) {
   const atRules = [];
   const rules = [];
   let rulesCapped = false;
+  let totalRulesSeen = 0;
+  let truncatedAtLine = null;
 
   function walkBlock(startIdx, endIdx, atRuleStack, parentSelectors) {
     const items = splitRuleBodyItems(clean, startIdx, endIdx);
@@ -644,8 +647,10 @@ function parseCssText(cssText, options = {}) {
       }
 
       // Style rule
-      if (rules.length >= MAX_CSS_RULES) {
+      totalRulesSeen += 1;
+      if (rules.length >= maxRules) {
         rulesCapped = true;
+        if (truncatedAtLine === null) truncatedAtLine = startLc.line;
         continue;
       }
 
@@ -706,6 +711,9 @@ function parseCssText(cssText, options = {}) {
     atRules,
     rules,
     rulesCapped,
+    rulesCapLimit: maxRules,
+    totalRulesSeen,
+    truncatedAtLine,
     parseDeclarationsOnly: (text) => parseDeclarations(text, buildLineIndex(text), 0, 1, 1),
   };
 }

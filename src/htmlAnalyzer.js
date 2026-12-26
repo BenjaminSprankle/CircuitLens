@@ -121,6 +121,8 @@ function parseHtmlText(htmlText, options = {}) {
   let hasHtmlTag = false;
   let hasBodyTag = false;
   let elementsCapped = false;
+  let totalElementsSeen = 0;
+  let truncatedAtLine = null;
 
   const openStack = []; // indices into `elements`
   const lastChildByParent = new Map(); // parentIdx (-1 for root) -> last child elementIdx
@@ -300,6 +302,7 @@ function parseHtmlText(htmlText, options = {}) {
 
     let parentIdx = openStack.length > 0 ? openStack[openStack.length - 1] : -1;
     let elIdx = -1;
+    totalElementsSeen += 1;
     if (elements.length < maxElements) {
       elIdx = elements.length;
       const el = {
@@ -327,6 +330,7 @@ function parseHtmlText(htmlText, options = {}) {
       addToIndex(elIdx, el);
     } else {
       elementsCapped = true;
+      if (truncatedAtLine === null) truncatedAtLine = startLc.line;
     }
 
     // Handle raw-text boundary elements (<script>, <style>, <textarea>, <title>)
@@ -387,6 +391,9 @@ function parseHtmlText(htmlText, options = {}) {
     hasHtmlTag,
     hasBodyTag,
     elementsCapped,
+    elementsCapLimit: maxElements,
+    totalElementsSeen,
+    truncatedAtLine,
     lineCount: lineStarts.length,
   };
 }
