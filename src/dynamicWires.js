@@ -50,10 +50,11 @@ function addDynamicWires(graph, root, options = {}) {
     const column = e.column || 0;
     const siteId = JSON.stringify([e.sourceFile, source, e.line, column]);
     if (!sites.has(siteId)) sites.set(siteId, { file: e.sourceFile, source, owner: src?.id, line: e.line,
-      column, ids: new Set(), expressions: new Set(), partial: false, direct: false });
+      column, ids: new Set(), expressions: new Set(), evidence: new Set(), partial: false, direct: false });
     const site = sites.get(siteId);
     site.ids.add(dst.id);
     if (e.expression) site.expressions.add(e.expression);
+    if (e.evidence) site.evidence.add(e.evidence);
     site.partial ||= Boolean(e.partial);
     site.direct ||= Boolean(e.direct);
   }
@@ -67,10 +68,11 @@ function addDynamicWires(graph, root, options = {}) {
       const dst = byId.get(id), target = chip(dst.file, dst), label = dst.qualname || dst.name;
       const detail = s.direct ? `Calls ${label} (${dst.file}:${dst.line}).` :
         `Dynamic call may target ${label} (${dst.file}:${dst.line}). Runtime selection is unknown.`;
+      const provenance = [...s.evidence].join("; ") || [...s.expressions].join(", ");
       const common = { id: `site:${s.file}:${s.line}:${s.column}:${id}`,
         kind: s.direct ? "call" : "dynamic_call", status: s.direct ? "resolved" : "dynamic",
         label, line: s.line, column: s.column, sourceDefId: s.owner, targetFile: dst.file,
-        targetLine: dst.line, targetDefId: id, detail, partial: s.partial };
+        targetLine: dst.line, targetDefId: id, detail: detail + (provenance ? " " + provenance : ""), partial: s.partial };
       if (!changed.has(s.file)) changed.set(s.file, [...(files.get(s.file).internal?.edges || [])]);
       if (s.file === dst.file) changed.get(s.file).push({ ...common, source: s.source, target });
       else ws.push({ ...common, source: s.file, target: dst.file, symbols: [label], lines: [s.line] });
@@ -112,7 +114,10 @@ function addDynamicWires(graph, root, options = {}) {
         target: target ? target.qualname || target.name : s.call?.target || s.expr,
         targetCallableId: target?.id || null, targetFile: target?.file || null,
         targetLine: target?.line || null, targetColumn: target?.selectionColumn || null };
-      if (!site.direct) copy.call.candidateDefIds = [...site.ids];
+        if (!site.direct) {
+          copy.call.candidateDefIds = [...site.ids];
+          copy.call.detail = [...site.evidence].join("; ") || "Source-backed callable candidates. Runtime selection is unknown.";
+        }
       return copy;
     });
   }
@@ -171,7 +176,8 @@ function addDynamicWires(graph, root, options = {}) {
         delete copy.candidateDefIds;
       } else {
         Object.assign(copy, { status: "dynamic", targetDefId: null, targetFile: null, targetLine: null,
-          candidateDefIds: [...site.ids], detail: "Source-backed callable candidates. Runtime selection is unknown." });
+          candidateDefIds: [...site.ids], detail: "Source-backed callable candidates. Runtime selection is unknown." +
+            (site.evidence.size ? " " + [...site.evidence].join("; ") : "") });
       }
       return copy;
     });

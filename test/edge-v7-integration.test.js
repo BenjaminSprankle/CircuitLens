@@ -246,14 +246,14 @@ async function recordRealExtensionMessages(workspaceRoot) {
     const levelMsgs = {};
     for (const lvl of ["beginner", "developer", "expert"]) {
       const chunk = await drainFrom(() =>
-        panelReceive({ type: "setExperienceLevel", level: lvl, walkthroughMode: "quick" })
+        panelReceive({ type: "setExperienceLevel", level: lvl })
       );
       levelMsgs[lvl] = chunk.find((m) => m.type === "levelData");
       assert.ok(levelMsgs[lvl], `Must record levelData for ${lvl}`);
     }
 
     // Reset level back to developer before diagnostics
-    await panelReceive({ type: "setExperienceLevel", level: "developer", walkthroughMode: "quick" });
+    await panelReceive({ type: "setExperienceLevel", level: "developer" });
 
     // 4. Recorded localized editor diagnostic (ops/alpha.py L4:C11 inside step_a) + debugpy exception (shared/leaf.py L2 inside finish)
     const alphaUri = makeUri(path.join(workspaceRoot, "ops", "alpha.py"));
@@ -768,6 +768,11 @@ test(
               var narrowRowRect = alphaFileRow.getBoundingClientRect();
               clickEl(document.getElementById("btn-hier-fit"));
               var explicitFitZoom = parseInt(document.getElementById("hier-zoom-readout").textContent, 10);
+              var fittedWorld = document.getElementById("hierarchy-world").getBoundingClientRect();
+              var fittedViewport = treeScroll.getBoundingClientRect();
+              var explicitFitContained = fittedWorld.left >= fittedViewport.left - 2 &&
+                fittedWorld.right <= fittedViewport.right + 2 && fittedWorld.top >= fittedViewport.top - 2 &&
+                fittedWorld.bottom <= fittedViewport.bottom + 2;
               treeScroll.style.maxWidth = origMaxW;
               window.dispatchEvent(new Event("resize"));
 
@@ -786,6 +791,7 @@ test(
                 errLabelColor: errLabelColor,
                 autoNarrowZoom: autoNarrowZoom,
                 explicitFitZoom: explicitFitZoom,
+                explicitFitContained: explicitFitContained,
                 narrowLabelWidth: Math.round(narrowLabelRect.width),
                 narrowRowWidth: Math.round(narrowRowRect.width)
               };
@@ -1085,7 +1091,8 @@ test(
       assert.notEqual(report.hierarchyStyles.errBg, report.hierarchyStyles.fileBg);
       assert.equal(report.hierarchyStyles.errLabelColor, "rgb(254, 202, 202)");
       assert.ok(report.hierarchyStyles.autoNarrowZoom >= 85, `Expected auto-fit >= 85%, got ${report.hierarchyStyles.autoNarrowZoom}`);
-      assert.ok(report.hierarchyStyles.explicitFitZoom >= 55 && report.hierarchyStyles.explicitFitZoom <= report.hierarchyStyles.autoNarrowZoom);
+      assert.ok(report.hierarchyStyles.explicitFitZoom > 0 && report.hierarchyStyles.explicitFitZoom <= report.hierarchyStyles.autoNarrowZoom);
+      assert.equal(report.hierarchyStyles.explicitFitContained, true, "Explicit Fit must contain the entire hierarchy");
       assert.ok(report.hierarchyStyles.narrowLabelWidth >= 30 && report.hierarchyStyles.narrowLabelWidth <= report.hierarchyStyles.narrowRowWidth, `Styles: ${JSON.stringify(report.hierarchyStyles)}`);
 
       // Red folder/node isolation + name, line, exact jump + clear

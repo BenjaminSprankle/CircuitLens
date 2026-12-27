@@ -8,7 +8,7 @@ const { execFileSync } = require("node:child_process");
 
 const { analyzeWorkspace } = require("../src/analyzerRunner");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough } = require("../src/walkthrough");
+
 const { NavigationState } = require("../src/navigationState");
 const {
   LiveDiagnosticsManager,
@@ -370,7 +370,7 @@ function bootWebviewHarness() {
     JSON,
     console,
   };
-  for (const file of ["media/layout.js", "media/dataflowTrace.js", "media/presentation.js", "media/circuit.js"]) {
+  for (const file of ["media/layout.js", "media/dataflowTrace.js", "media/presentation.js", "media/circuitRelations.js", "media/circuit.js"]) {
     const code = fs.readFileSync(path.join(EXTENSION_ROOT, file), "utf8");
     vm.runInNewContext(code, sandbox, { filename: file });
   }
@@ -395,8 +395,6 @@ test("no v0.5 phantom red wires: static scan leaves diagnostics empty while pres
       graph,
       diagnosticsMeta: { totalCount: 0, errorCount: 0, warningCount: 0, editorCount: 0, debuggerCount: 0, editorSources: [] },
       navigation: new NavigationState(graph).getSnapshot(),
-      walkthrough: buildWalkthrough(graph, { mode: "quick", level: "beginner" }),
-      fileWalkthrough: null,
     });
 
     assert.equal(harness.document.querySelectorAll(".dangling-wire-group").length, 0, "No phantom red wires");
@@ -641,8 +639,6 @@ test("webview renders Error red vs Warning amber wires, mixed groups, DAP DBG wi
       graph,
       diagnosticsMeta: initial.diagnosticsMeta,
       navigation: nav.getSnapshot(),
-      walkthrough: buildWalkthrough(graph, { mode: "quick", level: "beginner" }),
-      fileWalkthrough: null,
     });
 
     // Workspace view: 2 files with issues -> bad_syntax.py (1 error) + worker.py (consolidated 3E 2W)
@@ -662,7 +658,6 @@ test("webview renders Error red vs Warning amber wires, mixed groups, DAP DBG wi
     harness.window.dispatchMessage({
       type: "navigationUpdate",
       navigation: nav.getSnapshot(),
-      fileWalkthrough: null,
     });
 
     const workerWires = harness.document.querySelectorAll(".dangling-wire-group");

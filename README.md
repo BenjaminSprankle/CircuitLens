@@ -1,10 +1,17 @@
-# CircuitLens
+# CircuitLens 1.8
 
 **Explore an unfamiliar codebase inside VS Code.** CircuitLens draws a map of the files in a project, shows the connections it can identify, and lets you follow a path back to the source.
 
 It supports Python, C++, JavaScript (`.js`, `.mjs`, `.cjs`, `.jsx`), TypeScript (`.ts`, `.mts`, `.cts`, `.tsx`, `.d.ts`, `.d.mts`, `.d.cts`), Java (`.java`), HTML, and CSS in the same workspace. Analysis runs locally. CircuitLens builds the map without executing the project or sending its source to an AI service.
 
 ![Circuit Map showing a Python entry point, four services, and their shared dependencies](docs/map-simple-preview.png)
+
+## What's new in 1.8
+
+- Double-click a file to see its inputs, definitions and exports. Inspect relationships to jump to callers, definitions and references supplied by VS Code. The separate Walkthrough view has been removed.
+- Follow dotted pink wires to supported dynamic call targets in Detailed mode. A white `?` marks an unresolved call. A TypeScript declaration and its JavaScript implementation no longer count as two calls at the same site.
+- Use **Fit** to see an entire expanded hierarchy, then zoom in to read individual cards. Large diagrams also have improved label spacing and fewer overlaps.
+- This release fixes a Python crash involving conditional imports and a JavaScript scan that could stall on braces inside strings.
 
 ## Try it on a small project
 
@@ -23,7 +30,7 @@ The default threshold comes from [models.py](sample-project/models.py). The dete
 | --- | --- |
 | Which files depend on this one? | **Circuit Map** uses arrows between files. **Simple** colors connections by source. **Detailed** distinguishes connection types and shows the legend. |
 | What can happen after this function runs? | **Hierarchy** expands one path at a time. Follow a branch or jump to its source line. |
-| What does this code do? | **Walkthrough** explains a project, file, or callable. Switch between **Beginner**, **Developer**, and **Expert** for different levels of detail. |
+| What does this code do? | Inspect a symbol in **Hierarchy** or use the file inspector. Beginner, Developer, and Expert change the level of detail. |
 | Where did this value come from? | Select a value to trace supported assignments and consumers across Python files. |
 | Which block contains a reported problem? | Select a problem marker to inspect the location reported by VS Code or a paused debug session. |
 
@@ -36,13 +43,17 @@ The default threshold comes from [models.py](sample-project/models.py). The dete
 
 ## Install locally
 
-From the repository root, build a VSIX with Python 3. No package installation is required for the builder.
+Download `circuitlens-1.8.0.vsix` from the [GitHub release](https://github.com/BenjaminSprankle/CircuitLens/releases/tag/v1.8.0). In VS Code 1.85 or later, run **Extensions: Install from VSIX...**, select the file and reload the window. Open a folder and click **CircuitLens** in the status bar.
+
+Each language needs a ready VS Code language provider. If a language is disabled, check its provider and project setup, then select **Rescan**. Python analysis also needs a local Python interpreter.
+
+To build the same extension from source, run this command from the repository root with Python 3. The builder uses only the standard library.
 
 ```sh
 python -I scripts/pack_vsix.py
 ```
 
-In VS Code, run **Extensions: Install from VSIX...**, choose the generated `circuitlens-<version>.vsix`, and reload the window. Open a folder, then run **CircuitLens: Open Workspace Circuit Map** or **CircuitLens: Inspect Active File**. Save your changes and select **Rescan** to refresh the structure.
+Install the generated VSIX using the same steps. On Windows, `.\install-local.ps1` builds and installs it in one step if the `code` command is available.
 
 ## What the map can tell you
 
@@ -50,7 +61,7 @@ A wire represents evidence in the source or information supplied by a language p
 
 ### Code wires
 
-Simple mode colors wires and arrowheads by their source. Detailed mode uses green for direct calls, orange for data transfer, and bright pink for dynamic call candidates. A dynamic site can have a wire to each callable explicitly listed in the source. Select a wire to open its target, or inspect a function to see its candidates and call lines. The map does not determine which target runs. An unknown endpoint remains when no target is established or the visible list is incomplete.
+Simple mode colors wires and arrowheads by their source, with errors in red. Detailed mode uses green for direct calls, orange for data transfer, and bright pink dotted lines for dynamic call candidates. Inspect a function to see the candidates and call sites. The map does not determine which target runs. A white `?` can remain when no target is established or the visible list is incomplete.
 
 Python supports literal dictionaries, lists and tuples, indexed calls, and conditional callable expressions. JavaScript and TypeScript support literal objects and arrays, indexed calls, and simple conditional callable expressions. Named imports can link these across scanned files. A known key selects only its entry and produces a green call when the target is established. Variable selection produces pink candidates. Mutation, escaping tables, shadowing, unsupported expressions, missing files, and scan limits can prevent links. Java and JavaScript/TypeScript providers can contribute multiple concrete definitions returned for the same call site. C++ can use multiple concrete Call Hierarchy targets for the same source range. Implementation and reference lists alone do not establish candidates. HTML and CSS retain their existing analysis boundaries.
 
@@ -65,6 +76,12 @@ Python supports literal dictionaries, lists and tuples, indexed calls, and condi
 | CSS | Local imports and supported selectors on reachable stylesheets | Browser state, unsupported selectors, and runtime style changes |
 
 CircuitLens also looks for explicit Python-to-C++ registrations, HTML `<script src>` links to local JS modules, and local web resource references. A module import alone cannot establish which native function ran. An unknown destination stays unresolved. VS Code supplies live diagnostics and debugger stops. A clean map cannot establish that the program is error-free.
+
+### Relationships and workspace folders
+
+Use **Hierarchy** or the symbol inspector to load VS Code definitions, implementations, references, callers and callees on demand. Call sites and symbol locations can be opened in the editor. References and possible dynamic targets are not proof of a direct call. Results depend on installed, ready language providers and may be incomplete.
+
+In a multi-root workspace, use **Folder** to select the folder to map. **CircuitLens: Inspect Active File** selects the active document's containing folder. Edits trigger a refresh after a short pause. Python editor buffers are included in the refresh. External URLs are displayed without opening them automatically.
 
 ### Configuration
 

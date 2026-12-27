@@ -6,7 +6,7 @@ const path = require("node:path");
 
 const { analyzeWorkspace } = require("../src/analyzerRunner");
 const { buildDataFlowIndex, traceValue } = require("../media/dataflowTrace");
-const { buildWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const SAMPLE_PROJECT = path.join(EXTENSION_ROOT, "sample-project");
@@ -323,9 +323,8 @@ test("distinguishes pure library packages from true guarded __main__ or __main__
     async (libDir) => {
       const graph = await analyzeWorkspace(libDir, { extensionRoot: EXTENSION_ROOT });
       assert.ok(graph.files.every((f) => f.entryInfo.kind === "library"));
-      const wt = buildWalkthrough(graph);
-      assert.ok(wt[0].details.some((d) => d.label === "Library / Unknown Start"));
-      assert.ok(!wt.some((s) => s.badge === "POSSIBLE START" || s.badge === "START HERE"));
+
+
     }
   );
 
@@ -344,9 +343,7 @@ test("distinguishes pure library packages from true guarded __main__ or __main__
       assert.equal(cli.entryInfo.kind, "main_guard");
       assert.equal(cli.entryInfo.mainGuardLine, 4);
 
-      const wt = buildWalkthrough(graph);
-      assert.ok(wt[0].details.some((d) => d.label === "Possible Start" && d.filePath === "cli.py" && d.line === 4));
-      assert.ok(wt.some((s) => s.badge === "POSSIBLE START" && s.fileId === "cli.py"));
+
     }
   );
 });

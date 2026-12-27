@@ -2134,11 +2134,14 @@ class _FileReferenceAnalyzer:
                     )
                     return
 
+            # Some synthetic bindings carry an identity without a resolution.
+            # Preserve uncertainty instead of treating them as resolved imports.
+            status = b.get("status", "unresolved")
             self._add_internal(
-                b["id"], scope_id, "call", f"calls {full_name}()", b["status"], line,
+                b["id"], scope_id, "call", f"calls {full_name}()", status, line,
                 f"Calls attribute '{full_name}()' on imported '{root_name}'",
             )
-            if b["status"] == "resolved" and b.get("targetFile"):
+            if status == "resolved" and b.get("targetFile"):
                 tf = target_file or b["targetFile"]
                 sym_name = attr_name or chain[1]
                 target_info = self.all_files.get(tf)
@@ -2150,12 +2153,12 @@ class _FileReferenceAnalyzer:
                     "label": f"instantiates {sym_name}" if is_class else f"calls {sym_name}()",
                     "line": line,
                 })
-            elif b["status"] == "unresolved":
+            elif status == "unresolved":
                 self._add_unknown_call(
                     node,
                     "unresolved",
                     full_name,
-                    f"Call '{full_name}()' targets unresolved or foreign module '{b['module']}'.",
+                    f"Call '{full_name}()' targets unresolved or foreign module '{b.get('module', root_name)}'.",
                     binding_id=b["id"],
                 )
         elif lookup_kind == "local_cls":

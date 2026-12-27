@@ -163,6 +163,17 @@ function runStreamingPython(cmd, args, stdinData = null, shouldCancel = null) {
  * @param {number} [options.maxFiles]
  * @returns {Promise<object>}
  */
+function editorBuffers(root, vscode) {
+  const buffers = {};
+  for (const doc of vscode?.workspace?.textDocuments || []) {
+    if (!doc?.isDirty || doc.uri?.scheme !== "file" || typeof doc.getText !== "function") continue;
+    const rel = path.relative(root, doc.uri.fsPath);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel) || !rel.toLowerCase().endsWith(".py")) continue;
+    buffers[rel.split(path.sep).join("/")] = doc.getText();
+  }
+  return Object.keys(buffers).length ? JSON.stringify({ buffers }) : null;
+}
+
 async function runPythonWorkspaceAnalyzer(workspaceRoot, options = {}) {
   const extensionRoot = options.extensionRoot || path.resolve(__dirname, "..");
   const scriptPath = path.join(extensionRoot, "analyzer", "analyze_python.py");
@@ -189,8 +200,9 @@ async function runPythonWorkspaceAnalyzer(workspaceRoot, options = {}) {
     extraArgs.push("--cache-file", options.cacheFile);
   }
 
-  let stdinData = null;
-  if (options.cacheInput && typeof options.cacheInput === "object") {
+  let stdinData = editorBuffers(workspaceRoot, options.vscode);
+  if (stdinData) extraArgs.push("--editor-buffers");
+  if (options.cacheInput && !stdinData && typeof options.cacheInput === "object") {
     extraArgs.push("--cache-stdin");
     stdinData = JSON.stringify(options.cacheInput);
   }
@@ -317,6 +329,22 @@ function applySingleDiscoveryMetadata(graph, discovery, maxFiles, options = {}) 
   return graph;
 }
 
+function opaqueIntegrationFiles(linked, graphs) {
+  const ids = new Set(graphs.flatMap(g => (g.files || []).map(f => f.id)));
+  return (linked.opaqueFiles || []).filter(f => {
+    if (!f?.opaqueResource || !f.id || ids.has(f.id)) return false;
+    ids.add(f.id);
+    return true;
+  });
+}
+
+function attachOpaqueIntegrationFiles(graph, linked) {
+  const opaque = opaqueIntegrationFiles(linked, [graph]);
+  if (!opaque.length) return;
+  graph.files = [...(graph.files || []), ...opaque];
+  if (graph.summary) graph.summary.fileCount = graph.files.length;
+}
+
 function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFiles, options = {}) {
   const pyGraph = graphsBySlot.python ? tagGraphLanguage(graphsBySlot.python, "python") : null;
   const cppGraph = graphsBySlot.cpp ? tagGraphLanguage(graphsBySlot.cpp, "cpp") : null;
@@ -360,6 +388,7 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
   const activeGraphs = [pyGraph, cppGraph, jsGraph, javaGraph, webGraph].filter(Boolean);
   if (activeGraphs.length === 1) {
     const single = activeGraphs[0];
+    attachOpaqueIntegrationFiles(single, intLinked);
     if (extraEdges.length > 0) {
       single.workspaceEdges = [
         ...(single.workspaceEdges || []),
@@ -380,6 +409,7 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
 
   const files = activeGraphs
     .flatMap((g) => g.files || [])
+    .concat(opaqueIntegrationFiles(intLinked, activeGraphs))
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   const workspaceEdges = [
@@ -848,6 +878,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
   if (discovery.mode === "python") {
     const pyGraph = await runPythonAnalyzedAndEnriched(workspaceRoot, analysisOpts, runtime, discovery.pythonFiles);
     const pyInt = linkIntegrationBindings({ pyGraph }, workspaceRoot, new Set(["python"]));
+    attachOpaqueIntegrationFiles(pyGraph, pyInt);
     if (pyInt.extraEdges.length > 0) {
       pyGraph.workspaceEdges = [...(pyGraph.workspaceEdges || []), ...pyInt.extraEdges]
         .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target) || a.kind.localeCompare(b.kind));
@@ -915,6 +946,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       "javascript"
     );
     const jsInt = linkIntegrationBindings({ jsGraph }, workspaceRoot, new Set(["javascript"]));
+    attachOpaqueIntegrationFiles(jsGraph, jsInt);
     if (jsInt.extraEdges.length > 0) {
       jsGraph.workspaceEdges = [...(jsGraph.workspaceEdges || []), ...jsInt.extraEdges]
         .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target) || a.kind.localeCompare(b.kind));
@@ -949,6 +981,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       "typescript"
     );
     const tsInt = linkIntegrationBindings({ jsGraph: tsGraph }, workspaceRoot, new Set(["typescript"]));
+    attachOpaqueIntegrationFiles(tsGraph, tsInt);
     if (tsInt.extraEdges.length > 0) {
       tsGraph.workspaceEdges = [...(tsGraph.workspaceEdges || []), ...tsInt.extraEdges]
         .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target) || a.kind.localeCompare(b.kind));
@@ -983,6 +1016,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       "java"
     );
     const javaInt = linkIntegrationBindings({ javaGraph }, workspaceRoot, new Set(["java"]));
+    attachOpaqueIntegrationFiles(javaGraph, javaInt);
     if (javaInt.extraEdges.length > 0) {
       javaGraph.workspaceEdges = [...(javaGraph.workspaceEdges || []), ...javaInt.extraEdges]
         .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target) || a.kind.localeCompare(b.kind));
@@ -1153,8 +1187,10 @@ async function inspectWorkspaceFile(workspaceRoot, relPath, options = {}) {
       "--summary-max-files",
       String(summaryMaxFiles),
     ];
+    const buffers = editorBuffers(workspaceRoot, options.vscode);
+    if (buffers) args.push("--editor-buffers");
     try {
-      const stdout = await runStreamingPython(candidate.cmd, args);
+      const stdout = await runStreamingPython(candidate.cmd, args, buffers);
       const parsed = JSON.parse(stdout);
       if (parsed && parsed.error) {
         throw new Error(parsed.error);

@@ -4,3 +4,6 @@ sample-project/**
 *.vsix
 .git/**
 __pycache__/**
+.codex-attachments/**
+.codex/**
+.agents/**

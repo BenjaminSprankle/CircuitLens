@@ -267,20 +267,32 @@ def resolve_module_target(
         return "unresolved", None, candidate or ("." * level)
 
     if module_name in module_index:
-        return "resolved", module_index[module_name], module_name
+        candidate = module_index[module_name]
+        top = module_name.split(".")[0]
+        # A nested reading fixture cannot shadow the installed standard
+        # library through an inferred package-root alias.
+        expected = module_name.replace(".", "/")
+        if top in STDLIB_MODULES and candidate not in (expected + ".py", expected + "/__init__.py"):
+            return "external", None, module_name
+        return "resolved", candidate, module_name
 
-    # Try progressively shorter prefixes for workspace packages
     parts = module_name.split(".")
-    for i in range(len(parts) - 1, 0, -1):
-        prefix = ".".join(parts[:i])
-        if prefix in module_index:
-            return "resolved", module_index[prefix], prefix
-
     top_pkg = parts[0] if parts else ""
     if top_pkg in STDLIB_MODULES:
         return "external", None, module_name
 
     return "unresolved", None, module_name
+
+
+# In-memory editor buffers supplied by the extension for this process only.
+EDITOR_BUFFERS: dict[str, str] = {}
+
+
+def read_source(root: Path, file_path: Path) -> str:
+    rel = to_posix_rel(file_path, root)
+    if rel in EDITOR_BUFFERS:
+        return EDITOR_BUFFERS[rel].lstrip("\ufeff")
+    return file_path.read_text(encoding="utf-8-sig", errors="replace")
 
 
 def parse_file_symbols(
@@ -294,7 +306,7 @@ def parse_file_symbols(
     mod_name = module_name_from_rel(rel)
     try:
         # Use utf-8-sig so valid leading UTF-8 BOM (\xef\xbb\xbf) never causes false SyntaxError.
-        source = file_path.read_text(encoding="utf-8-sig", errors="replace")
+        source = read_source(root, file_path)
     except OSError as exc:
         return {
             "id": rel,
@@ -630,6 +642,46 @@ def analyze_workspace(
         info = parse_file_symbols(root, file_path, module_index, include_static_hints=include_static_hints)
         parsed_files[info["id"]] = info
 
+    # Pass 3.5: Build shared compact Hierarchy definitions & entry seeds
+    full_summaries: dict[str, dict[str, Any]] = {}
+    for rel, info in parsed_files.items():
+        raw_imps = []
+        for imp in info["imports"]:
+            raw_imps.append({
+                "id": imp["id"],
+                "kind": imp["kind"],
+                "module": imp["module"],
+                "baseModule": imp.get("baseModule", ""),
+                "rawSymbol": imp.get("rawSymbol", imp.get("symbol") or ""),
+                "level": imp.get("level", 0),
+                "localName": imp["localName"],
+                "line": imp["line"],
+                "noAlias": imp.get("noAlias", False),
+                "isLocal": bool(imp.get("isLocal", False)),
+                "scopeId": imp.get("scopeId"),
+            })
+        full_summaries[rel] = {
+            "rawImports": raw_imps,
+            "exportNames": list(info["functions"]) + list(info["classes"]) + list(info["constants"]),
+            "hierarchyRaw": extract_hierarchy_raw_for_file(info),
+        }
+    hierarchy_data = link_hierarchy_definitions(full_summaries, module_index, resolve_module_target)
+    module_owners = {
+        d["file"]: d for d in hierarchy_data.get("definitions", [])
+        if d.get("entryKind") == "module"
+    }
+    full_summaries.clear()
+
+    # Keep the displayed imports in sync with the linked export validation.
+    raw_bindings = hierarchy_data.get("rawImportBindings", {})
+    for rel, info in parsed_files.items():
+        for imp in info["imports"]:
+            binding = raw_bindings.get(rel, {}).get(imp["id"])
+            if binding and imp["status"] == "resolved" and binding["status"] != "resolved":
+                imp["status"] = "unresolved"
+                imp["targetFile"] = None
+                imp["detail"] = "Named export could not be resolved"
+
     # Track incoming cross-file consumers for each file & symbol
     incoming_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
     consumed_symbols_by_file: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
@@ -695,9 +747,6 @@ def analyze_workspace(
                 if imp["symbol"]:
                     consumed_symbols_by_file[imp["targetFile"]][imp["symbol"]].add(rel)
 
-        for call in res["crossFileCalls"]:
-            record_ws_edge(rel, call["targetFile"], call["kind"], call["symbol"], call["line"])
-            consumed_symbols_by_file[call["targetFile"]][call["symbol"].split(".")[0]].add(rel)
         for data_ref in res["crossFileData"]:
             record_ws_edge(rel, data_ref["targetFile"], "data", data_ref["symbol"], data_ref["line"])
             consumed_symbols_by_file[data_ref["targetFile"]][data_ref["symbol"].split(".")[0]].add(rel)
@@ -712,6 +761,10 @@ def analyze_workspace(
             "hasModuleEntry": res["hasModuleEntry"],
             "moduleEntryLine": res["moduleEntryLine"],
         }
+
+    for src, dst, sym, line in hierarchy_data["crossFileCalls"]:
+        record_ws_edge(src, dst, "call", sym, line)
+        consumed_symbols_by_file[dst][sym.split(".")[0]].add(src)
 
     # Extract grounded callable facts (functions, async functions, methods, nested functions)
     callables_by_file = extract_all_file_callables(parsed_files)
@@ -806,9 +859,13 @@ def analyze_workspace(
             uc.get("ownerId") == f"entry:{rel}:__module__"
             for uc in analysis.get("unknownCalls", [])
         )
-        if (analysis["hasModuleEntry"] and info["entryInfo"]["kind"] != "library") or needs_mod_diag_chip:
+        if (analysis["hasModuleEntry"] and info["entryInfo"]["kind"] != "library") or needs_mod_diag_chip or rel in module_owners:
             entry_info = info["entryInfo"]
-            if entry_info["kind"] == "main_guard":
+            module_owner = module_owners.get(rel)
+            if module_owner:
+                sig = "module top-level statements"
+                doc = "Top-level statements with calls or control flow."
+            elif entry_info["kind"] == "main_guard":
                 sig = f'if __name__ == "__main__" (L{entry_info["mainGuardLine"]})'
                 doc = "Guarded CLI/script entry point (runs only when executed directly)."
             elif entry_info["kind"] == "main_module":
@@ -825,9 +882,9 @@ def analyze_workspace(
             components.append({
                 "id": f"entry:{rel}:__module__",
                 "kind": "entrypoint",
-                "name": "__main__" if entry_info["kind"] == "main_guard" else "<module>",
-                "line": entry_info["entryLine"],
-                "endLine": entry_end,
+                "name": "__main__" if not module_owner and entry_info["kind"] == "main_guard" else "<module>",
+                "line": module_owner["line"] if module_owner else entry_info["entryLine"],
+                "endLine": module_owner["endLine"] if module_owner else entry_end,
                 "signature": sig,
                 "docstring": doc,
             })
@@ -995,29 +1052,6 @@ def analyze_workspace(
 
     workspace_edges.sort(key=lambda e: (e["source"], e["target"], e["kind"]))
 
-    # Pass 3.5: Build shared compact Hierarchy definitions & entry seeds
-    full_summaries: dict[str, dict[str, Any]] = {}
-    for rel, info in parsed_files.items():
-        raw_imps = []
-        for imp in info["imports"]:
-            raw_imps.append({
-                "id": imp["id"],
-                "kind": imp["kind"],
-                "module": imp["module"],
-                "baseModule": imp.get("baseModule", ""),
-                "rawSymbol": imp.get("rawSymbol", imp.get("symbol") or ""),
-                "level": imp.get("level", 0),
-                "localName": imp["localName"],
-                "line": imp["line"],
-                "noAlias": imp.get("noAlias", False),
-            })
-        full_summaries[rel] = {
-            "rawImports": raw_imps,
-            "hierarchyRaw": extract_hierarchy_raw_for_file(info),
-        }
-    hierarchy_data = link_hierarchy_definitions(full_summaries, module_index, resolve_module_target)
-    full_summaries.clear()
-
     # Pass 4: Static AST Data Flow Extraction (language-neutral DataFlowGraph)
     dfg = PythonDataFlowAnalyzer(parsed_files).analyze()
     data_flow = dfg.to_dict()
@@ -1157,6 +1191,7 @@ def _build_light_file_summary(
         "servedMounts": info.get("servedMounts", []),
         "integrationRefs": info.get("integrationRefs", {}),
         "rawImports": raw_imports,
+        "exportNames": list(info["functions"]) + list(info["classes"]) + list(info["constants"]),
         "hierarchyRaw": hraw,
     }
     cache_meta = {
@@ -1222,11 +1257,13 @@ def analyze_scalable_workspace(
 
         cached = prev_files_cache.get(rel)
         if (
-            isinstance(cached, dict)
+            rel not in EDITOR_BUFFERS
+            and isinstance(cached, dict)
             and size >= 0
             and str(cached.get("mtimeNs", "")) == mtime_ns
             and cached.get("size") == size
             and isinstance(cached.get("summary"), dict)
+            and "exportNames" in cached["summary"]
         ):
             compact = cached["summary"]
             summaries_by_file[rel] = compact
@@ -1583,7 +1620,7 @@ def _collect_probe_files_for_target(root: Path, target_abs: Path, rel_norm: str)
     """Collect target file + direct candidate modules/packages without parsing unrelated files."""
     probed: list[Path] = [target_abs]
     try:
-        src = target_abs.read_text(encoding="utf-8-sig", errors="replace")
+        src = read_source(root, target_abs)
         tree = ast.parse(src, filename=rel_norm)
     except (OSError, SyntaxError):
         return probed
@@ -1950,6 +1987,15 @@ def main(argv: list[str]) -> int:
         sys.stderr.write("Usage: analyze_python.py <workspace_root> [--max-files N] [--mode full|auto|scalable]\n")
         return 2
     workspace_root = argv[1]
+    if "--editor-buffers" in argv:
+        try:
+            payload = json.loads(sys.stdin.read())
+            buffers = payload.get("buffers", {})
+            if isinstance(buffers, dict):
+                EDITOR_BUFFERS.update({k: v for k, v in buffers.items()
+                                       if isinstance(k, str) and isinstance(v, str)})
+        except (ValueError, TypeError):
+            pass
 
     def get_int_arg(flag: str, default: int) -> int:
         if flag in argv:
@@ -1982,7 +2028,9 @@ def main(argv: list[str]) -> int:
     summary_max_files = get_int_arg("--summary-max-files", 100000)
     include_static_hints = "--include-static-hints" in argv
     emit_cache = "--emit-cache" in argv
-    cache_file = get_str_arg("--cache-file", "")
+    cache_file = get_str_arg("--cache-file", "") if not EDITOR_BUFFERS else ""
+    if EDITOR_BUFFERS:
+        emit_cache = False
 
     cache_input = None
     if "--cache-stdin" in argv:

@@ -373,7 +373,7 @@ def _resolve_call_target(
         # Imported symbol
         if root in bindings:
             b = bindings[root]
-            if b["status"] == "resolved" and b.get("targetFile"):
+            if b.get("status") == "resolved" and b.get("targetFile"):
                 tf = b["targetFile"]
                 sym = b.get("symbol") or root
                 meta = callable_index.get((tf, sym))
@@ -408,7 +408,7 @@ def _resolve_call_target(
             return with_bindings({
                 "line": line,
                 "target": root,
-                "status": b["status"],
+                "status": b.get("status", "unresolved"),
             })
         if root in BUILTINS_SET or root == "super":
             return with_bindings({
@@ -481,7 +481,7 @@ def _resolve_call_target(
 
     if root in bindings:
         b = bindings[root]
-        if b["status"] == "resolved" and b.get("targetFile"):
+        if b.get("status") == "resolved" and b.get("targetFile"):
             if b.get("symbol") and len(chain) >= 3:
                 cls_tok = _resolve_type_chain_in_file(file_info, all_files, (root,))
                 if cls_tok and cls_tok[0] == "ws":
@@ -526,7 +526,7 @@ def _resolve_call_target(
                 "status": "resolved",
                 "targetFile": tf,
             })
-        return with_bindings({"line": line, "target": full, "status": b["status"]})
+        return with_bindings({"line": line, "target": full, "status": b.get("status", "unresolved")})
 
     if chain[-1] in MUTATING_LIST_METHODS:
         return with_bindings({"line": line, "target": full, "status": "external", "isMutation": True})

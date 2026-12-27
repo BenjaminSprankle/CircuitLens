@@ -333,6 +333,39 @@ def extract_python_integration_refs(rel_path: str, tree: ast.Module | None) -> d
         local_paths: dict[str, tuple[str, str]],
         shadowed: set[str],
     ) -> None:
+        # Names bound anywhere in this scope cannot be assumed to refer to
+        # imported path constructors. Nested scopes do not bind their locals here.
+        rebound = set(shadowed)
+        pending = list(stmts)
+        while pending:
+            item = pending.pop()
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                rebound.add(item.name)
+                continue
+            if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)):
+                rebound.add(item.id)
+            pending.extend(ast.iter_child_nodes(item))
+
+        def trusted_executable_expr(expr: ast.AST) -> bool:
+            for item in ast.walk(expr):
+                if isinstance(item, ast.Name):
+                    name = item.id
+                    if name in rebound or not (name in path_names or name in pathlib_names or
+                            name in aliases and aliases[name] in ("os", "os.path", "os.path.join", "os.path.dirname")
+                            or name in ("__file__", "str")):
+                        return False
+                if isinstance(item, ast.Call):
+                    parts = _attr_parts(item.func)
+                    if isinstance(item.func, ast.Attribute) and item.func.attr == "resolve":
+                        continue
+                    if not parts:
+                        return False
+                    resolved = ".".join([aliases.get(parts[0], parts[0]), *parts[1:]])
+                    if not ((len(parts) == 1 and parts[0] in path_names) or
+                            resolved in ("pathlib.Path", "os.path.join", "os.path.dirname", "str")):
+                        return False
+            return True
+
         for st in stmts:
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 # Check route decorators on function
@@ -548,7 +581,25 @@ def extract_python_integration_refs(rel_path: str, tree: ast.Module | None) -> d
                             cmd_expr = kw.value
                     if not is_shell and isinstance(cmd_expr, (ast.List, ast.Tuple)) and cmd_expr.elts:
                         first_elt = cmd_expr.elts[0]
-                        if _is_sys_executable(first_elt, aliases) and len(cmd_expr.elts) >= 2:
+                        executable, executable_mode = _eval_static_file_path(
+                            first_elt, file_parts, aliases, path_names, pathlib_names, local_paths)
+                        safe_exec_options = (len(node.args) <= 1 and all(
+                            kw.arg is not None and kw.arg != "executable" and
+                            (kw.arg != "shell" or isinstance(kw.value, ast.Constant) and kw.value.value is False)
+                            for kw in node.keywords))
+                        if (executable and executable_mode == "file_rel" and safe_exec_options
+                                and root_sym in aliases and aliases[root_sym] == "subprocess"
+                                and root_sym not in rebound and trusted_executable_expr(first_elt)):
+                            subprocesses.append({
+                                "runtime": "local_executable",
+                                "relTarget": executable,
+                                "pathMode": executable_mode,
+                                "line": node.lineno,
+                                "col": node.col_offset + 1,
+                                "ownerId": owner_id,
+                                "ownerName": owner_name,
+                            })
+                        elif _is_sys_executable(first_elt, aliases) and len(cmd_expr.elts) >= 2:
                             target_elt = cmd_expr.elts[1]
                             if _const_str(target_elt) == "-m":
                                 continue

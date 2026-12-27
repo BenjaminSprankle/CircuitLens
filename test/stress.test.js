@@ -5,7 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { analyzeWorkspace } = require("../src/analyzerRunner");
-const { buildWalkthrough } = require("../src/walkthrough");
+
 const { buildDataFlowIndex, traceValue } = require("../media/dataflowTrace");
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
@@ -65,8 +65,6 @@ test("scans >250 generated Python files with truncation, parse error counts, and
     assert.equal(truncatedGraph.totalDiscoveredFiles, totalPyCount);
     assert.ok(truncatedGraph.summary.parseErrors >= 1, "Should surface parse error within 250-file slice");
 
-    const wtTrunc = buildWalkthrough(truncatedGraph, { mode: "quick" });
-    assert.ok(wtTrunc[0].details.some((d) => d.label === "Scan Truncated"));
 
     // 2. Expanded maxFiles = 350 -> scans all 280 files
     const t1 = performance.now();
@@ -78,37 +76,37 @@ test("scans >250 generated Python files with truncation, parse error counts, and
     assert.equal(fullGraph.totalDiscoveredFiles, totalPyCount);
     assert.equal(fullGraph.summary.parseErrors, 2);
 
-    const tWt0 = performance.now();
-    const wtQuick = buildWalkthrough(fullGraph, { mode: "quick" });
-    const wtFull = buildWalkthrough(fullGraph, { mode: "full" });
+    const tTrace0 = performance.now();
+
+
     const dfIndex = buildDataFlowIndex(fullGraph.dataFlow);
     const seedNode = fullGraph.dataFlow.nodes.find((n) => n.file === "app_entry.py" && n.symbol === "seed");
     assert.ok(seedNode);
     const trace = traceValue(dfIndex, seedNode.id, { direction: "both" });
-    const msPost = Math.round(performance.now() - tWt0);
 
-    assert.ok(wtQuick.length <= 9, `Quick tour should stay concise even for 280 files (got ${wtQuick.length})`);
-    assert.ok(wtFull.length <= 90, `Full tour should be capped cleanly on 280 files (got ${wtFull.length})`);
+
+    const msPost = Math.round(performance.now() - tTrace0);
     assert.equal(trace.truncated, true, "Deep 277-hop chain should hit bounded depth/step cap safely");
     assert.ok(trace.backward.length + trace.forward.length > 0);
 
-    // Repeated tour & level switching (Beginner / Developer / Expert) stays fast and bounded in heap
+    // Repeated level switching (Beginner / Developer / Expert) stays fast and bounded in heap
     const heapBefore = process.memoryUsage().heapUsed;
     const tSwitch0 = performance.now();
     for (let i = 0; i < 30; i += 1) {
       const lvl = i % 3 === 0 ? "beginner" : i % 3 === 1 ? "developer" : "expert";
-      const tour = buildWalkthrough(fullGraph, { mode: i % 2 === 0 ? "quick" : "full", level: lvl, dfIndex });
-      assert.ok(tour.length >= 3);
+      assert.equal(require("../media/dataflowTrace").normalizeLevel(lvl), lvl);
+
+
     }
     const switchMs = Math.round(performance.now() - tSwitch0);
     const heapAfter = process.memoryUsage().heapUsed;
     const heapDeltaMiB = Math.round(((heapAfter - heapBefore) / (1024 * 1024)) * 100) / 100;
-    assert.ok(switchMs < 500, `30 repeated level/tour switches should stay fast (took ${switchMs}ms)`);
+    assert.ok(switchMs < 500, `30 repeated level switches should stay fast (took ${switchMs}ms)`);
 
     t.diagnostic(
       `Stress: 250-cap scan=${ms250}ms (truncated=true, discovered=${truncatedGraph.totalDiscoveredFiles}); ` +
         `280-file full scan=${ms280}ms (nodes=${fullGraph.dataFlow.stats.nodeCount}, edges=${fullGraph.dataFlow.stats.edgeCount}); ` +
-        `walkthrough+trace=${msPost}ms; 30 switches=${switchMs}ms (heapDelta=${heapDeltaMiB} MiB)`
+        `trace=${msPost}ms; 30 switches=${switchMs}ms (heapDelta=${heapDeltaMiB} MiB)`
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

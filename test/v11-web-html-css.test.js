@@ -13,7 +13,7 @@ const { analyzeWorkspace, inspectWorkspaceFile } = require("../src/analyzerRunne
 const { LiveDiagnosticsManager } = require("../src/liveDiagnostics");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough, buildFileWalkthrough, buildFunctionWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const EDGE_PATH = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
@@ -282,18 +282,11 @@ test("linked HTML+CSS handles comments, void tags, script/style boundaries, @imp
     assert.equal(unlinkedCss.metrics.linkedByHtml, 0);
     assert.equal(unlinkedCss.metrics.matchedElements, 0);
 
-    // Walkthrough 3 levels across Beginner/Developer/Expert use web terms cleanly
+    // Symbol inspection remains available at every detail level.
     for (const lvl of ["beginner", "developer", "expert"]) {
-      const wsTour = buildWalkthrough(graph, { mode: "quick", level: lvl });
-      assert.ok(wsTour.length >= 3);
-      assert.equal(JSON.stringify(wsTour).includes("if __name__"), false);
-      const htmlTour = buildFileWalkthrough(indexFile, null, { level: lvl, graph });
-      assert.ok(htmlTour.some((s) => s.badge === "PAGE OVERVIEW"));
-      const cssTour = buildFileWalkthrough(unlinkedCss, null, { level: lvl, graph });
-      assert.ok(cssTour.some((s) => s.badge === "STYLESHEET OVERVIEW"));
-      const blockTour = buildFunctionWalkthrough(indexFile, cardEl.id, graph, { level: lvl });
-      assert.equal(blockTour.length, 2);
-      assert.equal(blockTour[0].badge, "HTML ELEMENT");
+      const info = require("../media/presentation").presentCallable(cardEl,indexFile,graph,{level:lvl});
+      assert.ok(info.purpose);
+      assert.ok(cardEl.webDetails.matchedRules.some(r=>r.selector===".card"));
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -500,14 +493,12 @@ test(
         wireMode: "simple",
         graph,
         navigation: nav.getSnapshot(),
-        walkthrough: buildWalkthrough(graph, { mode: "quick", level: "developer" }),
       };
 
       nav.openFile("index.html");
       const drillHtmlPayload = {
         type: "navigationUpdate",
         navigation: nav.getSnapshot(),
-        fileWalkthrough: buildFileWalkthrough(htmlFile, null, { level: "developer", graph }),
       };
 
       nav.goToWorkspace();
@@ -712,28 +703,24 @@ test(
         wireMode: "detailed",
         graph,
         navigation: nav.getSnapshot(),
-        walkthrough: buildWalkthrough(graph, { mode: "quick", level: "developer" }),
       };
 
       nav.openFile("large.html");
       const openHtmlPayload = {
         type: "navigationUpdate",
         navigation: nav.getSnapshot(),
-        fileWalkthrough: buildFileWalkthrough(htmlFile, null, { level: "developer", graph }),
       };
 
       nav.openFile("large.css");
       const openCssPayload = {
         type: "navigationUpdate",
         navigation: nav.getSnapshot(),
-        fileWalkthrough: buildFileWalkthrough(cssFile, null, { level: "developer", graph }),
       };
 
       nav.goBack();
       const backToHtmlPayload = {
         type: "navigationUpdate",
         navigation: nav.getSnapshot(),
-        fileWalkthrough: buildFileWalkthrough(htmlFile, null, { level: "developer", graph }),
       };
 
       nav.goToWorkspace();
@@ -743,7 +730,6 @@ test(
         wireMode: "detailed",
         graph,
         navigation: nav.getSnapshot(),
-        walkthrough: buildWalkthrough(graph, { mode: "quick", level: "developer" }),
       };
 
       let html = buildWebviewHtml({

@@ -11,7 +11,7 @@ const { analyzeCppWorkspace } = require("../src/cppAnalyzer");
 const { applyPythonFileResourceOutputs } = require("../src/crossLangBindings");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough, buildFileWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 
@@ -402,10 +402,6 @@ test("v1 Task 3: Python AST __file__-rooted pathlib resource links to HTML/CSS (
     assert.equal(resOutputs.length, 2);
     assert.ok(resOutputs.some((o) => o.targetFile === "web/styles.css" && o.isDefault === true));
 
-    const fileWt = buildFileWalkthrough(pyFile, null, { level: "developer", graph });
-    const outStep = fileWt.find((s) => s.mode === "outputs");
-    assert.ok(outStep);
-    assert.ok(outStep.details.some((d) => d.text.includes("not a guaranteed runtime read")));
 
     // Scalable mode verification: workspace edges survive scalable summary, and inspectWorkspaceFile hydrates output_resource
     const scalableGraph = await analyzeWorkspace(dir, { extensionRoot: EXTENSION_ROOT, mode: "scalable" });
@@ -454,7 +450,6 @@ test(
         wireMode: "detailed",
         graph,
         navigation: nav.getSnapshot(),
-        walkthrough: buildWalkthrough(graph, { mode: "quick", level: "developer" }),
       };
 
       const warnNoticePayload = {
@@ -468,7 +463,6 @@ test(
           ],
         },
         navigation: nav.getSnapshot(),
-        walkthrough: buildWalkthrough(graph, { mode: "quick", level: "developer" }),
       };
 
       const htmlFile = graph.files.find((f) => f.id === "index.html");
@@ -476,7 +470,6 @@ test(
       const drillHtmlPayload = {
         type: "navigationUpdate",
         navigation: nav.getSnapshot(),
-        fileWalkthrough: buildFileWalkthrough(htmlFile, null, { level: "developer", graph }),
       };
 
       const pyFile = graph.files.find((f) => f.id === "server.py");
@@ -484,7 +477,6 @@ test(
       const drillPyPayload = {
         type: "navigationUpdate",
         navigation: nav.getSnapshot(),
-        fileWalkthrough: buildFileWalkthrough(pyFile, null, { level: "developer", graph }),
       };
 
       let html = buildWebviewHtml({
@@ -532,11 +524,9 @@ setTimeout(() => {
 
   // 3. Open paged HTML + Walkthrough card concurrently -> no overlap between #web-page-controls and .walkthrough-card!
   window.dispatchEvent(new MessageEvent("message", { data: ${escJson(drillHtmlPayload)} }));
-  clickEl(document.getElementById("btn-walkthrough"));
   const pageRect = rectOf(document.getElementById("web-page-controls"));
-  const wtRect = rectOf(document.getElementById("walkthrough-card"));
   out.pagingActive = !document.getElementById("web-page-controls")?.classList.contains("hidden");
-  out.pagingWalkthroughOverlap = overlaps(pageRect, wtRect);
+  out.pagingControlsVisible = Boolean(pageRect && pageRect.width > 0);
   out.pageControlsRight = pageRect?.right || 0;
 
   // 4. Drill into server.py -> DEFAULT output_resource chip & Look Inside app.css button
@@ -593,7 +583,7 @@ setTimeout(() => {
       assert.match(res.resWireBody, /default resource/i);
 
       assert.equal(res.pagingActive, true);
-      assert.equal(res.pagingWalkthroughOverlap, false, "Web page controls must not overlap walkthrough card");
+      assert.equal(res.pagingControlsVisible, true, "Web page controls must be visible");
       assert.ok(res.pageControlsRight <= res.innerWidth + 1);
 
       assert.equal(res.hasPyResourceChip, true);
@@ -1306,7 +1296,6 @@ test(
         wireMode: "detailed",
         graph,
         navigation: nav.getSnapshot(),
-        walkthrough: buildWalkthrough(graph, { mode: "quick", level: "developer" }),
       };
 
       const appFile = graph.files.find((f) => f.id === "app.py");
@@ -1314,7 +1303,6 @@ test(
       const drillAppPayload = {
         type: "navigationUpdate",
         navigation: nav.getSnapshot(),
-        fileWalkthrough: buildFileWalkthrough(appFile, null, { level: "developer", graph }),
       };
 
       let html = buildWebviewHtml({

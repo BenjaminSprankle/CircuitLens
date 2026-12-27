@@ -467,7 +467,7 @@
 
   /**
    * Automatically find up to `maxFlows` representative cross-file value chains
-   * for newcomer walkthrough summaries. Cached on the DataFlowIndex to avoid repeated work.
+   * for code inspection summaries. Cached on the DataFlowIndex to avoid repeated work.
    */
   function findRepresentativeFlows(indexOrDataFlow, maxFlows = 3) {
     const index = buildDataFlowIndex(indexOrDataFlow);

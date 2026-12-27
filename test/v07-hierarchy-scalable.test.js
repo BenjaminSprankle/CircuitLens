@@ -9,7 +9,7 @@ const { analyzeWorkspace, inspectWorkspaceFile } = require("../src/analyzerRunne
 const { LiveDiagnosticsManager } = require("../src/liveDiagnostics");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough, buildFileWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 
@@ -366,7 +366,7 @@ function bootWebviewHarness(testOpts = null) {
     isFinite,
   };
   vm.createContext(sandbox);
-  for (const file of ["layout.js", "dataflowTrace.js", "presentation.js", "circuit.js"]) {
+  for (const file of ["layout.js", "dataflowTrace.js", "presentation.js", "circuitRelations.js", "circuit.js"]) {
     const code = fs.readFileSync(path.join(EXTENSION_ROOT, "media", file), "utf8");
     vm.runInContext(code, sandbox, { filename: file });
   }
@@ -640,8 +640,6 @@ test("webview exercises Simple vs Detailed source colors, problem override, tab 
       graph,
       diagnosticsMeta: initial.diagnosticsMeta,
       navigation: nav.getSnapshot(),
-      walkthrough: buildWalkthrough(graph, { mode: "quick", level: "developer" }),
-      fileWalkthrough: null,
     });
 
     // 1. Default tab is Circuit Map; Simple mode keeps all wires unbundled & colored by source
@@ -1006,8 +1004,6 @@ test("scalable mode forced on small fixture: streaming summary, incremental reus
       wireMode: "simple",
       graph: g3,
       navigation: nav.getSnapshot(),
-      walkthrough: buildWalkthrough(g3, { mode: "quick", level: "developer" }),
-      fileWalkthrough: null,
     });
     const statusText = harness.document.getElementById("status-summary").textContent;
     assert.ok(statusText.includes("scalable summary"), statusText);
@@ -1022,7 +1018,6 @@ test("scalable mode forced on small fixture: streaming summary, incremental reus
         type: "navigationUpdate",
         navigation: nav.getSnapshot(),
         fileDetail: det,
-        fileWalkthrough: null,
       });
     }
     assert.equal(g3.files.find((f) => f.id === "mod_0.py").detailLoaded, false, "Oldest detailed file must be evicted from bounded LRU");
@@ -1046,8 +1041,6 @@ test("scalable mode forced on small fixture: streaming summary, incremental reus
       wireMode: "simple",
       graph: g3,
       navigation: new NavigationState(g3).getSnapshot(),
-      walkthrough: buildWalkthrough(g3, { mode: "quick", level: "developer" }),
-      fileWalkthrough: null,
     });
     assert.ok(harnessTail.document.querySelectorAll(".chip-group").length <= 2, "Zoomed-out chips bounded by maxVisibleChips");
     harnessTail.document.getElementById("tab-hierarchy").click();
@@ -1096,15 +1089,15 @@ test("v1.7 file and function views expose distinct candidate wires and target na
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cl-v17-ui-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, "a.py"), [
-    "def alpha(): pass", "def beta(): pass", "TABLE = [alpha, beta]",
-    "def run(key):", "    return TABLE[key]()"
+    "def alpha(): pass", "def beta(): pass", "TABLE = {'a': alpha, 'b': beta}",
+    "def run(flag):", "    key = 'a'", "    if flag:", "        key = 'b'", "    return TABLE[key]()"
   ].join("\n"));
   const graph = await analyzeWorkspace(dir);
   const nav = new NavigationState(graph);
   nav.openFile("a.py");
   const harness = bootWebviewHarness();
   harness.window.dispatchMessage({ type: "graphData", graph, navigation: nav.getSnapshot(),
-    wireMode: "simple", experienceLevel: "developer", walkthrough: [] });
+    wireMode: "simple", experienceLevel: "developer" });
   const candidate = harness.document.querySelectorAll(".wire-group")
     .filter(w => w.getAttribute("data-wire-kind") === "dynamic_call");
   assert.equal(candidate.length, 2);
@@ -1120,10 +1113,8 @@ test("v1.7 file and function views expose distinct candidate wires and target na
     w.querySelector(".wire-path").getAttribute("marker-end") === "url(#arrow-dynamic)"));
   assert.equal(harness.document.querySelectorAll(".wire-group").filter(w =>
     w.getAttribute("data-wire-kind") === "dynamic_call").length, 2);
-  const { buildFunctionWalkthrough } = require("../src/walkthrough");
+
   const file = graph.files[0], fn = file.callables.find(c => c.name === "run");
-  const tour = buildFunctionWalkthrough(file, fn.id, graph, { level: "developer" });
-  const details = tour.flatMap(s => s.details || []).filter(d => d.label.startsWith("Dynamic candidate"));
-  assert.equal(details.length, 2);
-  assert.deepEqual(details.map(d => d.line).sort(), [1, 2]);
+
+
 });

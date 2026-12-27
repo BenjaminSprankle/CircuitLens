@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const { tokenizeJs } = require("./jsParser");
 const { isSafeWorkspaceRegularFile } = require("./languageRouter");
+const { loadTypeScriptCompiler, dynamicSourceEvidence } = require("./tsAstHelper");
 const tokenCaches = new WeakMap();
 
 // Restrict evidence to explicit module-level literal tables and callable alternatives.
@@ -121,8 +122,17 @@ function collectJsWires(root, files, definitions, options = {}) {
     }
     return -1;
   }
+  function hasIndexedCall(p) {
+    return p.t.some((token, i) => token.type === "ident" && p.t[i + 1]?.value === "[" &&
+      p.t[(p.pairs.get(i + 1) ?? -2) + 1]?.value === "(");
+  }
+  const ts = loadTypeScriptCompiler({...options, workspaceRoot:root});
   for (const [rel, p] of parsed) {
     const { t, depth, pairs, tables, imports, invalid, exported } = p;
+    const indexed = hasIndexedCall(p);
+    if (indexed || t.some(x => x.value === "?"))
+      p.evidence = dynamicSourceEvidence(ts, rel, p.text, indexed);
+    const aliasReads = p.evidence?.aliases || new Set();
     for (let i = 0; i < t.length; i++) {
       const v = t[i].value;
       if (depth[i] === 0 && v === "export" && ["function","const","let","var"].includes(t[i+1]?.value))
@@ -161,9 +171,12 @@ function collectJsWires(root, files, definitions, options = {}) {
         if (t[i].type !== "ident") continue;
         const name = t[i].value, table = tables.get(name);
         if (!table || i === table.start) continue;
+        if (aliasReads.has(t[i].line + ":" + t[i].column)) continue;
         if (i > table.start && i <= table.end) continue;
         const close = t[i + 1]?.value === "[" ? pairs.get(i + 1) : null;
         if (close !== null && close !== undefined && t[close + 1]?.value === "(") continue;
+        if (t[i + 1]?.value === "." && t[i + 2]?.type === "ident" &&
+            table.entries.has(t[i + 2].value) && t[i + 3]?.value === "(") continue;
         if (t[i - 1]?.value === "export" || (t[i - 1]?.value === "const" && i === table.start)) continue;
         invalid.add(name);
     }
@@ -185,6 +198,11 @@ function collectJsWires(root, files, definitions, options = {}) {
       }
     }
   }
+  for (const [rel, p] of parsed) {
+    if (!hasIndexedCall(p) && !p.t.some(x => x.value === "?")) continue;
+    p.bindings = p.evidence?.bindings;
+    for (const name of p.bindings?.rootWrites || []) p.invalid.add(name);
+  }
   function resolve(rel, name) {
     const p = parsed.get(rel);
     const imp = p?.imports.get(name);
@@ -195,6 +213,8 @@ function collectJsWires(root, files, definitions, options = {}) {
   const out = [];
   for (const [rel, p] of parsed) {
     const { t, pairs, tables, imports, invalid } = p;
+    const bindings = p.bindings;
+    const declaredKeys = p.evidence?.keys || new Map();
     const owners = (defsByFile.get(rel) || []).filter(d => ["function", "method", "nested_function"].includes(d.kind));
     const ownerCache = new Map();
     function owner(line) {
@@ -202,14 +222,22 @@ function collectJsWires(root, files, definitions, options = {}) {
         .sort((a,b) => ((a.endLine || a.line)-a.line)-((b.endLine || b.line)-b.line))[0]);
       return ownerCache.get(line);
     }
-    function shadowed(name, own, until) {
+    function shadowed(name, line, column) {
+      // Unknown sites cannot establish an unshadowed binding.
+      if (bindings) return bindings.local(name, line, column) !== false;
+      // Token-only fallback when the compiler is unavailable. Shorthand
+      // object properties are reads, never declarations.
+      const own = owner(line);
       if (!own) return false;
       const start = t.findIndex(x => x.line >= own.line);
       const finish = t.findIndex(x => x.line > (own.endLine || own.line));
       for (let j = Math.max(0, start); j < (finish < 0 ? t.length : finish); j++) {
         if (t[j].value !== name || t[j].type !== "ident") continue;
-        if (["const","let","var","function"].includes(t[j-1]?.value) ||
-            (["(",",", "{"].includes(t[j-1]?.value) && [",",")","=" ,":"].includes(t[j+1]?.value))) return true;
+        if (["const","let","var","function"].includes(t[j-1]?.value)) return true;
+        // Only identifiers within the function parameter list bind names.
+        const open = t.findIndex((x,k) => k >= start && x.value === "(");
+        if (open >= 0 && j > open && j < (pairs.get(open) || open) &&
+            ["(",",","..."].includes(t[j-1]?.value)) return true;
       }
       return false;
     }
@@ -217,7 +245,7 @@ function collectJsWires(root, files, definitions, options = {}) {
       let partial = false;
       const targets = [];
       for (const n of names) {
-        const d = shadowed(n, own) ? null : resolve(rel, n);
+        const d = shadowed(n, line, column) ? null : resolve(rel, n);
         if (d) targets.push(d); else partial = true;
       }
       for (const d of new Map(targets.map(d => [d.id, d])).values())
@@ -240,7 +268,7 @@ function collectJsWires(root, files, definitions, options = {}) {
         const close = t[j+1]?.value === "[" ? pairs.get(j+1) : null;
         if (close === null || close === undefined || t[close+1]?.value !== "(") { valid = false; break; }
       }
-      if (valid) localTables.set(own.id + "\0" + name, { ...table, endDeclaration: table.end });
+      if (valid) localTables.set(own.id + "\0" + name, { ...table, declaration: i + 1, endDeclaration: table.end });
     }
     for (let i = 0; i < t.length; i++) {
       // Explicit conditional callable expression, optionally assigned once before invocation.
@@ -288,45 +316,59 @@ function collectJsWires(root, files, definitions, options = {}) {
       if (local && i <= local.endDeclaration) continue;
       const table = local || targetP?.tables.get(tableName);
       if (!table || (!local && targetP.invalid.has(tableName)) || (dest !== rel && !targetP.exported.has(tableName))) continue;
-      // Reject local shadowing, including parameters and declarations in the owner.
-      if (own && !local) {
-        const start = t.findIndex(x => x.line >= own.line);
-        let shadow = false;
-        for (let j = start; j < i; j++) {
-          if (t[j].value === name && (["const","let","var","function"].includes(t[j-1]?.value) ||
-              (["(",",", "{"].includes(t[j-1]?.value) && [",",")","=" ,":"].includes(t[j+1]?.value)))) shadow = true;
-        }
-        if (shadow) continue;
-      }
+      if (!local && shadowed(name, t[i].line, t[i].column)) continue;
       let key = close === i + 3 && ["string", "number"].includes(t[i+2]?.type) ? literal(t[i+2]) : null;
       const primitive = tok => tok?.type === "ident" && ["null","true","false"].includes(tok.value);
       if (close === i + 3 && primitive(t[i+2])) key = t[i+2].value;
       if (close !== i + 3 || (key === null && t[i+2]?.type !== "ident")) continue;
-      if (key === null && close === i + 3 && t[i+2]?.type === "ident" && own) {
-        const keyName = t[i+2].value;
+      const declared = declaredKeys.get(t[i].line + ":" + t[i].column);
+      let keys = key !== null ? new Set([key]) : declared ? new Set(declared) : null;
+      if (!keys && own && t[i+2]?.type === "ident") {
+        const name = t[i+2].value;
         const start = t.findIndex(x => x.line >= own.line);
-        const end = t.findIndex(x => x.line > (own.endLine || own.line));
-        const occurrences = [];
-        for (let j = Math.max(0,start); j < (end < 0 ? t.length : end); j++) {
-          if (t[j].value !== keyName) continue;
-          if (t[j-1]?.value === "const" && t[j+1]?.value === "=" &&
-              (["string","number"].includes(t[j+2]?.type) || primitive(t[j+2])) && [";","}"].includes(t[j+3]?.value)) {
-            occurrences.push({ at: j, value: literal(t[j+2]) });
-          } else if (t[j+1]?.value === "=" || ["let","var","const"].includes(t[j-1]?.value) ||
-                     (["(",",", "{"].includes(t[j-1]?.value) && [",",")",":"].includes(t[j+1]?.value))) {
-            occurrences.push(null);
+        const paren = t.findIndex((x,j) => j >= start && x.value === "(");
+        const closeParen = pairs.get(paren);
+        const body = closeParen === undefined ? -1 : t.findIndex((x,j) => j > closeParen && x.value === "{");
+        const endBody = pairs.get(body);
+        let values = null, validKeys = body >= 0 && endBody > i;
+        for (let j = body + 1; validKeys && j < i; j++) {
+          if (t[j].value !== name) continue;
+          const prev = t[j-1]?.value, next = t[j+1]?.value;
+          if (["let","const","var"].includes(prev) || next === "=") {
+            if (next !== "=" || !["string","number"].includes(t[j+2]?.type) ||
+                ![";","}"].includes(t[j+3]?.value)) { validKeys = false; break; }
+            const value = literal(t[j+2]);
+            if (p.depth[j] === p.depth[body] + 1) values = new Set([value]);
+            else if (p.depth[j] === p.depth[body] + 2) {
+              let block = j - 1;
+              while (block > body && !(t[block].value === "{" && pairs.get(block) >= j)) block--;
+              const closeCondition = block - 1, openCondition = pairs.get(closeCondition);
+              if (t[closeCondition]?.value !== ")" || t[openCondition - 1]?.value !== "if" ||
+                  t[(pairs.get(block) || 0) + 1]?.value === "else" || !values) { validKeys = false; break; }
+              values.add(value);
+            } else { validKeys = false; break; }
+          } else if (["++","--","+=","-="].includes(next) || ["++","--"].includes(prev)) {
+            validKeys = false;
           }
         }
-        if (occurrences.length === 1 && occurrences[0]?.at < i) key = occurrences[0].value;
+        if (validKeys) keys = values;
       }
-      const names = key !== null ? (table.entries.has(key) ? [table.entries.get(key)] : []) : [...table.entries.values()];
-      let partial = false;
+      // An open key has no supported destination. Table membership alone
+      // does not establish a call to any member.
+      const names = keys ? [...keys].filter(k => table.entries.has(k)).map(k => table.entries.get(k)) : [];
+      let partial = !!keys && [...keys].some(k => !table.entries.has(k));
       const targets = [];
-      for (const n of names) { const d = !n || (local && shadowed(n, own)) ? null : resolve(dest, n); if (d) targets.push(d); else partial = true; }
+      // Table entries bind where the table is declared, not where it is called.
+      const declaration = local ? t[local.declaration] : targetP?.t[table.start];
+      for (const n of names) {
+        const d = !n || (local && (!declaration || shadowed(n, declaration.line, declaration.column))) ? null : resolve(dest, n);
+        if (d) targets.push(d); else partial = true;
+      }
       for (const d of new Map(targets.map(d => [d.id, d])).values()) {
         out.push({ sourceFile: rel, ownerLine: own?.line || 0, sourceId: own?.id, line: t[i].line,
           column: t[callStart].column, expression: p.text.slice(t[callStart].start, t[close].end),
-          targetFile: d.file, targetLine: d.line, targetId: d.id, partial, direct: key !== null && !partial });
+          evidence: keys ? (declared ? "Declared key types: " : "Source keys: ") + [...keys].map(String).join(", ") : "",
+          targetFile: d.file, targetLine: d.line, targetId: d.id, partial, direct: !!keys && keys.size === 1 && !partial });
       }
     }
   }

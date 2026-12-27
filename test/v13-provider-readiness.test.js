@@ -14,7 +14,7 @@ const { LiveDiagnosticsManager } = require("../src/liveDiagnostics");
 const { NavigationState } = require("../src/navigationState");
 const { ProviderRuntime } = require("../src/providerRuntime");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const EDGE_PATH = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
@@ -584,13 +584,7 @@ test("v1.3 extension.js host: active-file exclusion, auto-recovery on config/ext
     assert.equal(scanCount, countAfterRecover, "No rescan loop once recovered");
 
     // Walkthrough handles all-disabled graph cleanly
-    const disabledWt = buildWalkthrough({
-      files: [],
-      workspaceEdges: [],
-      disabledLanguages: [{ language: "python", label: "Python", message: "Missing Pylance" }],
-    });
-    assert.equal(disabledWt.length, 1);
-    assert.equal(disabledWt[0].badge, "PROVIDERS UNAVAILABLE");
+
 
     panel.dispose();
     mod.exports.deactivate();
@@ -647,7 +641,6 @@ test(
         wireMode: "simple",
         graph: graphAllDisabled,
         navigation: new NavigationState(graphAllDisabled).getSnapshot(),
-        walkthrough: buildWalkthrough(graphAllDisabled, { mode: "quick", level: "developer" }),
       };
       const pReady = {
         type: "graphData",
@@ -655,7 +648,6 @@ test(
         wireMode: "simple",
         graph: graphWebReady,
         navigation: new NavigationState(graphWebReady).getSnapshot(),
-        walkthrough: buildWalkthrough(graphWebReady, { mode: "quick", level: "developer" }),
       };
 
       html = html.replace("</body>", `<script nonce="${nonce}">

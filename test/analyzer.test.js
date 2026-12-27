@@ -9,6 +9,20 @@ const { analyzeWorkspace } = require("../src/analyzerRunner");
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const SAMPLE_PROJECT = path.join(EXTENSION_ROOT, "sample-project");
 
+test("synthetic Python bindings without resolution stay unresolved", () => {
+  const script = [
+    "import ast, sys",
+    "sys.path.insert(0, 'analyzer')",
+    "from callable_facts import _resolve_call_target",
+    "info = {'id': 'app.py', 'bindings': {'obj': {'id': 'synthetic'}}}",
+    "for expr in ('obj()', 'obj.method()'):",
+    "    call = ast.parse(expr, mode='eval').body",
+    "    result = _resolve_call_target(call, info, {}, set(), '', {}, {})",
+    "    assert result['status'] == 'unresolved', result",
+  ].join("\n");
+  require("node:child_process").execFileSync("python", ["-c", script], {cwd:EXTENSION_ROOT});
+});
+
 test("analyzes sample-project workspace nodes and cross-file directional edges", async () => {
   const graph = await analyzeWorkspace(SAMPLE_PROJECT, { extensionRoot: EXTENSION_ROOT });
 

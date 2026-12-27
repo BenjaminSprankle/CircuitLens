@@ -478,7 +478,6 @@ const outPath = process.argv[3];
 
 const { analyzeWorkspace } = require(path.join(ROOT, "src", "analyzerRunner"));
 const { NavigationState } = require(path.join(ROOT, "src", "navigationState"));
-const { buildWalkthrough } = require(path.join(ROOT, "src", "walkthrough"));
 const { layoutWorkspace } = require(path.join(ROOT, "media", "layout"));
 
 (async () => {
@@ -493,9 +492,9 @@ const { layoutWorkspace } = require(path.join(ROOT, "media", "layout"));
   });
   const hostScanMs = performance.now() - tScan0;
 
-  const tWt0 = performance.now();
-  const wt = buildWalkthrough(graph, { mode: "quick", level: "developer" });
-  const walkthroughMs = performance.now() - tWt0;
+  const tInspect0 = performance.now();
+  const hierarchyDefinitions = graph.hierarchy?.definitions?.length || 0;
+  const inspectionMs = performance.now() - tInspect0;
 
   const tLay0 = performance.now();
   const layout = layoutWorkspace(graph.files || [], graph.workspaceEdges || []);
@@ -546,9 +545,9 @@ const { layoutWorkspace } = require(path.join(ROOT, "media", "layout"));
   const ru = process.resourceUsage();
   fs.writeFileSync(outPath, JSON.stringify({
     hostScanMs: Math.round(hostScanMs),
-    walkthroughMs: Math.round(walkthroughMs),
+    inspectionMs: Math.round(inspectionMs),
     layoutMs: Math.round(layoutMs),
-    quickSteps: wt.length,
+    hierarchyDefinitions,
     nodePeakWorkingSetMiB: Math.round((ru.maxRSS / 1024) * 100) / 100,
     nodeHeapUsedMiB: Math.round((mem.heapUsed / (1024 * 1024)) * 100) / 100,
     coverage,
@@ -645,7 +644,6 @@ const outPath = process.argv[3];
 
 const { NavigationState } = require(path.join(ROOT, "src", "navigationState"));
 const { buildWebviewHtml } = require(path.join(ROOT, "src", "webviewHtml"));
-const { buildWalkthrough } = require(path.join(ROOT, "src", "walkthrough"));
 
 // Reuse lightweight DOM harness pattern from test/v07-hierarchy-scalable.test.js
 function createMiniDom(html) {
@@ -785,7 +783,6 @@ function createMiniDom(html) {
 const graph = JSON.parse(fs.readFileSync(inp.graphPath, "utf8"));
 const detail = JSON.parse(fs.readFileSync(inp.detailPath, "utf8"));
 const nav = new NavigationState(graph);
-const walkthrough = buildWalkthrough(graph, { mode: "quick", level: "developer" });
 
 const html = buildWebviewHtml({
   cspSource: "vscode-webview://bench",
@@ -793,6 +790,7 @@ const html = buildWebviewHtml({
   layoutUri: "layout.js",
   traceUri: "dataflowTrace.js",
   presentationUri: "presentation.js",
+  relationsUri: "circuitRelations.js",
   scriptUri: "circuit.js",
   nonce: "bench",
 });
@@ -825,7 +823,7 @@ const ctx = vm.createContext({
   cancelAnimationFrame: win.cancelAnimationFrame,
   Map, Set, Array, Object, String, Number, Math, JSON, RegExp, Date, Error,
 });
-for (const file of ["layout.js", "dataflowTrace.js", "presentation.js", "circuit.js"]) {
+for (const file of ["layout.js", "dataflowTrace.js", "presentation.js", "circuitRelations.js", "circuit.js"]) {
   vm.runInContext(fs.readFileSync(path.join(ROOT, "media", file), "utf8"), ctx, { filename: file });
 }
 
@@ -836,8 +834,6 @@ win.dispatchMessage({
   wireMode: "simple",
   graph,
   navigation: nav.getSnapshot(),
-  walkthrough,
-  fileWalkthrough: null,
 });
 const webviewInitMs = performance.now() - tInit0;
 
@@ -857,6 +853,8 @@ if (mapSearchMatch) {
 const tailChipVisibleInMap = doc.getElementById("circuit-svg")
   .querySelectorAll(".chip-group")
   .some((c) => c.getAttribute("data-node-id") === inp.tail.tailModRel);
+assert.ok(mapTailFoundInSearch, "Tail file missing from map search");
+assert.ok(tailChipVisibleInMap, "Tail file not visible in the map");
 
 // Open tail file on-demand detail inside Circuit Map
 nav.openFile(inp.tail.tailModRel);
@@ -864,7 +862,6 @@ win.dispatchMessage({
   type: "navigationUpdate",
   navigation: nav.getSnapshot(),
   fileDetail: detail,
-  fileWalkthrough: null,
 });
 const tailDetailChips = doc.getElementById("circuit-svg").querySelectorAll(".chip-group").length;
 // Return to workspace before switching tab
@@ -875,7 +872,7 @@ const navMapTailMs = performance.now() - tMapNav0;
 // Navigation near tail in Hierarchy tab via Search -> tail function
 const tHierNav0 = performance.now();
 doc.getElementById("tab-hierarchy").click();
-const hierDomRowsInitial = doc.getElementById("hierarchy-tree").querySelectorAll(".hier-row").length;
+const hierDomRowsInitial = doc.getElementById("hierarchy-tree").querySelectorAll(".hier-card").length;
 searchInput.value = inp.tail.tailModFn;
 searchInput.dispatchEvent({ type: "input" });
 const hierSearchMatch = doc.getElementById("search-results").querySelector(".search-item");
@@ -883,31 +880,57 @@ const hierTailFoundInSearch = Boolean(hierSearchMatch);
 if (hierSearchMatch) {
   hierSearchMatch.click();
 }
-const hierRowsAfterTailSearch = doc.getElementById("hierarchy-tree").querySelectorAll(".hier-row");
+const hierTree = doc.getElementById("hierarchy-tree");
+const hierRowsAfterTailSearch = hierTree.querySelectorAll(".hier-card");
+const tailPathKey = "lib-def:" + inp.tail.tailModRel + ":" + inp.tail.tailModDefId;
+const cardAtPath = (pathKey) => hierTree.querySelectorAll(".hier-card")
+  .find((card) => card.getAttribute("data-path-key") === pathKey);
+const tailCard = cardAtPath(tailPathKey);
 const hierTailRowSelected = hierRowsAfterTailSearch.some(
-  (r) => r.getAttribute("data-def-id") === inp.tail.tailModDefId && r.classList.contains("selected")
+  (r) => r.getAttribute("data-path-key") === tailPathKey &&
+    r.getAttribute("data-def-id") === inp.tail.tailModDefId && r.classList.contains("selected")
 );
+assert.ok(hierTailFoundInSearch, "Tail function missing from hierarchy search");
+assert.ok(hierTailRowSelected, "Hierarchy search did not select the tail function card");
 const hierDetailText = doc.getElementById("hierarchy-detail").textContent || "";
 const hierDetailHasTail = hierDetailText.includes(inp.tail.tailModRel);
-// Expand tail function row -> IF/ELSE branch -> branch arm in Hierarchy to verify cross-file shared_leaf target is reachable in tree
-const tailFnRow = hierRowsAfterTailSearch.find((r) => r.getAttribute("data-def-id") === inp.tail.tailModDefId);
-const tailToggle = tailFnRow && tailFnRow.querySelector(".hier-toggle");
-if (tailToggle) tailToggle.click();
-const branchRow = doc.getElementById("hierarchy-tree")
-  .querySelectorAll(".hier-row")
-  .find((r) => r.textContent.includes("IF/ELSE") && r.textContent.includes("mode == 'fast'") && r.getAttribute("aria-expanded") === "false");
-const branchToggle = branchRow && branchRow.querySelector(".hier-toggle");
-if (branchToggle) branchToggle.click();
-const armRow = doc.getElementById("hierarchy-tree")
-  .querySelectorAll(".hier-row")
-  .find((r) => r.textContent.includes("ALT") && r.textContent.includes("mode == 'fast'") && r.getAttribute("aria-expanded") === "false");
-const armToggle = armRow && armRow.querySelector(".hier-toggle");
-if (armToggle) armToggle.click();
-const hierHasSharedBranchTarget = doc.getElementById("hierarchy-tree")
-  .querySelectorAll(".hier-row")
-  .some((r) => r.getAttribute("data-def-id") === "fn:core/shared_leaf.py:finalize_record");
+assert.ok(hierDetailHasTail, "Hierarchy detail does not identify the tail file");
+// Locate the exact branch and arm by their resolved target in the graph.
+// SVG cards are rebuilt after each expansion, so resolve each path again.
+const sharedDefId = "fn:core/shared_leaf.py:finalize_record";
+const tailDef = graph.hierarchy.definitions.find((def) => def.id === inp.tail.tailModDefId);
+assert.ok(tailDef, "Tail definition missing from graph");
+let branchIndex = -1, armIndex = -1, callIndex = -1;
+for (let i = 0; i < tailDef.steps.length && branchIndex < 0; i++) {
+  const step = tailDef.steps[i];
+  if (step.kind !== "branch") continue;
+  for (let j = 0; j < (step.branches || []).length; j++) {
+    const k = (step.branches[j].steps || []).findIndex((call) =>
+      call.kind === "call" && call.targetDefId === sharedDefId);
+    if (k >= 0) { branchIndex = i; armIndex = j; callIndex = k; break; }
+  }
+}
+assert.ok(branchIndex >= 0, "Tail definition has no branch calling the shared target");
+function expandCard(pathKey) {
+  const card = cardAtPath(pathKey);
+  assert.ok(card, "Missing hierarchy card at " + pathKey);
+  assert.equal(card.getAttribute("aria-expanded"), "false", "Expected collapsed card at " + pathKey);
+  const toggle = card.querySelector(".hier-toggle");
+  assert.ok(toggle, "Missing expansion control at " + pathKey);
+  toggle.click();
+  assert.equal(cardAtPath(pathKey)?.getAttribute("aria-expanded"), "true", "Card did not expand at " + pathKey);
+}
+expandCard(tailPathKey);
+const branchPath = tailPathKey + "/s" + branchIndex;
+expandCard(branchPath);
+const armPath = branchPath + "/b" + armIndex;
+expandCard(armPath);
+const sharedCard = cardAtPath(armPath + "/s" + callIndex);
+const hierHasSharedBranchTarget = Boolean(sharedCard && sharedCard.getAttribute("data-def-id") === sharedDefId);
+assert.ok(hierHasSharedBranchTarget, "Expanded hierarchy branch did not show the shared target");
 doc.getElementById("btn-hier-back").click();
 const hierBackOk = doc.getElementById("btn-hier-back").classList.contains("hidden");
+assert.ok(hierBackOk, "Hierarchy back did not restore the initial history state");
 const navHierTailMs = performance.now() - tHierNav0;
 
 const ru = process.resourceUsage();
@@ -1009,7 +1032,7 @@ async function runBenchmark() {
         tierReport.pythonCold = pyCold;
         console.error(`  Python cold: ${pyCold.elapsedMs}ms, peak=${pyCold.peakWorkingSetMiB} MiB, payload=${pyCold.payloadMiB} MiB`);
 
-        // 2. Isolated Node cold host + model layout + walkthrough
+        // 2. Isolated Node cold host + model layout + inspection
         const hostCold = runIsolatedNodeStage(NODE_COLD_HOST_STAGE, {
           workspaceDir,
           tail,
@@ -1018,7 +1041,7 @@ async function runBenchmark() {
         }, 240_000);
         tierReport.nodeCold = hostCold;
         console.error(
-          `  Node cold: scan=${hostCold.hostScanMs}ms, layout=${hostCold.layoutMs}ms, wt=${hostCold.walkthroughMs}ms, ` +
+          `  Node cold: scan=${hostCold.hostScanMs}ms, layout=${hostCold.layoutMs}ms, inspect=${hostCold.inspectionMs}ms, ` +
             `peak=${hostCold.nodePeakWorkingSetMiB} MiB, files=${hostCold.coverage.fileCount}/${actualFiles}, ` +
             `trunc=${hostCold.coverage.truncated || hostCold.coverage.filesTruncated || hostCold.coverage.defsTruncated || hostCold.coverage.edgesTruncated}`
         );
@@ -1111,6 +1134,7 @@ async function runBenchmark() {
   }
 
   console.log(JSON.stringify(results, null, 2));
+  if (results.tiers.some((tier) => tier.error)) process.exitCode = 1;
 }
 
 runBenchmark().catch((err) => {

@@ -281,9 +281,11 @@ test("robustness: live add/update/clear, same-line distinct vs exact duplicate, 
   }
 });
 
-test("robustness: unsaved range drift past static lineCount and outside scanned callable bounds", async () => {
-  const root = "C:\\SyntheticProj";
+test("robustness: unsaved range drift past static lineCount and outside scanned callable bounds", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cl-diagnostic-drift-"));
+  t.after(() => fs.rmSync(root, {recursive:true, force:true}));
   const mainPath = path.join(root, "main.py");
+  fs.writeFileSync(mainPath, "pass\n");
   // Unsaved buffer has 40 lines while static AST scan only saw 10 lines
   const unsavedLines = Array.from({ length: 40 }, (_, i) => (i === 34 ? "    bad_call(123)" : `line_${i + 1} = ${i}`));
 

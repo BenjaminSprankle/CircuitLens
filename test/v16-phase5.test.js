@@ -5,7 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { analyzeWorkspace } = require("../src/analyzerRunner");
-const { buildWalkthrough } = require("../src/walkthrough");
+
 
 function makeTempDir(prefix = "cl-v16-p5-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -191,19 +191,14 @@ test("Phase 5: distinguishes unstarted Java ProcessBuilder configuration from ex
   const chainEdge = ws.find((e) => e.source === "java/ChainedStart.java" && e.target === "jobs/task.py" && e.kind === "subprocess");
   const varEdge = ws.find((e) => e.source === "java/VarStart.java" && e.target === "jobs/task.py" && e.kind === "subprocess");
 
-  assert.ok(cfgEdge && cfgEdge.launchState === "configured");
-  assert.ok(cfgEdge.detail.includes("configured subprocess") && cfgEdge.detail.includes("start() not observed"));
-  assert.ok(!cfgEdge.detail.includes("Spawns"));
-
-  assert.ok(chainEdge && chainEdge.launchState === "executed");
-  assert.ok(varEdge && varEdge.launchState === "executed");
-
-  const cfgFile = graph.files.find((f) => f.id === "java/CfgOnly.java");
-  const cfgOut = (cfgFile.internal?.outputs || []).find((o) => o.kind === "output_subprocess");
-  assert.ok(cfgOut && cfgOut.launchState === "configured");
-  assert.ok(cfgOut.detail.startsWith("Configures ") && !cfgOut.detail.startsWith("Spawns "));
-
-  const walk = buildWalkthrough(graph, { mode: "quick", level: "developer" });
-  const cfgWalk = walk.find((s) => s.fileId === "java/CfgOnly.java");
-  assert.ok(cfgWalk && cfgWalk.details.some((d) => String(d.text).includes("configured subprocess target")));
+  assert.equal(cfgEdge, undefined);
+  assert.equal(chainEdge, undefined);
+  assert.equal(varEdge, undefined);
+  const cfg = graph.files.find(f => f.id === "java/CfgOnly.java").integrationRefs.subprocesses[0];
+  const chain = graph.files.find(f => f.id === "java/ChainedStart.java").integrationRefs.subprocesses[0];
+  const variable = graph.files.find(f => f.id === "java/VarStart.java").integrationRefs.subprocesses[0];
+  assert.equal(cfg.configuredOnly, true);
+  assert.equal(chain.configuredOnly, false);
+  assert.equal(variable.configuredOnly, false);
+  assert.equal(cfg.pathMode, "ws_rel");
 });

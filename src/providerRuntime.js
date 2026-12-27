@@ -79,6 +79,7 @@ class ProviderRuntime {
     this.cacheKeysByUri = new Map();
     this.cacheDepsByUri = new Map();
     this.inFlight = new Map();
+    this.generation = 0;
     this.readinessCache = new Map();
     this.stats = {
       calls: 0,
@@ -195,11 +196,27 @@ class ProviderRuntime {
     }
   }
 
+  invalidateWorkspace(root) {
+    const base = normalizeFsKey(root);
+    if (!base) return;
+    this.generation += 1;
+    this.inFlight.clear();
+    for (const [uriKey, keys] of Array.from(this.cacheKeysByUri.entries())) {
+      const rel = path.relative(base, uriKey);
+      if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+        for (const key of Array.from(keys)) this._deleteCacheKey(key);
+      }
+    }
+    this.readinessCache.clear();
+  }
+
   invalidateUri(uriOrPath) {
     const fsPath = typeof uriOrPath === "string" ? uriOrPath : uriToFsPath(uriOrPath);
     const uriKey = normalizeFsKey(fsPath);
     if (!uriKey) return;
     this.stats.invalidations += 1;
+    this.generation += 1;
+    this.inFlight.clear();
     const keys = this.cacheKeysByUri.get(uriKey);
     if (keys) {
       for (const k of Array.from(keys)) this._deleteCacheKey(k);
@@ -223,6 +240,8 @@ class ProviderRuntime {
   }
 
   invalidateAll() {
+    this.generation += 1;
+    this.inFlight.clear();
     this.stats.invalidations += 1;
     this.cache.clear();
     this.cacheKeysByUri.clear();
@@ -288,6 +307,7 @@ class ProviderRuntime {
       return this.inFlight.get(cacheKey);
     }
 
+    const generation = this.generation;
     const run = (async () => {
       this.stats.calls += 1;
       let timer = null;
@@ -306,6 +326,7 @@ class ProviderRuntime {
             ])
           : execPromise);
         if (timer) clearTimeout(timer);
+        if (generation !== this.generation) return {ok:false, stale:true, result:null, error:"Source changed during provider request"};
 
         if (cacheKey && res !== undefined && (!Array.isArray(res) || res.length > 0 || options.cacheEmpty !== false)) {
           // Cache defined non-empty results (and empty arrays only when cacheEmpty !== false)
@@ -323,7 +344,7 @@ class ProviderRuntime {
           error: err instanceof Error ? err.message : String(err),
         };
       } finally {
-        if (cacheKey) this.inFlight.delete(cacheKey);
+        if (cacheKey && generation === this.generation) this.inFlight.delete(cacheKey);
       }
     })();
 

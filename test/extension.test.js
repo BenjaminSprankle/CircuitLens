@@ -17,6 +17,7 @@ function createHost(options = {}) {
   const subscriptions = [];
   const diagListeners = [];
   const deleteListeners = [];
+  const changeListeners = [];
   const terminateDebugListeners = [];
   const trackerFactories = {};
   const diagEntries = new Map();
@@ -64,6 +65,7 @@ function createHost(options = {}) {
     commands: { registerCommand: (id, handler) => { commands[id] = handler; return { dispose() {} }; } },
     workspace: {
       getConfiguration: () => ({ get: (_, fallback) => fallback }),
+      onDidChangeTextDocument: fn => { changeListeners.push(fn); return {dispose(){}}; },
       onDidDeleteFiles: (fn) => {
         deleteListeners.push(fn);
         return { dispose() {} };
@@ -220,6 +222,9 @@ function createHost(options = {}) {
     emitFilesDeleted(files) {
       for (const fn of deleteListeners) fn({ files });
     },
+    emitTextChange(uri) {
+      for (const fn of changeListeners) fn({document:{uri},contentChanges:[{text:"x"}]});
+    },
     emitTerminateDebugSession(session) {
       for (const fn of terminateDebugListeners) fn(session);
     },
@@ -243,6 +248,28 @@ test("a loose Python file keeps its root on refresh and the map command exits fi
   assert.equal(messages.at(-1).navigation.view, "workspace");
 });
 
+test("typing coalesces invalidation and closing cancels the pending rescan", async () => {
+  const host=createHost();
+  host.commands["circuitlens.openWorkspaceMap"]();
+  const ready=host.panel.receive({type:"ready"});
+  host.scans.shift()();await ready;
+  const uri=host.makeUri(path.join(host.root,"main.py"));
+  const before=host.messages.length;
+  for(let i=0;i<5;i++)host.emitTextChange(uri);
+  assert.deepEqual(host.messages.slice(before).map(m=>m.type),["sourceInvalidated"]);
+  assert.equal(host.scans.length,0);
+  await new Promise(r=>setTimeout(r,1000));
+  assert.equal(host.scans.length,1);
+  const scan=host.scans.shift();scan();await new Promise(setImmediate);
+  host.emitTextChange(uri);
+  host.panel.dispose();
+  const count=host.messages.length;
+  await new Promise(r=>setTimeout(r,1000));
+  assert.equal(host.scans.length,0);
+  assert.equal(host.messages.length,count);
+  host.deactivate();
+});
+
 test("late scans cannot overwrite a newer result or post to a disposed panel", async () => {
   const { commands, scans, panel, messages } = createHost();
   commands["circuitlens.openWorkspaceMap"]();
@@ -262,28 +289,18 @@ test("late scans cannot overwrite a newer result or post to a disposed panel", a
   assert.equal(messages.length, count + 1); // Only the loading message
 });
 
-test("builds file walkthrough lazily on openFile and serves full walkthrough on request", async () => {
-  const { commands, scans, panel, messages } = createHost();
+test("file navigation does not generate or accept retired tour requests", async () => {
+  const {commands, scans, panel, messages}=createHost();
   commands["circuitlens.openWorkspaceMap"]();
-  const ready = panel.receive({ type: "ready" });
-  scans.shift()();
-  await ready;
-
-  const graphMsg = messages.at(-1);
-  assert.equal(graphMsg.type, "graphData");
-  assert.equal(graphMsg.fileWalkthroughs, undefined, "Should not eagerly attach all per-file walkthroughs");
-  assert.equal(graphMsg.fileWalkthrough, null);
-
-  await panel.receive({ type: "openFile", fileId: "main.py" });
-  const navMsg = messages.at(-1);
-  assert.equal(navMsg.type, "navigationUpdate");
-  assert.ok(Array.isArray(navMsg.fileWalkthrough) && navMsg.fileWalkthrough.length > 0);
-
-  await panel.receive({ type: "requestFullWalkthrough" });
-  const fullMsg = messages.at(-1);
-  assert.equal(fullMsg.type, "fullWalkthroughData");
-  assert.ok(Array.isArray(fullMsg.steps) && fullMsg.steps.length > 0);
-  assert.equal(fullMsg.steps[0].tourMode, "full");
+  const ready=panel.receive({type:"ready"}); scans.shift()(); await ready;
+  assert.equal(messages.at(-1).type,"graphData");
+  assert.equal(messages.at(-1).walkthrough,undefined);
+  await panel.receive({type:"openFile",fileId:"main.py"});
+  assert.equal(messages.at(-1).navigation.activeFileId,"main.py");
+  assert.equal(messages.at(-1).fileWalkthrough,undefined);
+  const count=messages.length;
+  await panel.receive({type:"requestFullWalkthrough"});
+  assert.equal(messages.length,count);
 });
 
 test("host handles VS Code diagnostics initial snapshot, live patches without rescan, column jumps, ignored paths, and scan race", async () => {
@@ -370,9 +387,7 @@ test("host handles VS Code diagnostics initial snapshot, live patches without re
   host.diagEntries.delete(ingestLowerWinUri);
   host.emitFilesDeleted([ingestLowerWinUri]);
   await new Promise((r) => setTimeout(r, 70));
-  const patchDel = host.messages.at(-1);
-  assert.equal(patchDel.type, "diagnosticsPatch");
-  assert.deepEqual(patchDel.changedFiles["pipeline/ingest.py"], []);
+  assert.equal(host.messages.at(-1).type, "sourceInvalidated");
 
   // Scan/reopen race & stale after rescan:
   // Emit a live diagnostic change right as refresh starts, clear diagStore before scan completes ->

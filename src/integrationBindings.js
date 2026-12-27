@@ -65,7 +65,7 @@ function parseLocalHttpUrl(rawUrl) {
       return null;
     }
   }
-  if (s.startsWith("/")) {
+    if (s.startsWith("/") && !s.startsWith("//")) {
     return {
       isAbsolute: false,
       host: null,
@@ -553,9 +553,10 @@ function scanCppExportsForFiles(workspaceRoot, cppFiles) {
 
 function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGraph }, workspaceRoot, activeLanguages = new Set()) {
   const allGraphs = [pyGraph, jsGraph, javaGraph].filter(Boolean);
-  if (allGraphs.length === 0) return { extraEdges: [], linkedIntegrationCount: 0 };
+  if (allGraphs.length === 0) return { extraEdges: [], opaqueFiles: [], linkedIntegrationCount: 0 };
 
   const activeFileMap = new Map();
+  const opaqueFiles = [];
   const defsByFile = new Map();
   const defsById = new Map();
   for (const g of [pyGraph, cppGraph, jsGraph, javaGraph, webGraph].filter(Boolean)) {
@@ -571,9 +572,8 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
       defsById.set(d.id, d);
     }
   }
-  if (activeFileMap.size === 0) return { extraEdges: [], linkedIntegrationCount: 0 };
+  if (activeFileMap.size === 0) return { extraEdges: [], opaqueFiles, linkedIntegrationCount: 0 };
 
-  const lowerActiveFileMap = new Map(Array.from(activeFileMap.keys()).map((k) => [k.toLowerCase(), k]));
   const { proxies, javaPorts, buildManifests } = scanWorkspaceIntegrationConfigs(workspaceRoot);
 
   // Strict app-instance & project port ownership (order-independent; NO plain import/call propagation, NO "first one wins")
@@ -1158,7 +1158,7 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
         targetDefId: tgtDef?.id || null,
         targetName: ep.ownerName || ep.file,
         evidenceText: proofSummary,
-        detailText: `${isSse ? "SSE stream" : "HTTP request"} (${symLabel}) verified via ${proofSummary}`,
+        detailText: `${isSse ? "SSE stream" : "HTTP request"} (${symLabel}) associated by configuration via ${proofSummary}. Runtime routing is unverified`,
       });
     }
   }
@@ -1168,23 +1168,30 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
     const subs = f.integrationRefs?.subprocesses || [];
     for (const sub of subs) {
       const rawT = String(sub.relTarget || "").replace(/\\/g, "/").replace(/^\.\//, "");
-      if (!rawT || rawT === ".." || rawT.startsWith("../")) continue;
+      if (!rawT || rawT === ".." || rawT.startsWith("../") || rawT.startsWith("/") ||
+          /^[a-z]:/i.test(rawT) || rawT.includes("\0") || rawT.split("/").some(p => p === "." || p === "..")) continue;
 
       let targetRel = null;
       if (sub.pathMode === "file_rel") {
-        const hit = activeFileMap.has(rawT) ? rawT : lowerActiveFileMap.get(rawT.toLowerCase());
+        const hit = activeFileMap.has(rawT) ? rawT : null;
         if (hit) targetRel = hit;
-      } else if (sub.pathMode === "ws_rel") {
-        const candidates = new Set();
-        const wsHit = activeFileMap.has(rawT) ? rawT : lowerActiveFileMap.get(rawT.toLowerCase());
-        if (wsHit) candidates.add(wsHit);
-        if (f.javaMeta?.projectRoot && f.javaMeta.projectRoot !== ".") {
-          const pjCand = `${f.javaMeta.projectRoot}/${rawT}`;
-          const pjHit = activeFileMap.has(pjCand) ? pjCand : lowerActiveFileMap.get(pjCand.toLowerCase());
-          if (pjHit) candidates.add(pjHit);
+        else if (sub.runtime === "local_executable" && isSafeWorkspaceRegularFile(workspaceRoot, rawT)) {
+          // Only file metadata is inspected. Never open or execute the target.
+          let stat;
+          try { stat = fs.lstatSync(path.join(workspaceRoot, rawT)); } catch (_) { continue; }
+          if (stat.isFile() && (/\.(?:exe|com|bin)$/i.test(rawT) || (process.platform !== "win32" && (stat.mode & 0o111)))) {
+            const opaque = { id: rawT, name: path.posix.basename(rawT), language: "resource",
+              opaqueResource: true, incomingFiles: [], internal: { components: [], edges: [], inputs: [], outputs: [] },
+              metrics: {} };
+            activeFileMap.set(rawT, opaque);
+            opaqueFiles.push(opaque);
+            targetRel = rawT;
+          }
         }
-        if (candidates.size === 1) targetRel = candidates.values().next().value;
       }
+      // Relative CLI arguments depend on the process working directory.
+      // A matching workspace filename does not establish that directory.
+
 
       if (!targetRel || targetRel === f.id) continue;
       const tgtFile = activeFileMap.get(targetRel);
@@ -1199,10 +1206,14 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
       const entryDef = tgtDefs.find((d) => d.kind === "entrypoint") || tgtDefs[0] || null;
       const isConfiguredOnly = Boolean(sub.configuredOnly || sub.launchState === "configured");
       const launchState = isConfiguredOnly ? "configured" : "executed";
-      const evidenceText = isConfiguredOnly
+      const evidenceText = sub.runtime === "local_executable"
+        ? `explicit workspace executable path '${targetRel}' (file metadata only)`
+        : isConfiguredOnly
         ? `configured subprocess (${sub.runtime}) target '${targetRel}' (start() not observed)`
         : `subprocess (${sub.runtime}) static path '${targetRel}'`;
-      const detailText = isConfiguredOnly
+      const detailText = sub.runtime === "local_executable"
+        ? `References local executable ${targetRel}; execution is unverified.`
+        : isConfiguredOnly
         ? `Configures ${sub.runtime} ProcessBuilder target ${targetRel} (start() not observed)`
         : `Spawns ${sub.runtime} subprocess entrypoint ${targetRel}`;
       addIntegrationLink({
@@ -1281,58 +1292,32 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
               });
             }
           }
-          if (!linkedAnyJni && javaNativeMethods.length === 0 && bt.sourceFiles.length === 1) {
-            const cppRel = bt.sourceFiles[0];
-            const cppDefs = defsByFile.get(cppRel) || [];
-            const tgtDef = cppDefs[0] || null;
-            addIntegrationLink({
-              sourceFile: f.id,
-              targetFile: cppRel,
-              kind: "native_lib",
-              symbolLabel: bt.targetName,
-              sourceLine: ld.line || 1,
-              sourceOwnerId: ld.ownerId || null,
-              targetLine: tgtDef?.line || 1,
-              targetDefId: tgtDef?.id || null,
-              targetName: tgtDef?.qualname || cppRel,
-              evidenceText: `${bt.manifestRel} (${bt.targetName})`,
-              detailText: `Native library '${bt.targetName}' backed by ${bt.manifestRel} -> ${cppRel}`,
-            });
-          }
           continue;
         }
 
-        // Python ctypes/cffi or Node ffi/napi: match build target sources (prefer files exporting extern "C"/module symbols)
+        // A library basename alone cannot identify a project binary. Associate
+        // only a scoped build target with an explicit module or export match.
+        const manifestDir = path.posix.dirname(bt.manifestRel);
+        const scope = manifestDir === "." ? "" : manifestDir;
+        if (!isFileInsideScope(f.id, scope)) continue;
         for (const cppRel of bt.sourceFiles) {
           const ex = cppExports.get(cppRel);
-          const exportedNames = [
-            ...(ex?.externCSymbols || []).map((s) => s.name),
-            ...(ex?.moduleMacros || []).map((m) => m.name),
-          ];
-          // For FFI with explicit symbol bindings, verify intersection when exports exist
-          if (Array.isArray(ld.symbols) && ld.symbols.length > 0 && exportedNames.length > 0) {
-            const matchedSyms = ld.symbols.filter((s) => exportedNames.includes(s));
-            if (matchedSyms.length === 0 && bt.sourceFiles.length > 1) continue;
+          let proof = null;
+          if (ld.kind === "napi") {
+            proof = (ex?.moduleMacros || []).find(m =>
+              m.kind === "napi" && normalizeLibKey(m.name) === normalizeLibKey(bt.targetName));
+          } else if (Array.isArray(ld.symbols) && ld.symbols.length) {
+            proof = (ex?.externCSymbols || []).find(sym => ld.symbols.includes(sym.name));
           }
+          if (!proof) continue;
           const cppDefs = defsByFile.get(cppRel) || [];
-          const tgtSymLine = ex?.externCSymbols?.[0]?.line || ex?.moduleMacros?.[0]?.line || cppDefs[0]?.line || 1;
-          const tgtDef = cppDefs.find((d) => d.line === tgtSymLine) || cppDefs[0] || null;
-          const symPreview = exportedNames.length > 0 ? exportedNames.slice(0, 2).join(", ") : bt.targetName;
-          const evidenceText = `${bt.manifestRel} (${bt.kind} ${bt.targetName})${exportedNames.length ? ` + exports [${exportedNames.slice(0, 3).join(", ")}]` : ""}`;
-
-          addIntegrationLink({
-            sourceFile: f.id,
-            targetFile: cppRel,
-            kind: "native_lib",
-            symbolLabel: exportedNames.length > 0 ? `${bt.targetName} (${symPreview})` : bt.targetName,
-            sourceLine: ld.line || 1,
-            sourceOwnerId: ld.ownerId || null,
-            targetLine: tgtSymLine,
-            targetDefId: tgtDef?.id || null,
-            targetName: tgtDef?.qualname || cppRel,
-            evidenceText,
-            detailText: `Native shared library '${bt.targetName}' (${ld.kind}) verified via ${evidenceText}`,
-          });
+          const tgtDef = cppDefs.find(d => d.line === proof.line) || null;
+          const evidenceText = bt.manifestRel + " (" + bt.targetName + ") + " + proof.name;
+          addIntegrationLink({sourceFile:f.id, targetFile:cppRel, kind:"native_lib",
+            symbolLabel:proof.name, sourceLine:ld.line || 1, sourceOwnerId:ld.ownerId || null,
+            targetLine:proof.line, targetDefId:tgtDef?.id || null,
+            targetName:tgtDef?.qualname || proof.name, evidenceText,
+            detailText:"Build target association via " + evidenceText + ". Runtime loading is unverified."});
         }
       }
     }
@@ -1356,7 +1341,7 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
     };
   });
 
-  return { extraEdges, linkedIntegrationCount };
+  return { extraEdges, opaqueFiles, linkedIntegrationCount };
 }
 
 module.exports = {

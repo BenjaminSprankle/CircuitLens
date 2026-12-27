@@ -150,9 +150,56 @@ def collect_wires(files):
             return True, -node.operand.value
         return False, None
 
+    def reaching_keys(body, name, line, column, initial=None):
+        # Only literal assignments in straight-line code and if/else branches
+        # establish keys. Unknown writes and loops invalidate the result.
+        state = initial
+        def writes(node):
+            return any(isinstance(x, ast.Name) and x.id == name and isinstance(x.ctx, (ast.Store, ast.Del))
+                       for x in ast.walk(node))
+        def merge(a, b):
+            return None if a is None or b is None else a | b
+        for stmt in body:
+            start = (getattr(stmt, "lineno", 0), getattr(stmt, "col_offset", 0))
+            end = (getattr(stmt, "end_lineno", 0), getattr(stmt, "end_col_offset", 0))
+            if start >= (line, column):
+                break
+            inside = start < (line, column) <= end
+            if isinstance(stmt, ast.If):
+                if inside:
+                    for branch in (stmt.body, stmt.orelse):
+                        if any((getattr(x, "lineno", 0), getattr(x, "col_offset", 0)) <= (line, column)
+                               <= (getattr(x, "end_lineno", 0), getattr(x, "end_col_offset", 0)) for x in branch):
+                            return reaching_keys(branch, name, line, column, state)
+                    return state
+                state = merge(reaching_keys(stmt.body, name, 10**9, 0, state),
+                              reaching_keys(stmt.orelse, name, 10**9, 0, state))
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                if any(writes(t) for t in targets) and not inside:
+                    known, value = constant(stmt.value)
+                    state = {value} if known and len(targets) == 1 and isinstance(targets[0], ast.Name) else None
+            elif writes(stmt):
+                state = None
+        return state
+
     out = []
     for rel, tree in scopes.items():
-        def visit_scope(body, owner_line, args=()):
+        module_nodes = list(_scope_nodes(tree.body))
+        literal_names = {a.asname or a.name for n in module_nodes if isinstance(n, ast.ImportFrom)
+                         and n.module in ("typing", "typing_extensions") and n.level == 0
+                         for a in n.names if a.name == "Literal"}
+        for n in module_nodes:
+            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                literal_names.discard(n.id)
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                literal_names.discard(n.name)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)) and not (
+                    isinstance(n, ast.ImportFrom) and n.module in ("typing", "typing_extensions") and n.level == 0):
+                for a in n.names:
+                    literal_names.discard(a.asname or a.name.split(".")[0])
+
+        def visit_scope(body, owner_line, args=(), annotations=None):
             nodes = list(_scope_nodes(body))
             counts = Counter(args)
             for n in nodes:
@@ -163,6 +210,25 @@ def collect_wires(files):
                 elif isinstance(n, (ast.Import, ast.ImportFrom)):
                     counts.update(a.asname or a.name.split(".")[0] for a in n.names)
             shadow = set(counts) if owner_line else set()
+            parents = {child: parent for parent in nodes for child in ast.iter_child_nodes(parent)}
+            declared_keys = {}
+            for name, annotation in (annotations or {}).items():
+                if (not isinstance(annotation, ast.Subscript) or not isinstance(annotation.value, ast.Name)
+                        or annotation.value.id not in literal_names or counts[name] != 1):
+                    continue
+                values = annotation.slice.elts if isinstance(annotation.slice, ast.Tuple) else [annotation.slice]
+                keys = [constant(value) for value in values]
+                if len(keys) < 2 or not all(known for known, _ in keys):
+                    continue
+                # Escapes and nested closures can invalidate the declared bound.
+                if any(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)
+                       and not (isinstance(parents.get(n), ast.Subscript) and parents[n].slice is n)
+                       for n in nodes):
+                    continue
+                if any(isinstance(n, (ast.Nonlocal, ast.Global)) and name in n.names
+                       for stmt in body for n in ast.walk(stmt)):
+                    continue
+                declared_keys[name] = {value for _, value in keys}
             aliases = {}
             # Only unconditional, single assignments preceding the call.
             for n in body:
@@ -215,6 +281,7 @@ def collect_wires(files):
                         break
                     expr = value
                 refs = []
+                evidence = "Explicit callable alternatives in source"
                 partial = False
                 direct = False
                 if isinstance(expr, ast.IfExp):
@@ -237,6 +304,7 @@ def collect_wires(files):
                         if ln < n.lineno:
                             known, value = constant(rhs)
                     if known:
+                        evidence = f"Source key: {value!r}"
                         # Python sequence indices may be negative.
                         if sequence and type(value) is int and value < 0:
                             value += len(entries)
@@ -245,7 +313,16 @@ def collect_wires(files):
                     elif not isinstance(key, ast.Name) or key.id in aliases and constant(aliases[key.id][1])[0] is False and isinstance(aliases[key.id][1], (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set)):
                         vals = []
                     else:
-                        vals = list(entries.values())
+                        keys = reaching_keys(body, key.id, n.lineno, n.col_offset) if isinstance(key, ast.Name) else None
+                        declared = not keys and isinstance(key, ast.Name) and key.id in declared_keys
+                        if declared:
+                            keys = declared_keys[key.id]
+                        if keys:
+                            evidence = ("Declared key types: " if declared else "Source assignments to " + key.id + ": ") + ", ".join(sorted(map(repr, keys)))
+                        vals = [entries[k] for k in keys if k in entries] if keys else []
+                        if keys and any(k not in entries for k in keys):
+                            partial = True
+                        direct = bool(keys and len(keys) == 1 and vals and not declared)
                     for v in vals:
                         r = ref(dest, v, shadow if local else set())
                         if r: refs.append(r)
@@ -255,13 +332,14 @@ def collect_wires(files):
                 for dest, line in sorted(set(refs)):
                     out.append(dict(sourceFile=rel, ownerLine=owner_line, line=n.lineno,
                                     column=n.col_offset + 1, targetFile=dest, targetLine=line,
-                                    expression=ast.unparse(n.func), partial=partial, direct=direct and not partial))
+                                    expression=ast.unparse(n.func), evidence=evidence, partial=partial, direct=direct and not partial))
             for n in nodes:
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     a = n.args
                     names = [x.arg for x in [*a.posonlyargs, *a.args, *a.kwonlyargs]]
                     if a.vararg: names.append(a.vararg.arg)
                     if a.kwarg: names.append(a.kwarg.arg)
-                    visit_scope(n.body, n.lineno, names)
+                    annotations = {a.arg: a.annotation for a in [*a.posonlyargs, *a.args, *a.kwonlyargs] if a.annotation}
+                    visit_scope(n.body, n.lineno, names, annotations)
         visit_scope(tree.body, 0)
     return out

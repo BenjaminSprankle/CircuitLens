@@ -12,7 +12,7 @@ const { analyzeWorkspace } = require("../src/analyzerRunner");
 const { discoverWorkspaceFiles } = require("../src/languageRouter");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough, buildFileWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const EDGE_PATH = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
@@ -617,17 +617,14 @@ test(
         wireMode: "simple",
         graph,
         navigation: navWs.getSnapshot(),
-        walkthrough: buildWalkthrough(graph, { mode: "quick", level: "developer" }),
       };
       const pyFilePayload = {
         type: "navigationUpdate",
         navigation: navPy.getSnapshot(),
-        fileWalkthrough: buildFileWalkthrough(graph.files.find((f) => f.id === "py/app.py"), null, { level: "developer", graph }),
       };
       const wsNavPayload = {
         type: "navigationUpdate",
         navigation: navWs.getSnapshot(),
-        walkthrough: initPayload.walkthrough,
       };
 
       html = html.replace(

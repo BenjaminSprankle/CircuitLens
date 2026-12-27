@@ -1,3 +1,4 @@
+const { matchProviderSymbol, selectPreparedSymbol, sameProviderSite, providerSiteNamesSymbol } = require("./providerSymbolIdentity");
 const fs = require("fs");
 const { groupProviderCallRanges } = require("./providerCallRanges");
 const path = require("path");
@@ -808,31 +809,10 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
   let providerDefBudgetHit = false;
   let providerChBudgetHit = false;
 
-  const findUniqueDefAtLocation = (tRel, tLine, allowTypeFallback = false) => {
-    const tInfo = fileInfos.get(tRel);
-    if (!tInfo) return { status: "none" };
-    const exactCallable = tInfo.parsed.defs.filter(
-      (d) => d.kind !== "class" && d.kind !== "interface" && d.kind !== "enum" && (d.line === tLine || d.selectionLine === tLine)
-    );
-    if (exactCallable.length === 1) return { status: "unique", def: exactCallable[0] };
-    if (exactCallable.length > 1) return { status: "ambiguous" };
-
-    const exactType = tInfo.parsed.defs.filter(
-      (d) => (d.kind === "class" || d.kind === "interface" || d.kind === "enum") && (d.line === tLine || d.selectionLine === tLine)
-    );
-    if (exactType.length === 1 && allowTypeFallback) return { status: "unique", def: exactType[0] };
-
-    const containingCallable = tInfo.parsed.defs
-      .filter((d) => d.kind !== "class" && d.kind !== "interface" && d.kind !== "enum" && d.line <= tLine && tLine <= d.endLine)
-      .sort((a, b) => (a.endLine - a.line) - (b.endLine - b.line));
-    if (containingCallable.length >= 1) {
-      const tightestSpan = containingCallable[0].endLine - containingCallable[0].line;
-      const tied = containingCallable.filter((d) => d.endLine - d.line === tightestSpan);
-      if (tied.length === 1) return { status: "unique", def: tied[0] };
-      return { status: "ambiguous" };
-    }
-    if (allowTypeFallback && exactType.length === 1) return { status: "unique", def: exactType[0] };
-    return { status: "none" };
+  const findUniqueDefAtLocation = (rel, range, allowTypeFallback = false, item = null) => {
+    const list = (fileInfos.get(rel)?.parsed.defs || []).filter(d =>
+      allowTypeFallback || !["class", "interface", "enum"].includes(d.kind));
+    return matchProviderSymbol(list, range, item);
   };
 
   // Build helper maps for subclass/override awareness across workspace types
@@ -958,7 +938,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
         }
         if (!range?.start) continue;
         const tLine = range.start.line + 1;
-        const found = findUniqueDefAtLocation(tRel, tLine, true);
+        const found = findUniqueDefAtLocation(tRel, range, true);
         if (found.status === "ambiguous") {
           ambiguous = true;
           break;
@@ -1117,7 +1097,9 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
       const info = fileInfos.get(def.file);
       const prep = await safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, makePos(vscode, def.line - 1, (def.selectionColumn || 1) - 1), { __providerRuntime: runtime });
       if (!prep.ok || !Array.isArray(prep.result) || prep.result.length === 0) continue;
-      const outRes = await safeExec(vscode, "vscode.provideOutgoingCalls", prep.result[0], { __providerRuntime: runtime });
+      const chosen = selectPreparedSymbol(prep.result, def, uriToFsPath, uriToFsPath(info.uri));
+      if (!chosen) continue;
+      const outRes = await safeExec(vscode, "vscode.provideOutgoingCalls", chosen, { __providerRuntime: runtime });
       if (!outRes.ok || !Array.isArray(outRes.result) || outRes.result.length === 0) continue;
       const conv = resolvedStepsByDefId.get(def.id);
       if (!conv) continue;
@@ -1131,11 +1113,14 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
         const toRel = toFs ? toPosixRel(root, toFs) : null;
         if (!toRel || !fileInfos.has(toRel)) continue;
         const tLine = oc.to.selectionRange?.start ? oc.to.selectionRange.start.line + 1 : 1;
-        const found = findUniqueDefAtLocation(toRel, tLine);
+        const found = findUniqueDefAtLocation(toRel, oc.to.selectionRange, false, oc.to);
         if (found.status !== "unique") continue;
         const targetDef = found.def;
-        const ranges = Array.isArray(oc.fromRanges) && oc.fromRanges.length > 0 ? oc.fromRanges : [null];
+        const ranges = Array.isArray(oc.fromRanges) ? oc.fromRanges : [];
         for (const r of ranges) {
+          // Providers can return an enclosing method for a callback expression.
+          if ((targetDef.id === def.id || targetDef.kind === "method") &&
+              !providerSiteNamesSymbol(info.lines, r, targetDef)) continue;
           const callLine = r?.start ? r.start.line + 1 : def.line;
           const key = keyFor(r), group = groups.get(key);
           if (group?.size > 1) {
@@ -1147,18 +1132,18 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
               const fsPath = uriToFsPath(item.uri);
               const rel = fsPath ? toPosixRel(root, fsPath) : null;
               const found = rel && fileInfos.has(rel)
-                ? findUniqueDefAtLocation(rel, (item.selectionRange?.start?.line ?? -1) + 1) : null;
+                ? findUniqueDefAtLocation(rel, item.selectionRange, false, item) : null;
               if (found?.status === "unique" && !found.def.isAbstract && !found.def.isDeclaration &&
                   ["function","method","constructor"].includes(found.def.kind)) ids.add(found.def.id);
               else partial = true;
             }
             const matches = conv.hierSteps.filter(s => s.kind === "call" && s.line === callLine &&
-              s.column === r.start.character + 1);
+              sameProviderSite(s, r, info.lines));
             const step = matches.length === 1 ? matches[0] : matches.length === 0
               ? { kind: "call", line: callLine, column: r.start.character + 1, label: "Dynamic call" } : null;
             if (step) {
               if (!matches.length) conv.hierSteps.push(step);
-              step.status = "dynamic"; step.targetDefId = null; step.targetFile = null;
+              step.providerCallRange = r; step.status = "dynamic"; step.targetDefId = null; step.targetFile = null;
               step.targetLine = null; step.candidateDefIds = [...ids]; step.candidatePartial = partial;
               step.detail = "Multiple provider targets at this call site. Runtime selection is unknown.";
               if (!matches.length) conv.callableSteps.push({ kind: "call", line: callLine, endLine: callLine,
@@ -1168,11 +1153,11 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
             continue;
           }
           const hasAmbiguousAtLine = conv.hierSteps.some(
-            (s) => s.kind === "call" && s.ambiguous && (s.line || 0) === callLine
+            (s) => s.kind === "call" && s.ambiguous && sameProviderSite(s, r, info.lines)
           );
           if (hasAmbiguousAtLine) continue;
           const already = conv.hierSteps.some(
-            (s) => s.kind === "call" && s.status === "resolved" && s.targetDefId === targetDef.id && (s.line || 0) === callLine
+            (s) => s.kind === "call" && s.status === "resolved" && s.targetDefId === targetDef.id && sameProviderSite(s, r, info.lines)
           );
           if (!already) {
             // Upgrade superclass target to concrete subclass override on same line if Call Hierarchy proves the override
@@ -1201,9 +1186,10 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
               continue;
             }
             const unresMatch = conv.hierSteps.find(
-              (s) => s.kind === "call" && s.status === "unresolved" && !s.ambiguous && (s.line || 0) === callLine
+              (s) => s.kind === "call" && s.status === "unresolved" && !s.ambiguous && sameProviderSite(s, r, info.lines)
             );
             if (unresMatch) {
+              unresMatch.providerCallRange = r;
               unresMatch.status = "resolved";
               unresMatch.targetDefId = targetDef.id;
               unresMatch.targetFile = targetDef.file;
@@ -1218,7 +1204,8 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
               const addedH = {
                 kind: "call",
                 line: callLine,
-                column: r?.start ? r.start.character + 1 : 1,
+                column: r.start.character + 1,
+                providerCallRange: r,
                 label: targetDef.qualname,
                 expression: `${targetDef.name}()`,
                 status: "resolved",

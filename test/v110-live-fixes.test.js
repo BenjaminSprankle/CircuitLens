@@ -12,7 +12,7 @@ const { analyzeWorkspace, inspectWorkspaceFile } = require("../src/analyzerRunne
 const { analyzeWebWorkspace } = require("../src/webAnalyzer");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const EDGE_PATH = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
@@ -333,7 +333,6 @@ test(
         wireMode: "simple",
         graph: g257,
         navigation: nav257.getSnapshot(),
-        walkthrough: buildWalkthrough(g257, { mode: "quick", level: "developer" }),
       };
 
       // Also build a 4024-element big.html graph + expanded file result
@@ -353,7 +352,6 @@ test(
           wireMode: "simple",
           graph: gBig,
           navigation: navBig.getSnapshot(),
-          walkthrough: buildWalkthrough(gBig, { mode: "quick", level: "developer" }),
         };
         expandedBig = await inspectWorkspaceFile(dirBig, "big.html", { expanded: true, maxHtmlElements: 12000 });
       } finally {
@@ -505,7 +503,6 @@ test(
       wireMode: "simple",
       graph: gLive,
       navigation: navLive.getSnapshot(),
-      walkthrough: buildWalkthrough(gLive, { mode: "quick", level: "developer" }),
     };
 
     const htmlB = buildTestWebviewHtml(
@@ -525,7 +522,7 @@ test(
         const detailRect = detailEl.getBoundingClientRect();
         const showMapBtn = document.getElementById("btn-hier-show-map");
         const showMapRect = showMapBtn.getBoundingClientRect();
-        const actionBtns = Array.from(detailEl.querySelectorAll(".inspector-tour-row .btn"));
+        const actionBtns = Array.from(detailEl.querySelectorAll(".inspector-action-row .btn"));
         out.detailOpen = getComputedStyle(detailEl).display !== "none";
         out.showMapVisible = Boolean(showMapBtn && showMapRect.width > 10 && showMapRect.right <= detailRect.right + 1 && showMapRect.left >= detailRect.left - 1);
         out.allBtnsInsideDrawer = actionBtns.every((b) => {

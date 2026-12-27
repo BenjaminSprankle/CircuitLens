@@ -222,7 +222,8 @@ test("v1.6 phase 1: Python refuses collisions, shadowing, ambiguous branches, un
     const guessedCallEdge = graph.workspaceEdges.find(
       (e) => e.source === "main.py" && e.target === "defs.py" && e.kind === "call"
     );
-    assert.equal(guessedCallEdge, undefined, "Ambiguous, colliding, shadowed, and union cases must not produce guessed call edges");
+    assert.ok(!guessedCallEdge || guessedCallEdge.lines.every(line => [5,13,15].includes(line)),
+      "Only the explicit Alpha and Beta constructors may link to defs.py");
 
     const mainDefs = graph.hierarchy.definitions.filter((d) => d.file === "main.py");
     for (const fnName of ["bad", "branch_ambig", "shadow_param", "bad_annotations"]) {

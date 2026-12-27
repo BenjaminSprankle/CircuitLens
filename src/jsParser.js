@@ -1010,6 +1010,7 @@ function parseJsFile(fileRel, text, options = {}) {
   function findMatchingClose(openIdx, openChar, closeChar) {
     let depth = 0;
     for (let k = openIdx; k < n; k += 1) {
+      if (tokens[k].type !== "punct") continue;
       const v = tokens[k].value;
       if (v === openChar) depth += 1;
       else if (v === closeChar) {
@@ -1163,7 +1164,7 @@ function parseJsFile(fileRel, text, options = {}) {
     let bracket = 0;
     let brace = 0;
     for (let k = startIdx; k <= maxLimit && k < n; k += 1) {
-      const v = tokens[k].value;
+      const v = tokens[k].type === "punct" ? tokens[k].value : null;
       if (v === "(") paren += 1;
       else if (v === ")" && paren > 0) paren -= 1;
       else if (v === "[") bracket += 1;
@@ -1178,7 +1179,7 @@ function parseJsFile(fileRel, text, options = {}) {
         const prev = tokens[k - 1];
         if (prev && tokens[k].line > prev.line) {
           // ASI check: stop on newline unless line clearly continues an operator or member chain
-          const pv = prev.value;
+          const pv = prev.type === "punct" ? prev.value : null;
           const cv = v;
           const prevContinues =
             pv === "," || pv === "=" || pv === "." || pv === "?." || pv === "+" || pv === "-" ||
@@ -3022,6 +3023,7 @@ function parseJsFile(fileRel, text, options = {}) {
     let bracket = 0;
     let brace = 0;
     for (let k = startIdx; k <= stmtEnd && k < n; k += 1) {
+      if (tokens[k].type !== "punct") continue;
       const v = tokens[k].value;
       if (v === "(") paren += 1;
       else if (v === ")" && paren > 0) paren -= 1;
@@ -3532,7 +3534,8 @@ function parseJsFile(fileRel, text, options = {}) {
   const handleFbChildProcessCall = (mName, modSpec, line, col, pOpen, pClose) => {
     if ((modSpec !== "child_process" && modSpec !== "node:child_process") || fbInt.subprocesses.length >= 64) return;
     if (mName === "fork") {
-      const targetPath = extractFallbackStaticDir(pOpen + 1, pClose - 1);
+      const targetPath = tokAt(pOpen + 1)?.type === "string" && pOpen + 2 === pClose
+        ? null : extractFallbackStaticDir(pOpen + 1, pClose - 1);
       if (targetPath) {
         fbInt.subprocesses.push({ runtime: "node", relTarget: targetPath, pathMode: "file_rel", line, col, ownerId: `entry:${fileRel}:__module__`, ownerName: "__module__" });
       }
@@ -3554,7 +3557,8 @@ function parseJsFile(fileRel, text, options = {}) {
         else if (tokens[elemEnd].value === "," && d === 0) break;
         elemEnd += 1;
       }
-      const targetPath = extractFallbackStaticDir(cmdEnd + 2, elemEnd - 1);
+      const targetPath = tokAt(cmdEnd + 2)?.type === "string" && cmdEnd + 3 === elemEnd
+        ? null : extractFallbackStaticDir(cmdEnd + 2, elemEnd - 1);
       if (targetPath) {
         let shellTrue = false;
         for (let sk = arrClose + 1; sk < pClose; sk += 1) {
@@ -3592,7 +3596,7 @@ function parseJsFile(fileRel, text, options = {}) {
     // require(".../foo.node")
     if (t.value === "require" && tokAt(i + 1)?.value === "(" && tokAt(i + 2)?.type === "string" && tokAt(i + 3)?.value === ")") {
       const spec = tokAt(i + 2).value.replace(/\\/g, "/");
-      if (spec.endsWith(".node") && fbInt.nativeLoads.length < 64) {
+      if (/^\.{1,2}\//.test(spec) && spec.endsWith(".node") && fbInt.nativeLoads.length < 64) {
         const joined = spec.startsWith("./") || spec.startsWith("../")
           ? path.posix.normalize(fileDirFallback ? path.posix.join(fileDirFallback, spec) : spec)
           : spec;

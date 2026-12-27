@@ -9,7 +9,7 @@ const { pathToFileURL } = require("node:url");
 const { analyzeWorkspace } = require("../src/analyzerRunner");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const SAMPLE_PROJECT = path.join(EXTENSION_ROOT, "sample-project");
@@ -26,6 +26,11 @@ test(
     try {
       const graph = await analyzeWorkspace(SAMPLE_PROJECT, { extensionRoot: EXTENSION_ROOT, mode: "full" });
       const nav = new NavigationState(graph);
+      const fileNav = new NavigationState(graph);
+      fileNav.openFile(graph.files[0].id);
+      const longNameGraph = structuredClone(graph);
+      longNameGraph.files[0].name = "nativeRelationshipView.js";
+      longNameGraph.files[0].path = "nativeRelationshipView.js";
       const nonce = "edgetestnonce070";
 
       const mediaUri = (name) => pathToFileURL(path.join(EXTENSION_ROOT, "media", name)).href;
@@ -45,8 +50,6 @@ test(
         wireMode: "simple",
         graph,
         navigation: nav.getSnapshot(),
-        walkthrough: buildWalkthrough(graph, { mode: "quick", level: "developer" }),
-        fileWalkthrough: null,
       }).replace(/</g, "\\u003c");
 
       // Inject local acquireVsCodeApi stub BEFORE media scripts and a verification driver AFTER
@@ -124,6 +127,11 @@ test(
             report.hierDetailHiddenInitially = hierDetailHiddenInitially;
             report.hierDetailOpenAfterClick = !document.getElementById("hierarchy-detail").classList.contains("closed");
             report.hierVisible = !document.getElementById("panel-hierarchy").classList.contains("hidden");
+            clickEl(document.getElementById("btn-hier-fit"));
+            var hierWorld = document.getElementById("hierarchy-world").getBoundingClientRect();
+            var hierViewport = document.getElementById("hierarchy-tree-scroll").getBoundingClientRect();
+            report.hierFits = hierWorld.left >= hierViewport.left - 2 && hierWorld.right <= hierViewport.right + 2 &&
+              hierWorld.top >= hierViewport.top - 2 && hierWorld.bottom <= hierViewport.bottom + 2;
 
             // Switch back to Circuit Map and verify zoom/selection preserved
             clickEl(document.getElementById("tab-circuit-map"));
@@ -134,6 +142,25 @@ test(
             clickEl(document.getElementById("btn-wire-mode"));
             report.detailedWireSourceAttrs = Array.from(svg.querySelectorAll(".wire-group")).filter(function(w) { return !!w.getAttribute("data-source-color"); }).length;
             report.detailedLegendVisible = getComputedStyle(document.querySelector(".legend")).display !== "none";
+            window.dispatchEvent(new MessageEvent("message", { data: {
+              type: "graphData", graph: ${JSON.stringify(graph).replace(/</g, "\\u003c")},
+              navigation: ${JSON.stringify(fileNav.getSnapshot()).replace(/</g, "\\u003c")},
+              experienceLevel: "developer", wireMode: "simple"
+            } }));
+            report.railGaps = Array.from(document.querySelectorAll(".rail-label")).map(function(title) {
+              var sub = title.nextElementSibling;
+              return sub ? sub.getBoundingClientRect().left - title.getBoundingClientRect().right : -1;
+            });
+            window.dispatchEvent(new MessageEvent("message", { data: {
+              type: "graphData", graph: ${JSON.stringify(longNameGraph).replace(/</g, "\\u003c")},
+              navigation: ${JSON.stringify(nav.getSnapshot()).replace(/</g, "\\u003c")},
+              experienceLevel: "developer", wireMode: "simple"
+            } }));
+            var longChip = Array.from(document.querySelectorAll(".chip-group[data-node-id]")).find(function(chip) {
+              return chip.getAttribute("data-node-id") === ${JSON.stringify(graph.files[0].id)};
+            });
+            report.longName = longChip && longChip.querySelector(".chip-title").textContent;
+            report.fullName = longChip && longChip.querySelector("title").textContent;
             report.ok = true;
           } catch (e) {
             report.errors.push(String(e && e.stack || e));
@@ -185,6 +212,7 @@ test(
       assert.equal(report.hierVisible, true);
       assert.equal(report.hierDetailHiddenInitially, true);
       assert.equal(report.hierDetailOpenAfterClick, true);
+      assert.equal(report.hierFits, true, "Hierarchy Fit must fit the complete expanded diagram");
       assert.ok(report.hierCardW >= 210 && report.hierCardW <= 240);
       assert.ok(report.hierCardH >= 85 && report.hierCardH <= 105);
       assert.ok(report.hierEdges >= 1);
@@ -193,6 +221,9 @@ test(
       assert.equal(report.selectedAfter, 1);
       assert.equal(report.detailedWireSourceAttrs, 0);
       assert.equal(report.detailedLegendVisible, true);
+      assert.ok(report.railGaps.length >= 3 && report.railGaps.every(gap => gap > 0), "Rail headings must leave room for subtitles");
+      assert.match(report.longName, /^native.*….*\.js$/);
+      assert.match(report.fullName, /nativeRelationshipView\.js/);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

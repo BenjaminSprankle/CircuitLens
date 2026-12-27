@@ -2,7 +2,7 @@
 /**
  * Reproducible memory & latency benchmark for CircuitLens VSIX vs workspace build.
  * Measures Windows process Peak Working Set (MiB), Node JS heap (MiB),
- * serialized JSON payload size (MiB), scan time, tour/trace times, and repeated switching/rescanning.
+ * serialized JSON payload size (MiB), scan time, inspection and trace times, and repeated switching/rescanning.
  *
  * Usage:
  *   node scripts/benchmark.js [vsix-or-dir ...]
@@ -223,7 +223,6 @@ const maxFiles = Number(process.argv[3]);
 
 const { analyzeWorkspace } = require(path.join(extRoot, "src", "analyzerRunner"));
 const { NavigationState } = require(path.join(extRoot, "src", "navigationState"));
-const walkthroughMod = require(path.join(extRoot, "src", "walkthrough"));
 const dfTrace = require(path.join(extRoot, "media", "dataflowTrace"));
 
 (async () => {
@@ -232,23 +231,9 @@ const dfTrace = require(path.join(extRoot, "media", "dataflowTrace"));
   const scanMs = performance.now() - tScan0;
 
   const nav = new NavigationState(graph);
-  const tTour0 = performance.now();
-  const levels = walkthroughMod.EXPERIENCE_LEVELS || ["default"];
-  let wt = walkthroughMod.buildWalkthrough(graph, { mode: "quick", level: "beginner" });
-  let wtFull = walkthroughMod.buildWalkthrough(graph, { mode: "full", level: "beginner" });
-
-  // Open 10 files & run traces + level/tour switches
+  const tInspect0 = performance.now();
   const sampleFiles = graph.files.slice(0, 10);
-  for (const f of sampleFiles) {
-    nav.openFile(f.id);
-    walkthroughMod.buildFileWalkthrough(f, graph.dataFlow, { level: "beginner" });
-  }
-  if (walkthroughMod.buildFunctionWalkthrough) {
-    const f0 = graph.files.find((f) => f.id === "app_main.py") || graph.files[0];
-    for (const lvl of ["beginner", "developer", "expert"]) {
-      walkthroughMod.buildFunctionWalkthrough(f0, "fn:app_main.py:run_pipeline", graph, { level: lvl });
-    }
-  }
+  for (const f of sampleFiles) nav.openFile(f.id);
   const dfIndex = dfTrace.buildDataFlowIndex(graph.dataFlow);
   const startNode = dfIndex.searchableValues[0];
   let traceCount = 0;
@@ -258,13 +243,7 @@ const dfTrace = require(path.join(extRoot, "media", "dataflowTrace"));
       traceCount = tr.backward.length + tr.forward.length;
     }
   }
-  // Simulate 15 repeated level/tour switches
-  for (let r = 0; r < 15; r += 1) {
-    const lvl = levels[r % levels.length];
-    wt = walkthroughMod.buildWalkthrough(graph, { mode: "quick", level: lvl });
-    wtFull = null;
-  }
-  const tourAndSwitchMs = performance.now() - tTour0;
+  const inspectionMs = performance.now() - tInspect0;
 
   const mem = process.memoryUsage();
   const resUsage = process.resourceUsage();
@@ -276,13 +255,13 @@ const dfTrace = require(path.join(extRoot, "media", "dataflowTrace"));
     dfNodes: graph.dataFlow?.stats?.nodeCount || 0,
     dfEdges: graph.dataFlow?.stats?.edgeCount || 0,
     hostScanMs: Math.round(scanMs),
-    tourAndSwitchMs: Math.round(tourAndSwitchMs),
+    inspectionMs: Math.round(inspectionMs),
     nodePeakWorkingSetMiB: Math.round((resUsage.maxRSS / 1024) * 100) / 100,
     nodeRssMiB: Math.round((mem.rss / (1024 * 1024)) * 100) / 100,
     nodeHeapUsedMiB: Math.round((mem.heapUsed / (1024 * 1024)) * 100) / 100,
     nodeHeapTotalMiB: Math.round((mem.heapTotal / (1024 * 1024)) * 100) / 100,
     nodeHeapLimitMiB: Math.round((heapStats.heap_size_limit / (1024 * 1024)) * 100) / 100,
-    quickSteps: wt.length,
+    hierarchyDefinitions: graph.hierarchy?.definitions?.length || 0,
     traceHops: traceCount,
   }));
 })();

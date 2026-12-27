@@ -11,7 +11,7 @@ const { analyzeWorkspace } = require("../src/analyzerRunner");
 const { LiveDiagnosticsManager } = require("../src/liveDiagnostics");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough, buildFileWalkthrough, buildFunctionWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const EDGE_PATH = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
@@ -212,11 +212,10 @@ test("C++-only workspace runs without Python interpreter, preserves overloads/na
     assert.ok(mainDef.steps.some((s) => s.status === "external" && s.label.includes("operator<<")));
     assert.ok(compDbl.steps.some((s) => s.status === "unresolved" && s.label === "ambiguous_dispatch"));
 
-    const wt = buildWalkthrough(graph, { mode: "quick", level: "developer" });
-    assert.ok(wt.length >= 2 && wt[0].summary.includes("C++ file") && !wt[0].summary.includes("Python"));
+
     const mainFile = graph.files.find((f) => f.id === "main.cpp");
-    assert.ok(buildFileWalkthrough(mainFile, null, { level: "developer", graph }).some((s) => s.details.some((d) => d.label === "System / External Headers")));
-    assert.ok(buildFunctionWalkthrough(mainFile, mainDef.id, graph, { level: "developer" }).some((s) => s.badge === "PROVIDER CALLS"));
+
+
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -374,8 +373,8 @@ test(
       const nonce = "cpp090edge";
       const mediaUri = (name) => pathToFileURL(path.join(EXTENSION_ROOT, "media", name)).href;
       let html = buildWebviewHtml({ cspSource: "file:", styleUri: mediaUri("circuit.css"), layoutUri: mediaUri("layout.js"), traceUri: mediaUri("dataflowTrace.js"), presentationUri: mediaUri("presentation.js"), scriptUri: mediaUri("circuit.js"), nonce });
-      const payloadFull = { type: "graphData", experienceLevel: "developer", wireMode: "simple", graph: graphFull, navigation: new NavigationState(graphFull).getSnapshot(), walkthrough: buildWalkthrough(graphFull, { mode: "quick", level: "developer" }) };
-      const payloadUnavail = { type: "graphData", experienceLevel: "developer", wireMode: "simple", graph: graphUnavail, navigation: new NavigationState(graphUnavail).getSnapshot(), walkthrough: buildWalkthrough(graphUnavail, { mode: "quick", level: "developer" }) };
+      const payloadFull = { type: "graphData", experienceLevel: "developer", wireMode: "simple", graph: graphFull, navigation: new NavigationState(graphFull).getSnapshot() };
+      const payloadUnavail = { type: "graphData", experienceLevel: "developer", wireMode: "simple", graph: graphUnavail, navigation: new NavigationState(graphUnavail).getSnapshot() };
 
       html = html.replace("</body>", `<script nonce="${nonce}">
 window.addEventListener("load", () => setTimeout(() => {

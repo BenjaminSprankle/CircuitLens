@@ -1,3 +1,4 @@
+const { pythonNamedBindingAt, matchPythonCallable } = require("./pythonProviderIdentity");
 const fs = require("fs");
 const path = require("path");
 const { toPosixRel } = require("./languageRouter");
@@ -260,7 +261,7 @@ async function enrichPythonGraphWithProvider(pyGraph, workspaceRoot, options = {
 
       if (wsRel && filesById.has(wsRel)) {
         const candidate = { file: wsRel, line: tLine, column: tCol };
-        if (pyTarget && (pyTarget.file !== candidate.file || Math.abs(pyTarget.line - candidate.line) > 2)) {
+        if (pyTarget && (pyTarget.file !== candidate.file || pyTarget.line !== candidate.line || pyTarget.column !== candidate.column)) {
           ambiguousPy = true;
         } else {
           pyTarget = candidate;
@@ -345,6 +346,10 @@ async function enrichPythonGraphWithProvider(pyGraph, workspaceRoot, options = {
       const classified = await classifyProviderTarget(locs, abs, line0, col0);
 
       if (classified.kind === "py" && classified.pyTarget.file !== rel) {
+        const target = classified.pyTarget;
+        // A module location cannot establish a named import. Require a real
+        // declaration for named imports before upgrading the file-level wire.
+        if (inp.symbol && !pythonNamedBindingAt(readLinesCached(path.join(root, target.file), lineCache, vscode), target.line, target.column)) continue;
         const tgt = classified.pyTarget;
         inp.status = "resolved";
         inp.broken = false;
@@ -431,8 +436,11 @@ async function enrichPythonGraphWithProvider(pyGraph, workspaceRoot, options = {
       if (classified.kind === "py") {
         const tgt = classified.pyTarget;
         const tgtFileObj = filesById.get(tgt.file);
-        const tgtCallable = findTightestPyCallableAtLine(tgtFileObj, tgt.line);
-        if (!tgtCallable) {
+        const targetLines = readLinesCached(path.join(root, tgt.file), lineCache, vscode);
+        const tgtCallable = matchPythonCallable(tgtFileObj, targetLines, tgt.line, tgt.column);
+        const invokedName = String(uk.target || uk.expression || "").replace(/\(.*$/, "").trim().split(".").pop();
+        const memberCall = /\./.test(String(uk.target || uk.expression || ""));
+        if (!tgtCallable || (memberCall && tgtCallable.name !== invokedName)) {
           keptUnknowns.push(uk);
           continue;
         }

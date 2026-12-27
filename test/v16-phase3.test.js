@@ -7,7 +7,7 @@ const { execFileSync } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
 
 const { analyzeWorkspace } = require("../src/analyzerRunner");
-const { buildWalkthrough, buildFileWalkthrough } = require("../src/walkthrough");
+
 const { buildWebviewHtml } = require("../src/webviewHtml");
 
 function makeTempDir(prefix = "cl-v16-p3-") {
@@ -155,10 +155,10 @@ test("Phase 3: HTTP, SSE, Subprocess, and Native Library positive links + strict
   assert.ok(hasInt("frontend/client.js", "backend/py_task.py", "subprocess"), "Node -> Python subprocess missing");
   assert.ok(hasInt("frontend/client.js", "frontend/node_worker.js", "subprocess"), "Node fork subprocess missing");
   assert.ok(hasInt("backend/api.py", "backend/py_task.py", "subprocess"), "Python -> Python subprocess missing");
-  assert.ok(hasInt("java/src/demo/JniClient.java", "backend/py_task.py", "subprocess"), "Java ProcessBuilder -> Python missing");
+  assert.ok(!hasInt("java/src/demo/JniClient.java", "backend/py_task.py", "subprocess"), "relative CLI path has no proven working directory");
 
   // Native shared library positive links (build manifest + C++ export proof)
-  assert.ok(hasInt("backend/api.py", "native/mathcore.cpp", "native_lib"), "Python ctypes -> C++ missing");
+  assert.ok(!hasInt("backend/api.py", "native/mathcore.cpp", "native_lib"), "ctypes basename does not prove binary linkage");
   assert.ok(hasInt("java/src/demo/JniClient.java", "native/bridge.cpp", "native_lib"), "Java JNI -> C++ missing");
   assert.ok(hasInt("frontend/client.js", "native/addon.cpp", "native_lib"), "Node N-API -> C++ missing");
 
@@ -248,16 +248,10 @@ test("Phase 3: Integration links preserve walkthrough/hierarchy semantics and re
   });
 
   const graph = await analyzeWorkspace(root, { strictProviders: false });
-  const wsWalk = buildWalkthrough(graph, { mode: "quick", level: "developer" });
-  assert.ok(wsWalk.length > 0);
-  const appWsStep = wsWalk.find((s) => s.fileId === "web/app.js");
-  assert.ok(appWsStep);
-  const outDetail = (appWsStep.details || []).find((d) => d.label === "What It Connects To");
-  assert.ok(outDetail && (outDetail.text.includes("HTTP endpoint") || outDetail.text.includes("SSE stream") || outDetail.text.includes("subprocess")));
+
 
   const appFile = graph.files.find((f) => f.id === "web/app.js");
-  const fileWalk = buildFileWalkthrough(appFile, null, { level: "developer", graph });
-  assert.ok(fileWalk.some((s) => s.mode === "outputs" && s.details.some((d) => String(d.text).includes("evidence:"))));
+
 
   // Hierarchy definitions on web/app.js retain truthful target integration steps
   const triggerDef = (graph.hierarchy?.definitions || []).find((d) => d.file === "web/app.js" && d.name === "triggerAll");
@@ -300,7 +294,7 @@ test("Phase 3: Integration links preserve walkthrough/hierarchy semantics and re
             wireMode: "detailed",
             experienceLevel: "developer",
             graph: ${JSON.stringify(graph).replace(/</g, "\\u003c")},
-            walkthrough: ${JSON.stringify(wsWalk).replace(/</g, "\\u003c")},
+
             navigation: { view: "workspace", activeFileId: null, breadcrumbs: [{ label: "Workspace Map", view: "workspace", fileId: null }] }
           }
         }));

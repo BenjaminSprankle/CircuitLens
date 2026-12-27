@@ -528,63 +528,31 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
         if (isHtml) htmlProviderLinksFiles += 1;
         else cssProviderLinksFiles += 1;
 
+        const openDoc = (options.vscode?.workspace?.textDocuments || []).find(d =>
+          d.uri?.fsPath && path.resolve(d.uri.fsPath).toLowerCase() === path.resolve(absPath).toLowerCase());
+        const sourceText = openDoc && typeof openDoc.getText === "function" ? openDoc.getText() :
+          readWorkspaceWebFiles(root, [rel], MAX_READ_BYTES, shouldCancel).map.get(rel)?.text || "";
+        const sourceLines = sourceText.split(/\r?\n/);
         for (const dl of linkRes.result) {
           if (!dl) continue;
           const line1 = dl.range?.start ? dl.range.start.line + 1 : 1;
           const col1 = dl.range?.start ? dl.range.start.character + 1 : 1;
           const targetFs = uriToFsPath(dl.target);
           const targetRel = targetFs ? toPosixRel(root, targetFs) : null;
-          if (!targetRel || !isSafeWorkspaceRegularFile(root, targetRel)) continue;
-
-          if (isHtml) {
-            const matched = [
-              ...info.stylesheetLinks,
-              ...info.navLinks,
-              ...info.scriptRefs,
-              ...info.resourceRefs,
-            ].filter((x) => Math.abs((x.line || 0) - line1) <= 1 && (x.targetFile === targetRel || x.rawTarget?.includes(path.posix.basename(targetRel))));
-            if (matched.length > 0) {
-              for (const m of matched) {
-                m.providerVerified = true;
-                if (!m.targetFile) {
-                  m.targetFile = targetRel;
-                  m.status = "resolved";
-                }
-              }
-            } else {
-              info.providerDocLinks.push({
-                kind: "provider_link",
-                rawTarget: targetRel,
-                targetFile: targetRel,
-                status: "resolved",
-                line: line1,
-                column: col1,
-                providerVerified: true,
-              });
-            }
-          } else {
-            const matched = [...info.imports, ...info.assetUrls].filter(
-              (x) => Math.abs((x.line || 0) - line1) <= 1 && (x.targetFile === targetRel || x.rawTarget?.includes(path.posix.basename(targetRel)))
-            );
-            if (matched.length > 0) {
-              for (const m of matched) {
-                m.providerVerified = true;
-                if (!m.targetFile) {
-                  m.targetFile = targetRel;
-                  m.status = "resolved";
-                }
-              }
-            } else {
-              info.providerDocLinks.push({
-                kind: "provider_link",
-                rawTarget: targetRel,
-                targetFile: targetRel,
-                status: "resolved",
-                line: line1,
-                column: col1,
-                providerVerified: true,
-              });
-            }
+          const local = targetRel && isSafeWorkspaceRegularFile(root, targetRel) ? targetRel : null;
+          const lines = sourceLines;
+          const end = dl.range?.end;
+          const token = end && end.line === line1 - 1
+            ? (lines[line1 - 1] || "").slice(col1 - 1, end.character).replace(/^["']|["']$/g, "") : "";
+          const refs = isHtml
+            ? [...info.stylesheetLinks, ...info.navLinks, ...info.scriptRefs, ...info.resourceRefs]
+            : [...info.imports, ...info.assetUrls];
+          const matched = token ? refs.filter(x => x.line === line1 && x.rawTarget === token) : [];
+          if (matched.length === 1 && dl.target) {
+            const m = matched[0];
+            m.providerVerified = true;
+            m.targetFile = local;
+            m.status = local ? "resolved" : "external";
           }
         }
       }
@@ -1129,8 +1097,11 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
           kind: "style_match",
           label: mr.selector,
           status: "resolved",
-          line: mr.line,
-          column: mr.column,
+          line: el.line,
+          column: el.column,
+          targetFile: mr.sourceFile,
+          targetLine: mr.line,
+          targetColumn: mr.column,
           detail: `${mr.sourceFile}:L${mr.line}:${mr.column} matches <${elLabel}> (${mr.certainty}${mr.caveats.length ? `: ${mr.caveats.join("; ")}` : ""})`,
         });
       }

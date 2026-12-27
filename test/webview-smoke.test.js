@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 const { analyzeWorkspace } = require("../src/analyzerRunner");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough, buildFileWalkthrough } = require("../src/walkthrough");
+
 const { NavigationState } = require("../src/navigationState");
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
@@ -355,7 +355,7 @@ test("webview smoke harness exercises value tracing in both directions, source o
     console,
   };
 
-  for (const file of ["media/layout.js", "media/dataflowTrace.js", "media/presentation.js", "media/circuit.js"]) {
+  for (const file of ["media/layout.js", "media/dataflowTrace.js", "media/presentation.js", "media/circuitRelations.js", "media/circuit.js"]) {
     const code = fs.readFileSync(path.join(EXTENSION_ROOT, file), "utf8");
     vm.runInNewContext(code, sandbox, { filename: file });
   }
@@ -364,13 +364,11 @@ test("webview smoke harness exercises value tracing in both directions, source o
   assert.equal(harness.postedMessages[0].type, "ready");
 
   // Deliver real sample-project graphData
-  const wt = buildWalkthrough(graph, { mode: "quick" });
+
   harness.window.dispatchMessage({
     type: "graphData",
     graph,
     navigation: nav.getSnapshot(),
-    walkthrough: wt,
-    fileWalkthrough: null,
   });
 
   // 1. Verify chips rendered on SVG canvas and select main.py
@@ -434,32 +432,10 @@ test("webview smoke harness exercises value tracing in both directions, source o
   alertValItem.click();
   assert.ok(harness.document.getElementById("inspector-title").textContent.includes("alerts"));
 
-  // 4. Test Walkthrough (Overview, Value Flow, Full Tour toggle, and File Tour on zoom)
-  harness.document.getElementById("btn-walkthrough").click();
-  const wtCard = harness.document.getElementById("walkthrough-card");
-  assert.equal(wtCard.classList.contains("hidden"), false);
-  harness.document.getElementById("btn-wt-next").click();
-  harness.document.getElementById("btn-wt-prev").click();
-
-  // Toggle Full Tour -> verify requestFullWalkthrough emitted & handled
-  harness.document.getElementById("btn-wt-mode").click();
-  assert.equal(harness.postedMessages.at(-1).type, "requestFullWalkthrough");
-  harness.window.dispatchMessage({
-    type: "fullWalkthroughData",
-    steps: buildWalkthrough(graph, { mode: "full" }),
-  });
-  assert.equal(harness.document.getElementById("btn-wt-mode").textContent, "Quick Path");
-
-  // Zoom into pipeline/ingest.py and deliver lazy fileWalkthrough
+  // File navigation remains available without tour controls.
+  assert.equal(harness.document.getElementById("btn-walkthrough"),null);
   nav.openFile("pipeline/ingest.py");
-  const ingestFile = graph.files.find((f) => f.id === "pipeline/ingest.py");
-  harness.window.dispatchMessage({
-    type: "navigationUpdate",
-    navigation: nav.getSnapshot(),
-    fileWalkthrough: buildFileWalkthrough(ingestFile, graph.dataFlow),
-  });
-  assert.ok(harness.document.getElementById("wt-badge").textContent === "FILE OVERVIEW");
-  harness.document.getElementById("btn-wt-close").click();
+  harness.window.dispatchMessage({type:"navigationUpdate",navigation:nav.getSnapshot()});
 
   // 5. Verify project text HTML escaping (no raw injected HTML elements)
   const xssGraph = {
@@ -485,7 +461,6 @@ test("webview smoke harness exercises value tracing in both directions, source o
     type: "graphData",
     graph: xssGraph,
     navigation: new NavigationState(xssGraph).getSnapshot(),
-    walkthrough: buildWalkthrough(xssGraph),
   });
   const evilChip = harness.document.querySelector('[data-node-id="evil.py"]');
   evilChip.click();
@@ -525,7 +500,7 @@ test("integrated host + webview tests level selector, persistence, targeted file
     const vscode = {
       commands: { registerCommand: (id, h) => { commands[id] = h; } },
       workspace: {
-        workspaceFolders: [{ uri: { fsPath: SAMPLE_PROJECT } }],
+        workspaceFolders: [{ uri: { scheme: "file", fsPath: SAMPLE_PROJECT } }],
         getConfiguration: () => ({ get: (_, fallback) => fallback }),
         openTextDocument: async (uri) => ({ uri, lineCount: 200 }),
       },
@@ -615,7 +590,7 @@ test("integrated host + webview tests level selector, persistence, targeted file
       console,
     };
 
-    for (const file of ["media/layout.js", "media/dataflowTrace.js", "media/presentation.js", "media/circuit.js"]) {
+    for (const file of ["media/layout.js", "media/dataflowTrace.js", "media/presentation.js", "media/circuitRelations.js", "media/circuit.js"]) {
       vm.runInNewContext(fs.readFileSync(path.join(EXTENSION_ROOT, file), "utf8"), sandbox, { filename: file });
     }
 
@@ -659,46 +634,20 @@ test("integrated host + webview tests level selector, persistence, targeted file
   assert.ok(s1.harness.document.getElementById("inspector-title").textContent.includes("readings"));
   assert.ok(s1.harness.document.getElementById("inspector-body").textContent.includes("Where It Comes From"));
 
-  // Targeted file tour from File Inspector
   s1.harness.document.getElementById("btn-trace-back").click();
-  s1.harness.document.getElementById("btn-tour-file").click();
+  const searchInput=s1.harness.document.getElementById("search-input");
+  searchInput.value="AnomalyDetector";
+  searchInput.dispatchEvent({type:"input"});
+  const result=s1.harness.document.getElementById("search-results").querySelector(".search-item");
+  assert.ok(result);
+  result.click(); await s1.flushHost();
+  expBtn.click(); await s1.flushHost();
+  assert.equal(scanCount,1);
+  assert.equal(expBtn.getAttribute("aria-checked"),"true");
+  s1.harness.document.getElementById("btn-open-source").click();
   await s1.flushHost();
-  assert.equal(s1.harness.document.getElementById("wt-badge").textContent, "FILE OVERVIEW");
-
-  // Search for a class method (`AnomalyDetector.evaluate` or `SensorReading`) and launch Tour
-  const searchInput = s1.harness.document.getElementById("search-input");
-  searchInput.value = "AnomalyDetector";
-  searchInput.dispatchEvent({ type: "input" });
-  const tourBtns = s1.harness.document.getElementById("search-results").querySelectorAll(".search-tour-btn");
-  assert.ok(tourBtns.length >= 1, "Method search result should have a Tour button");
-  tourBtns[0].click();
-  await s1.flushHost();
-  assert.ok(
-    s1.harness.document.getElementById("wt-badge").textContent.includes("METHOD"),
-    "Touring a class method from search should open a METHOD tour"
-  );
-
-  // Switch level to Expert while inside the targeted method tour (keeps same callable & advances steps cleanly)
-  expBtn.click();
-  await s1.flushHost();
-  assert.equal(scanCount, 1, "Switching to Expert during method tour must NOT rescan");
-  assert.equal(expBtn.getAttribute("aria-checked"), "true");
-  s1.harness.document.getElementById("btn-wt-next").click();
-  assert.equal(s1.harness.document.getElementById("wt-progress").textContent, "Step 2 of 3");
-  assert.ok(s1.harness.document.getElementById("wt-details").textContent.includes("L"));
-
-  // Source jump from walkthrough card
-  const openCodeBtn = s1.harness.document.getElementById("wt-details").querySelector("[data-wt-open]");
-  assert.ok(openCodeBtn);
-  openCodeBtn.click();
-  await s1.flushHost();
-  assert.ok(s1.openedSources.length >= 1);
-
-  // Return from method tour to file tour, then back to project
-  s1.harness.document.getElementById("btn-wt-return").click();
-  assert.equal(s1.harness.document.getElementById("wt-badge").textContent, "FILE OVERVIEW");
-  s1.harness.document.getElementById("btn-back").click();
-  await s1.flushHost();
+  assert.ok(s1.openedSources.length>=1);
+  s1.harness.document.getElementById("btn-back").click(); await s1.flushHost();
 
   // Rescan keeps Expert preference
   s1.harness.document.getElementById("btn-refresh").click();

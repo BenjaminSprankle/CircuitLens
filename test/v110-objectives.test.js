@@ -14,7 +14,7 @@ const { analyzeWorkspace, inspectWorkspaceFile } = require("../src/analyzerRunne
 const { discoverWorkspaceFiles } = require("../src/languageRouter");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough, buildFileWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const EDGE_PATH = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
@@ -408,8 +408,8 @@ test("Objective 3: Honest completeness for file cap (default 250 + custom), HTML
           `<script nonce="v110caps">window.__posted=[]; window.acquireVsCodeApi=()=>({postMessage:m=>window.__posted.push(m),getState:()=>null,setState:()=>{}});</script>
            <script nonce="v110caps" src="${pathToFileURL(path.join(EXTENSION_ROOT, "media", "layout.js")).href}"></script>`
         );
-        const normPayload = { type: "graphData", experienceLevel: "developer", wireMode: "simple", graph: gNorm, navigation: navNorm.getSnapshot(), walkthrough: buildWalkthrough(gNorm, { mode: "quick", level: "developer" }) };
-        const capPayload = { type: "graphData", experienceLevel: "developer", wireMode: "simple", graph: gCap, navigation: navCap.getSnapshot(), walkthrough: buildWalkthrough(gCap, { mode: "quick", level: "developer" }) };
+        const normPayload = { type: "graphData", experienceLevel: "developer", wireMode: "simple", graph: gNorm, navigation: navNorm.getSnapshot() };
+        const capPayload = { type: "graphData", experienceLevel: "developer", wireMode: "simple", graph: gCap, navigation: navCap.getSnapshot() };
         html = html.replace("</body>", `<script nonce="v110caps">
 setTimeout(() => {
   const out = {};

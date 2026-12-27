@@ -10,7 +10,7 @@ const { analyzeWorkspace } = require("../src/analyzerRunner");
 const { LiveDiagnosticsManager } = require("../src/liveDiagnostics");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough, buildFileWalkthrough, buildFunctionWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const PULSE_ROOT = path.join(EXTENSION_ROOT, "test", "manual", "TelemetryPulse");
@@ -132,15 +132,12 @@ test("TelemetryPulse 5-language workspace: unified Python + C++ + JS/MJS/CJS + H
   const pyPipe = graph.files.find((f) => f.id === "py/pipeline.py");
   assert.ok(pyPipe.unknownCalls.some((u) => u.category === "dynamic" && /dynamic_hook/.test(u.expression)));
 
-  // 6. 3-level walkthroughs on 5-language workspace
+  // 6. Inspect the dashboard at each detail level.
+  const startDashFn = dashJs.callables.find((c) => c.name === "startDashboard");
+  assert.ok(startDashFn);
   for (const lvl of ["beginner", "developer", "expert"]) {
-    const wsTour = buildWalkthrough(graph, { mode: "quick", level: lvl });
-    assert.ok(wsTour.length >= 4);
-    const fTour = buildFileWalkthrough(dashJs, null, { level: lvl, graph });
-    assert.ok(fTour.length >= 3);
-    const startDashFn = dashJs.callables.find((c) => c.name === "startDashboard");
-    const cTour = buildFunctionWalkthrough(dashJs, startDashFn.id, graph, { level: lvl });
-    assert.ok(cTour.length >= 2);
+    const info = require("../media/presentation").presentCallable(startDashFn,dashJs,graph,{level:lvl});
+    assert.ok(info.purpose);
   }
 
   // 7. Diagnostics, Python debugpy F5 exception, JS pwa-node F5 exception, and navigation
@@ -218,7 +215,6 @@ test(
         wireMode: "simple",
         graph,
         navigation: new NavigationState(graph).getSnapshot(),
-        walkthrough: buildWalkthrough(graph, { mode: "quick", level: "developer" }),
       };
       html = html.replace("</body>", `<script nonce="${nonce}">
 window.addEventListener("load", () => setTimeout(() => {

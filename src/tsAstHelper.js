@@ -419,7 +419,7 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
   }
 
   function isFromModuleBinding(binding, modNames) {
-    if (!binding || binding.kind !== "import") return false;
+    if (!binding || !["import", "ns_import"].includes(binding.kind) || binding.isTypeOnly) return false;
     return modNames.includes(String(binding.rawSpec || ""));
   }
 
@@ -660,7 +660,7 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
       const arg0 = expr.arguments[0];
       if (expr.arguments.length === 1 && arg0 && ts.isStringLiteralLike(arg0)) {
         recordImportStatement(arg0.text, "cjs", [], p.line, p.column, false);
-        if (arg0.text.endsWith(".node") && integrationRefs.nativeLoads.length < 64) {
+        if (/^\.{1,2}\//.test(arg0.text) && arg0.text.endsWith(".node") && integrationRefs.nativeLoads.length < 64) {
           const clean = arg0.text.replace(/\\/g, "/");
           const joined = clean.startsWith("./") || clean.startsWith("../")
             ? path.posix.normalize(fileDirPosix ? path.posix.join(fileDirPosix, clean) : clean)
@@ -992,9 +992,13 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
               let methodValid = true;
               let isSse = false;
               const initArg = args.length >= 2 ? unwrapExpr(args[1]) : null;
+              if (initArg && !ts.isObjectLiteralExpression(initArg)) methodValid = false;
               if (initArg && ts.isObjectLiteralExpression(initArg)) {
                 for (const prop of initArg.properties || []) {
-                  if (!ts.isPropertyAssignment(prop) || !prop.name) continue;
+                  if (!ts.isPropertyAssignment(prop) || !prop.name || ts.isComputedPropertyName(prop.name)) {
+                    methodValid = false;
+                    continue;
+                  }
                   const k = prop.name.text || prop.name.value;
                   if (k === "method") {
                     const m = extractStaticString(prop.initializer);
@@ -1025,7 +1029,7 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
             }
           } else if (parts.length === 2 && httpMethodsSet.has(lastName.toLowerCase()) && args.length >= 1 && integrationRefs.httpRequests.length < 128) {
             const b0 = resolveInScope(scope, rootName);
-            if (isFromModuleBinding(b0, ["axios"]) || rootName === "axios") {
+            if (isFromModuleBinding(b0, ["axios"])) {
               const urlStr = extractStaticString(args[0]);
               if (urlStr && urlStr.trim()) {
                 integrationRefs.httpRequests.push({
@@ -1046,9 +1050,31 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
           if (args.length >= 1 && integrationRefs.subprocesses.length < 64) {
             const b0 = resolveInScope(scope, rootName);
             const isCpMod = isFromModuleBinding(b0, ["child_process", "node:child_process"]);
+            if (isCpMod && (lastName === "spawn" || lastName === "execFile")) {
+              const cmd = unwrapExpr(args[0]);
+              if (cmd && ts.isCallExpression(cmd) && ts.isPropertyAccessExpression(cmd.expression) &&
+                  ["join", "resolve"].includes(cmd.expression.name.text) &&
+                  ts.isIdentifier(cmd.expression.expression) &&
+                  isFromModuleBinding(resolveInScope(scope, cmd.expression.expression.text), ["path", "node:path"]) &&
+                  cmd.arguments.length >= 2 && ts.isIdentifier(cmd.arguments[0]) &&
+                  cmd.arguments[0].text === "__dirname" && !resolveInScope(scope, "__dirname")) {
+                const opts = args.length > 1 && ts.isArrayLiteralExpression(unwrapExpr(args[1])) ? args[2] : args[1];
+                const opt = opts && unwrapExpr(opts);
+                const safe = !opt || (ts.isObjectLiteralExpression(opt) && opt.properties.every(prop =>
+                  ts.isPropertyAssignment(prop) && !ts.isComputedPropertyName(prop.name) &&
+                  (prop.name.text !== "shell" || prop.initializer.kind === ts.SyntaxKind.FalseKeyword)));
+                const targetPath = safe ? extractStaticDirMountArg(cmd, scope) : null;
+                if (targetPath) integrationRefs.subprocesses.push({
+                  runtime: "local_executable", relTarget: targetPath, pathMode: "file_rel",
+                  line: p.line, col: p.column,
+                  ownerId: scope.ownerDef ? scope.ownerDef.id : `entry:${fileRel}:__module__`,
+                  ownerName: scope.ownerDef ? scope.ownerDef.qualname : "__module__"
+                });
+              }
+            }
             if (isCpMod && (lastName === "fork" || lastName === "spawn" || lastName === "execFile")) {
               if (lastName === "fork") {
-                const targetPath = extractStaticDirMountArg(args[0], scope);
+                const targetPath = extractStaticString(args[0]) !== null ? null : extractStaticDirMountArg(args[0], scope);
                 if (targetPath) {
                   integrationRefs.subprocesses.push({
                     runtime: "node",
@@ -1078,7 +1104,7 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
                   if (cmdCh === "process.execPath" || cmdLit === "node" || cmdLit === "nodejs") rt = "node";
                   else if (cmdLit === "python" || cmdLit === "python3" || cmdLit === "py") rt = "python";
                   if (rt) {
-                    const targetPath = extractStaticDirMountArg(arrElts[0], scope);
+                    const targetPath = extractStaticString(arrElts[0]) !== null ? null : extractStaticDirMountArg(arrElts[0], scope);
                     if (targetPath) {
                       integrationRefs.subprocesses.push({
                         runtime: rt,
@@ -1555,6 +1581,20 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
     for (const decl of declList.declarations || []) {
       const dp = posOf(decl);
       const init = decl.initializer ? unwrapExpr(decl.initializer) : null;
+
+      // Initializers take the import fast path below, so record explicit
+      // relative native addon loads before that path returns.
+      const nativeReq = init ? matchStaticRequireExpr(init) : null;
+      if (nativeReq && /^\.{1,2}\//.test(nativeReq.spec) && nativeReq.spec.endsWith(".node") &&
+          integrationRefs.nativeLoads.length < 64) {
+        const joined = path.posix.normalize(path.posix.join(fileDirPosix || ".", nativeReq.spec));
+        if (!joined.startsWith("../")) integrationRefs.nativeLoads.push({
+          kind:"napi", rawTarget:joined, libName:path.posix.basename(joined), symbols:[],
+          line:nativeReq.line, col:nativeReq.col,
+          ownerId:scope.ownerDef ? scope.ownerDef.id : `entry:${fileRel}:__module__`,
+          ownerName:scope.ownerDef ? scope.ownerDef.qualname : "__module__"
+        });
+      }
 
       // Destructuring `const { a, b: c } = require("./x")`
       if (ts.isObjectBindingPattern(decl.name) || ts.isArrayBindingPattern(decl.name)) {
@@ -2387,7 +2427,162 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
   };
 }
 
+// Extract only explicitly declared string-literal parameter unions used as
+// computed call keys. Reject any other use of the parameter in the body so
+// writes, escapes and shadowing cannot turn a type annotation into a target.
+function declaredCallKeys(ts, file, text, sourceFile) {
+  const found = new Map();
+  if (!ts || !/\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(file)) return found;
+  const sf = sourceFile || ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, getScriptKind(ts, file));
+  if (sf.parseDiagnostics?.length) return found;
+  function visit(node) {
+    if (ts.isFunctionDeclaration(node) && node.body && node.name) {
+      for (const param of node.parameters) {
+        const type = param.type || (ts.getJSDocType && ts.getJSDocType(param));
+        if (!ts.isIdentifier(param.name) || !type || !ts.isUnionTypeNode(type)) continue;
+        const keys = type.types.map(t => ts.isLiteralTypeNode(t) && ts.isStringLiteral(t.literal) ? t.literal.text : null);
+        if (keys.length < 2 || keys.some(k => k === null) || new Set(keys).size !== keys.length) continue;
+        const calls = [];
+        let valid = true;
+        function inspect(n) {
+          if (ts.isIdentifier(n) && n.text === param.name.text) {
+            const parent = n.parent;
+            if (!ts.isElementAccessExpression(parent) || parent.argumentExpression !== n) { valid = false; return; }
+            if (ts.isCallExpression(parent.parent) && parent.parent.expression === parent && ts.isIdentifier(parent.expression))
+              calls.push(parent.expression.getStart(sf));
+          }
+          ts.forEachChild(n, inspect);
+        }
+        inspect(node.body);
+        if (valid) for (const offset of calls) {
+          const p = sf.getLineAndCharacterOfPosition(offset);
+          found.set((p.line + 1) + ":" + (p.character + 1), keys);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+  return found;
+}
+
+// A local const alias used exclusively as the receiver of indexed calls does
+// not expose the table. Any other use (including writes) keeps it escaped.
+function readOnlyTableAliases(ts, file, text, sourceFile) {
+  const reads = new Set();
+  if (!ts || !/\.(?:ts|tsx|mts|cts)$/i.test(file)) return reads;
+  const sf = sourceFile || ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, getScriptKind(ts, file));
+  if (sf.parseDiagnostics?.length) return reads;
+  const identifiers = new Map();
+  function index(n) {
+    if (ts.isTypeQueryNode(n) && ts.isIdentifier(n.exprName)) {
+      const p = sf.getLineAndCharacterOfPosition(n.exprName.getStart(sf));
+      reads.add((p.line + 1) + ":" + (p.character + 1));
+    }
+    if (ts.isIdentifier(n)) {
+      if (!identifiers.has(n.text)) identifiers.set(n.text, []);
+      identifiers.get(n.text).push(n);
+    }
+    ts.forEachChild(n, index);
+  }
+  index(sf);
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.Const) ||
+        hasModifier(ts, stmt, ts.SyntaxKind.ExportKeyword)) continue;
+    for (const d of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(d.name) || !d.initializer || !ts.isIdentifier(d.initializer)) continue;
+      const uses = identifiers.get(d.name.text) || [];
+      if (uses.length < 2 || uses.some(n => n !== d.name && !(ts.isElementAccessExpression(n.parent) &&
+          n.parent.expression === n && ts.isCallExpression(n.parent.parent) && n.parent.parent.expression === n.parent))) continue;
+      const p = sf.getLineAndCharacterOfPosition(d.initializer.getStart(sf));
+      reads.add((p.line + 1) + ":" + (p.character + 1));
+    }
+  }
+  return reads;
+}
+
+// Lexical bindings at identifier sites. Property names and shorthand reads
+// never introduce bindings. Keep this independent of type-checker resolution.
+function lexicalBindings(ts, file, text, sourceFile) {
+  if (!ts) return null;
+  const sf = sourceFile || ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, getScriptKind(ts, file));
+  if (sf.parseDiagnostics?.length) return null;
+  const root = { parent: null, names: new Set() };
+  const sites = new Map(), writes = [];
+  function bind(name, scope) {
+    if (!name) return;
+    if (ts.isIdentifier(name)) scope.names.add(name.text);
+    else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name))
+      for (const e of name.elements) if (ts.isBindingElement(e)) bind(e.name, scope);
+  }
+  function walk(n, scope) {
+    if (ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n)) bind(n.name, scope);
+    if (ts.isFunctionLike(n)) {
+      scope = { parent: scope, names: new Set() };
+      if (ts.isFunctionExpression(n)) bind(n.name, scope);
+      for (const p of n.parameters) bind(p.name, scope);
+    } else if (ts.isBlock(n) || ts.isCatchClause(n)) {
+      scope = { parent: scope, names: new Set() };
+      if (ts.isCatchClause(n)) bind(n.variableDeclaration?.name, scope);
+    }
+    if (ts.isVariableDeclaration(n) && !ts.isCatchClause(n.parent)) {
+      let dest = scope;
+      if (ts.isVariableDeclarationList(n.parent) && !(n.parent.flags & ts.NodeFlags.BlockScoped))
+        while (dest.parent && !dest.functionScope) dest = dest.parent;
+      bind(n.name, dest);
+    }
+    if (ts.isFunctionLike(n)) scope.functionScope = true;
+    if (ts.isImportClause(n)) bind(n.name, scope);
+    if (ts.isImportSpecifier(n) || ts.isNamespaceImport(n)) bind(n.name, scope);
+    if (ts.isIdentifier(n) || ts.isParenthesizedExpression(n)) {
+      const p = sf.getLineAndCharacterOfPosition(n.getStart(sf));
+      sites.set((p.line + 1) + ":" + (p.character + 1), scope);
+    }
+    if (ts.isIdentifier(n)) {
+      const parent = n.parent;
+      if ((ts.isBinaryExpression(parent) && parent.left === n &&
+          parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ||
+          ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
+          [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(parent.operator))) writes.push([n.text, scope]);
+    }
+    ts.forEachChild(n, child => walk(child, scope));
+  }
+  walk(sf, root);
+  function binding(name, scope) {
+    while (scope && !scope.names.has(name)) scope = scope.parent;
+    return scope;
+  }
+  const rootWrites = new Set(writes.filter(([name, scope]) => {
+    const b = binding(name, scope);
+    return !b || b === root;
+  }).map(([name]) => name));
+  return {
+    local(name, line, column) {
+      const scope = sites.get(line + ":" + column);
+      if (!scope) return null;
+      const b = binding(name, scope);
+      return Boolean(b && b !== root);
+    },
+    rootWrites
+  };
+}
+
+function dynamicSourceEvidence(ts, file, text, indexed) {
+  if (!ts) return {};
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, getScriptKind(ts, file));
+  if (sf.parseDiagnostics?.length) return {};
+  return {
+    bindings: lexicalBindings(ts, file, text, sf),
+    aliases: indexed ? readOnlyTableAliases(ts, file, text, sf) : new Set(),
+    keys: indexed ? declaredCallKeys(ts, file, text, sf) : new Map()
+  };
+}
+
 module.exports = {
   loadTypeScriptCompiler,
   parseWithTypeScriptAst,
+  declaredCallKeys,
+  readOnlyTableAliases,
+  lexicalBindings,
+  dynamicSourceEvidence,
 };

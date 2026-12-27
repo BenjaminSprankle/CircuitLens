@@ -16,10 +16,10 @@ test("rendered code wires have distinct routes, semantic colors, filters and tar
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const project = path.join(root, "project");
   fs.mkdirSync(project);
-  fs.writeFileSync(path.join(project, "lib.py"), "def first(): pass\ndef second(): pass\nREMOTE = [first, second]\n");
+  fs.writeFileSync(path.join(project, "lib.py"), "def first(): pass\ndef second(): pass\nREMOTE = {'a': first, 'b': second}\n");
   fs.writeFileSync(path.join(project, "app.py"), [
-    "from lib import REMOTE", "def alpha(): pass", "def beta(): pass", "LOCAL = [alpha, beta]",
-    "def run(k):", "    LOCAL[k]()", "    REMOTE[k]()", "    LOCAL[0]()"
+    "from lib import REMOTE", "def alpha(): pass", "def beta(): pass", "LOCAL = {'a': alpha, 'b': beta}",
+    "def run(flag):", "    k = 'a'", "    if flag:", "        k = 'b'", "    LOCAL[k]()", "    REMOTE[k]()", "    LOCAL['a']()"
   ].join("\n"));
   const graph = await analyzeWorkspace(project);
   const nav = new NavigationState(graph);
@@ -36,7 +36,7 @@ test("rendered code wires have distinct routes, semantic colors, filters and tar
     const r = {};
     try {
       const graph = ${JSON.stringify(graph).replace(/</g, "\\u003c")};
-      const send = navigation => window.dispatchEvent(new MessageEvent("message", {data:{type:"graphData", graph, navigation, wireMode:"simple", experienceLevel:"developer", walkthrough:[]}}));
+      const send = navigation => window.dispatchEvent(new MessageEvent("message", {data:{type:"graphData", graph, navigation, wireMode:"simple", experienceLevel:"developer"}}));
       const wires = kind => Array.from(document.querySelectorAll(".wire-group")).filter(w=>w.getAttribute("data-wire-kind")===kind);
       const paths = list => list.map(w=>w.querySelector(".wire-path").getAttribute("d"));
       const separation = list => {
@@ -75,6 +75,30 @@ test("rendered code wires have distinct routes, semantic colors, filters and tar
       r.localOpen=window.sent.filter(x=>x.type==="openSource").at(-1);
       document.getElementById("btn-wire-mode").click();
       r.localDetailed=colors(wires("dynamic_call")); r.directDetailed=colors(wires("call"));
+      document.getElementById("tab-hierarchy").click();
+      const expand=document.getElementById("btn-hier-collapse-all");
+      if (expand.textContent.includes("Collapse")) expand.click();
+      expand.click();
+      const symbol=Array.from(document.querySelectorAll(".hier-card[data-def-id]"))
+        .find(el=>el.getAttribute("data-def-id").includes(":run"));
+      r.hierarchySymbol=Boolean(symbol);
+      if (symbol) symbol.dispatchEvent(new MouseEvent("click",{bubbles:true}));
+      const native=document.querySelector('[data-native-mode="relationships"]');
+      r.hierarchyNative=Boolean(native);
+      if (native) native.click();
+      const nativeRequest=window.sent.filter(x=>x.type==="nativeInspect").at(-1);
+      r.nativeRequest=nativeRequest?.mode;
+      if(nativeRequest)window.dispatchEvent(new MessageEvent("message",{data:{type:"nativeContextData",
+        key:nativeRequest.key,requestId:nativeRequest.requestId,sections:[
+          {key:"incoming",state:"empty",rows:[]},
+          {key:"outgoing",state:"positive",rows:[{label:"first",note:"Call site",
+            location:{id:"1",path:"Client/lib.py",title:"C:/work/Client/lib.py",line:2,column:1}}]}
+        ]}}));
+      const panel=document.querySelector("[data-native-panel]");
+      r.nativeLabels=panel?.textContent.includes("Incoming calls · VS Code returned no locations") &&
+        panel?.textContent.includes("Outgoing calls · 1 location");
+      r.nativeTitle=panel?.querySelector("[data-native-open]")?.title;
+      r.noDuplicateRelationshipControl=!panel?.querySelector('[data-native-mode="relationships"]');
     } catch(e) {r.error=String(e.stack||e);}
     const out=document.createElement("pre");out.id="render-probe";out.textContent=JSON.stringify(r);document.body.appendChild(out);
   })();</script>`;
@@ -104,4 +128,10 @@ test("rendered code wires have distinct routes, semantic colors, filters and tar
   assert.ok(report.directSimple.length);
   assert.ok(report.directDetailed.includes("rgb(74, 222, 128)"));
   assert.equal(report.localOpen.filePath, "app.py"); assert.ok([2,3].includes(report.localOpen.line));
+  assert.equal(report.hierarchySymbol,true);
+  assert.equal(report.hierarchyNative,true);
+  assert.equal(report.nativeRequest,"relationships");
+  assert.equal(report.nativeLabels,true);
+  assert.equal(report.nativeTitle,"C:/work/Client/lib.py:2:1");
+  assert.equal(report.noDuplicateRelationshipControl,true);
 });

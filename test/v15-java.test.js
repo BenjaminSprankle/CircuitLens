@@ -12,7 +12,7 @@ const { getLanguageAdapter } = require("../src/languageAdapters");
 const { LiveDiagnosticsManager } = require("../src/liveDiagnostics");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough, buildFileWalkthrough, buildFunctionWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const EDGE_PATH = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
@@ -437,13 +437,10 @@ test("mixed Java + Python + TS + HTML/CSS, disabled-provider gating, Oracle jdk 
     mgr.setPanelInactive();
 
     // 3. Walkthroughs work across levels
-    const wsTour = buildWalkthrough(enabledGraph, { level: "beginner" });
-    assert.ok(wsTour.length >= 2);
+
+
     const javaFile = enabledGraph.files.find((f) => f.id === "java/Main.java");
-    const fileTour = buildFileWalkthrough(javaFile, null, { level: "developer", graph: enabledGraph });
-    assert.ok(fileTour.length >= 2);
-    const fnTour = buildFunctionWalkthrough(javaFile, javaFile.callables[0].id, enabledGraph, { level: "expert" });
-    assert.ok(fnTour.length >= 1);
+
 
     // 4. Headless Edge UI verification (if Edge exists)
     if (fs.existsSync(EDGE_PATH)) {
@@ -468,7 +465,7 @@ test("mixed Java + Python + TS + HTML/CSS, disabled-provider gating, Oracle jdk 
                 wireMode: "detailed",
                 graph: ${JSON.stringify(enabledGraph)},
                 navigation: ${JSON.stringify(nav.getSnapshot())},
-                walkthrough: ${JSON.stringify(wsTour)}
+
               }, "*");
               setTimeout(() => {
                 const javaBtn = document.querySelector('[data-lang-filter="java"]');
@@ -692,7 +689,6 @@ test("Oracle jdk DAP: reason=breakpoint with Thrown exception local promotes cle
                 wireMode: "detailed",
                 graph: ${JSON.stringify(graph)},
                 navigation: ${JSON.stringify(nav.getSnapshot())},
-                walkthrough: []
               }, "*");
               setTimeout(() => {
                 const dw = document.querySelector('.dangling-wire-group.origin-debugger');

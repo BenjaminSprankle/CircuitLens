@@ -1,3 +1,4 @@
+const { matchProviderSymbol, selectPreparedSymbol, sameProviderSite, providerSiteNamesSymbol } = require("./providerSymbolIdentity");
 const fs = require("fs");
 const { groupProviderCallRanges } = require("./providerCallRanges");
 const path = require("path");
@@ -847,7 +848,10 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
         continue;
       }
       if (st.kind === "call") {
-        const res = resolveStaticCall(st, fromFileRel, ownerDef);
+        let res = resolveStaticCall(st, fromFileRel, ownerDef);
+        if (res.isDeclaration) {
+          res = { status: "unresolved", label: st.target, detail: "Only a declaration is available for this call." };
+        }
         const hStep = {
           kind: "call",
           line: st.line,
@@ -928,26 +932,10 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
     defsByFileForMatch.set(rel, fileInfos.get(rel).parsed.defs);
   }
 
-  function findUniqueDefAtProviderLocation(targetRel, tLine, allowTypeDecl = false) {
+  function findUniqueDefAtProviderLocation(targetRel, range, allowTypeDecl = false, item = null) {
     const list = (defsByFileForMatch.get(targetRel) || []).filter(
-      (d) => d.kind !== "class" && (allowTypeDecl || !d.isTypeDeclaration)
-    );
-    const exact = list.filter((d) => d.line === tLine || (d.line <= tLine && tLine <= d.endLine));
-    if (exact.length === 1) return { status: "unique", def: exact[0] };
-    if (exact.length > 1) {
-      // Pick tightest enclosing callable at tLine
-      let best = exact[0];
-      let bestSpan = best.endLine - best.line;
-      for (const c of exact.slice(1)) {
-        const sp = c.endLine - c.line;
-        if (sp < bestSpan) {
-          best = c;
-          bestSpan = sp;
-        }
-      }
-      return { status: "unique", def: best };
-    }
-    return { status: "none" };
+      d => d.kind !== "class" && (allowTypeDecl || !d.isTypeDeclaration));
+    return matchProviderSymbol(list, range, item);
   }
 
   const orderedBaseJs = runtime
@@ -1043,7 +1031,7 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
         if (!range?.start) continue;
         const tLine = range.start.line + 1;
         const tCol = (range.start.character || 0) + 1;
-        const found = findUniqueDefAtProviderLocation(tRel, tLine, true);
+        const found = findUniqueDefAtProviderLocation(tRel, range, true);
         if (found.status === "unique") {
           if (!allowTypeDecl && (found.def.isTypeDeclaration || found.def.isDeclaration || isTypeDeclarationFile(tRel))) {
             sawTypeOrDeclOnly = true;
@@ -1282,111 +1270,97 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
       const info = fileInfos.get(def.file);
       const prep = await safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, makePos(vscode, def.line - 1, (def.selectionColumn || 1) - 1), { __providerRuntime: runtime });
       if (!prep.ok || !Array.isArray(prep.result) || prep.result.length === 0) continue;
-      const chosen = prep.result[0];
+      const chosen = selectPreparedSymbol(prep.result, def, uriToFsPath, uriToFsPath(info.uri));
+      if (!chosen) continue;
       const outRes = await safeExec(vscode, "vscode.provideOutgoingCalls", chosen, { __providerRuntime: runtime });
       if (!outRes.ok || !Array.isArray(outRes.result) || outRes.result.length === 0) continue;
       const conv = resolvedStepsByDefId.get(def.id);
       if (!conv) continue;
 
-      const { groups, keyFor } = groupProviderCallRanges(outRes.result, uriToFsPath);
-      const handledRanges = new Set();
-      for (const oc of outRes.result) {
-        if (!oc?.to) continue;
-        const toFs = uriToFsPath(oc.to.uri);
-        const toRel = toFs ? toPosixRel(root, toFs) : null;
-        if (!toRel || !fileInfos.has(toRel)) continue;
-        const tLine = oc.to.selectionRange?.start ? oc.to.selectionRange.start.line + 1 : 1;
-        const found = findUniqueDefAtProviderLocation(toRel, tLine);
-        if (found.status !== "unique") continue;
-        const targetDef = found.def;
-        const ranges = Array.isArray(oc.fromRanges) && oc.fromRanges.length > 0 ? oc.fromRanges : [null];
-        for (const r of ranges) {
-          const callLine = r?.start ? r.start.line + 1 : def.line;
-          const key = keyFor(r), group = groups.get(key);
-          if (group?.size > 1) {
-            if (handledRanges.has(key)) continue;
-            handledRanges.add(key);
-            const ids = new Set();
-            let partial = false;
-            for (const item of group.values()) {
-              const fsPath = uriToFsPath(item.uri);
-              const rel = fsPath ? toPosixRel(root, fsPath) : null;
-              const found = rel && fileInfos.has(rel)
-                ? findUniqueDefAtProviderLocation(rel, (item.selectionRange?.start?.line ?? -1) + 1, true) : null;
-              if (found?.status === "unique" && !found.def.isDeclaration && !found.def.isTypeDeclaration &&
-                  ["function","method","nested_function"].includes(found.def.kind)) ids.add(found.def.id);
-              else partial = true;
-            }
-            const matches = conv.hierSteps.filter(s => s.kind === "call" && s.line === callLine &&
-              s.column === r.start.character + 1);
-            const step = matches.length === 1 ? matches[0] : matches.length === 0
-              ? { kind: "call", line: callLine, column: r.start.character + 1, label: "Dynamic call" } : null;
-            if (step) {
-              if (!matches.length) conv.hierSteps.push(step);
-              step.status = "dynamic"; step.targetDefId = null; step.targetFile = null;
-              step.targetLine = null; step.candidateDefIds = [...ids]; step.candidatePartial = partial;
-              step.detail = "Multiple provider targets at this call site. Runtime selection is unknown.";
-              if (!matches.length) conv.callableSteps.push({ kind: "call", line: callLine, endLine: callLine,
-                expr: "dynamic call", _hStepRef: step, call: { status: "dynamic", target: "Dynamic call" } });
-            }
-            continue;
-          }
-          const already = conv.hierSteps.some(
-            (s) => s.kind === "call" && s.status === "resolved" && s.targetDefId === targetDef.id && (s.line || 0) === callLine
-          );
-          if (!already) {
-            const unresMatch = conv.hierSteps.find(
-              (s) => s.kind === "call" && s.status === "unresolved" && !s.ambiguous && (s.line || 0) === callLine
-            );
-            if (unresMatch) {
-              unresMatch.status = "resolved";
-              unresMatch.targetDefId = targetDef.id;
-              unresMatch.targetFile = targetDef.file;
-              unresMatch.targetLine = targetDef.line;
-              unresMatch.targetColumn = targetDef.selectionColumn || 1;
-              unresMatch.targetName = targetDef.qualname;
-              unresMatch.label = targetDef.qualname;
-              unresMatch.detail = `VS Code Call Hierarchy -> ${targetDef.file}:L${targetDef.line}`;
-              syncCallableCalls(conv);
-              providerChUpgrades += 1;
-              if (providerStatsByLang[info.language]) providerStatsByLang[info.language].chUpgrades += 1;
-            } else if (conv.hierSteps.length < MAX_JS_STEPS_PER_DEF) {
-              const addedH = {
-                kind: "call",
-                line: callLine,
-                column: r?.start ? r.start.character + 1 : 1,
-                label: targetDef.qualname,
-                expression: `${targetDef.name}()`,
-                status: "resolved",
-                targetDefId: targetDef.id,
-                targetFile: targetDef.file,
-                targetLine: targetDef.line,
-                targetColumn: targetDef.selectionColumn || 1,
-                targetName: targetDef.qualname,
-                detail: `VS Code Call Hierarchy -> ${targetDef.file}:L${targetDef.line}`,
-              };
-              conv.hierSteps.push(addedH);
-              conv.callableSteps.push({
-                kind: "call",
-                line: callLine,
-                endLine: callLine,
-                expr: `${targetDef.name}()`,
-                call: {
-                  target: targetDef.qualname,
-                  status: "resolved",
-                  targetCallableId: targetDef.id,
-                  targetFile: targetDef.file,
-                  targetLine: targetDef.line,
-                  targetColumn: targetDef.selectionColumn || 1,
-                  isClass: false,
-                },
-              });
-              providerChUpgrades += 1;
-              if (providerStatsByLang[info.language]) providerStatsByLang[info.language].chUpgrades += 1;
-            }
+      const { groups, ranges } = groupProviderCallRanges(outRes.result, uriToFsPath);
+      const callsByLine = new Map();
+      const collect = list => {
+        for (const step of list || []) {
+          if (step.kind === "branch") for (const arm of step.branches || []) collect(arm.steps);
+          else if (step.kind === "callback") collect(step.steps);
+          else if (step.kind === "call") {
+            if (!callsByLine.has(step.line)) callsByLine.set(step.line, []);
+            callsByLine.get(step.line).push(step);
           }
         }
+      };
+      collect(conv.hierSteps);
+      const evidence = new Map();
+      for (const [key, group] of groups) {
+        // The group key identifies the exact source range. Repeated provider
+        // entries corroborate that site and never create additional steps.
+        const range = ranges.get(key);
+        if (!range) continue;
+        const matching = (callsByLine.get(range.start.line + 1) || []).filter(s => sameProviderSite(s, range, info.lines));
+        if (matching.length > 1) continue;
+        const step = matching[0];
+        const siteKey = step || key;
+        if (!evidence.has(siteKey)) evidence.set(siteKey, { step, range, targets: new Map(), partial: false });
+        const site = evidence.get(siteKey);
+        for (const target of group.values()) {
+          const fsPath = uriToFsPath(target.uri);
+          const rel = fsPath ? toPosixRel(root, fsPath) : null;
+          if (rel && isTypeDeclarationFile(rel)) continue;
+          const found = rel && fileInfos.has(rel)
+            ? findUniqueDefAtProviderLocation(rel, target.selectionRange, true, target) : null;
+          // A declaration is useful for native navigation but is not a
+          // separate runtime destination. It cannot override source evidence.
+          if (found?.status === "unique" && (found.def.isDeclaration || found.def.isTypeDeclaration || isTypeDeclarationFile(rel))) continue;
+          if (found?.status !== "unique") { site.partial = true; continue; }
+          const targetDef = found.def;
+          if (step?.status === "external" && !providerSiteNamesSymbol(info.lines, range, targetDef)) continue;
+          if ((targetDef.id === def.id || targetDef.kind === "method") &&
+              !providerSiteNamesSymbol(info.lines, range, targetDef)) continue;
+          site.targets.set(targetDef.id, targetDef);
+        }
       }
+      for (const { step: existing, range, targets, partial } of evidence.values()) {
+        let step = existing;
+        if (!targets.size) continue;
+        if (step?.ambiguous) continue;
+        if (!step) {
+          // Only admit a provider-only site when the range names the callee.
+          const end = range.end;
+          const tail = end.line === range.start.line ? info.lines[end.line]?.slice(end.character) || "" : "";
+          const prefix = info.lines[range.start.line]?.slice(0, range.start.character) || "";
+          const invokes = /^\s*(?:\?\.\s*)?(?:<[^()\n]*>\s*)?\(/.test(tail) ||
+            (/\(\s*$/.test(prefix) && /^\s*\)\s*(?:\?\.\s*)?\(/.test(tail));
+          if (partial || targets.size !== 1 || conv.hierSteps.length >= MAX_JS_STEPS_PER_DEF ||
+              !invokes || range.start.line + 1 < def.line || range.start.line + 1 > def.endLine ||
+              !providerSiteNamesSymbol(info.lines, range, targets.values().next().value)) continue;
+          step = { kind: "call", line: range.start.line + 1, column: range.start.character + 1,
+            label: "Call", expression: info.lines[range.start.line].slice(range.start.character, range.end.character) + "()" };
+          conv.hierSteps.push(step);
+          conv.callableSteps.push({ kind: "call", line: step.line, endLine: step.line,
+            expr: step.expression, _hStepRef: step, call: {} });
+        }
+        step.providerCallRange = range;
+        if (targets.size > 1 || partial) {
+          step.status = "dynamic";
+          step.targetDefId = step.targetFile = step.targetLine = step.targetColumn = step.targetName = null;
+          step.candidateDefIds = [...targets.keys()];
+          step.candidatePartial = partial;
+          step.detail = "Multiple or incomplete provider targets at this call site. Runtime selection is unknown.";
+        } else {
+          const targetDef = targets.values().next().value;
+          if (step.status === "resolved" && step.targetDefId === targetDef.id) continue;
+          step.status = "resolved";
+          step.targetDefId = targetDef.id;
+          step.targetFile = targetDef.file;
+          step.targetLine = targetDef.line;
+          step.targetColumn = targetDef.selectionColumn || 1;
+          step.targetName = step.label = targetDef.qualname;
+          step.detail = `VS Code Call Hierarchy -> ${targetDef.file}:L${targetDef.line}`;
+        }
+        providerChUpgrades += 1;
+        if (providerStatsByLang[info.language]) providerStatsByLang[info.language].chUpgrades += 1;
+      }
+      syncCallableCalls(conv);
     }
 
     // 4. Bounded ReferenceProvider verification for exported runtime callables that have matching unresolved call sites
@@ -1438,9 +1412,7 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
                 s.kind === "call" &&
                 s.status === "unresolved" &&
                 !s.ambiguous &&
-                s.line === rLine &&
-                (s.column || 1) <= refStart + 1 &&
-                (s.column || 1) + String(s.expression || s.label || "").length > refStart
+                s.line === rLine && sameProviderSite(s, range, rInfo.lines)
             );
             if (matchCall) {
               matchCall.status = "resolved";
@@ -1468,7 +1440,7 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
   const resolvedImportAdj = new Map();
   for (const rel of activeJsFiles) resolvedImportAdj.set(rel, []);
 
-  const addWsBucket = (source, target, kind, status, symbol, line, detail) => {
+  const addWsBucket = (source, target, kind, status, symbol, line, detail, site = null) => {
     if (!source || !target || source === target) return;
     incomingByFile.get(target)?.add(source);
     const key = `${kind}:${source}->${target}`;
@@ -1487,6 +1459,11 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
     const b = wsEdgeBuckets.get(key);
     if (symbol && !b.symbols.includes(symbol)) b.symbols.push(symbol);
     if (Number.isInteger(line) && !b.lines.includes(line)) b.lines.push(line);
+    if (site) {
+      if (!b.sites) b.sites = [];
+      if (!b.sites.some(s => s.line === site.line && s.column === site.column && s.ownerId === site.ownerId))
+        b.sites.push(site);
+    }
   };
 
   for (const rel of activeJsFiles) {
@@ -1588,7 +1565,7 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
     const internalEdges = [];
     const seenEdgeKeys = new Set();
     const pushInternalEdge = (edge) => {
-      const k = `${edge.source}->${edge.target}:${edge.kind}:${edge.line || 0}:${edge.label || ""}`;
+      const k = `${edge.source}->${edge.target}:${edge.kind}:${edge.line || 0}:${edge.column || 0}:${edge.label || ""}`;
       if (seenEdgeKeys.has(k)) return;
       seenEdgeKeys.add(k);
       internalEdges.push(edge);
@@ -1747,6 +1724,13 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
       const conv = resolvedStepsByDefId.get(def.id) || { hierSteps: [], callableSteps: [] };
       const cleanHier = stripInternalStepRefs(conv.hierSteps);
       const cleanCallableSteps = stripInternalStepRefs(conv.callableSteps);
+      const calls = collectCallsFromSteps(cleanHier);
+      let unresolvedCount = 0;
+      let dynamicCount = 0;
+      for (const call of calls) {
+        if (call.status === "unresolved") unresolvedCount++;
+        else if (call.status === "dynamic") dynamicCount++;
+      }
 
       if (def.kind === "function") {
         components.push({
@@ -1781,8 +1765,8 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
         steps: cleanCallableSteps,
         returnsList: def.returns || [],
         limits: {
-          unresolvedCount: collectCallsFromSteps(cleanHier).filter((c) => c.status === "unresolved").length,
-          dynamicCount: collectCallsFromSteps(cleanHier).filter((c) => c.status === "dynamic").length,
+          unresolvedCount,
+          dynamicCount,
           totalTopOps: cleanCallableSteps.length,
           stepsTruncated: (def.steps || []).length > MAX_JS_STEPS_PER_DEF,
         },
@@ -1805,11 +1789,11 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
       });
 
       // Internal & workspace edges for resolved calls inside this def
-      const calls = collectCallsFromSteps(cleanHier);
       for (const c of calls) {
         if (c.status === "resolved" && c.targetFile) {
           if (c.targetFile !== rel) {
-            addWsBucket(rel, c.targetFile, "call", "resolved", c.targetName || c.label, c.line, `Calls ${c.targetName || c.label} in ${c.targetFile}`);
+            addWsBucket(rel, c.targetFile, "call", "resolved", c.targetName || c.label, c.line, `Calls ${c.targetName || c.label} in ${c.targetFile}`,
+              { line: c.line, column: c.column || 1, ownerId: def.id });
             // Connect to matching import input if available
             const matchImp = info.resolvedImports.find((i) => i.status === "resolved" && i.targetFile === c.targetFile);
             if (matchImp) {
@@ -1835,6 +1819,7 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
                 label: c.targetName || c.label,
                 status: "resolved",
                 line: c.line,
+                column: c.column || 1,
                 detail: `Calls ${c.targetName || c.label}`,
               });
             }
@@ -1847,7 +1832,8 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
     for (const c of topAllCalls) {
       if (c.status === "resolved" && c.targetFile) {
         if (c.targetFile !== rel) {
-          addWsBucket(rel, c.targetFile, "call", "resolved", c.targetName || c.label, c.line, `Top-level call to ${c.targetName || c.label}`);
+          addWsBucket(rel, c.targetFile, "call", "resolved", c.targetName || c.label, c.line, `Top-level call to ${c.targetName || c.label}`,
+            { line: c.line, column: c.column || 1, ownerId: entryId });
         } else if (c.targetDefId && hasEntryEffects) {
           const tgtDef = parsed.defsById.get(c.targetDefId);
           const tgtChip = tgtDef?.parentId || c.targetDefId;
@@ -1858,6 +1844,7 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
             label: c.isDeferred ? `deferred: ${c.targetName || c.label}` : c.targetName || c.label,
             status: "resolved",
             line: c.line,
+            column: c.column || 1,
             detail: c.isDeferred
               ? `Deferred callback call to ${c.targetName || c.label} (runs when triggered, not immediately)`
               : `Top-level call to ${c.targetName || c.label}`,

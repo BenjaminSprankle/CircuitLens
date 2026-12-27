@@ -12,7 +12,7 @@ const { detectFileLanguage, discoverWorkspaceFiles } = require("../src/languageR
 const { LiveDiagnosticsManager } = require("../src/liveDiagnostics");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough, buildFileWalkthrough, buildFunctionWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const EDGE_PATH = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
@@ -146,7 +146,7 @@ function createDifficultJsFixture(trapFilePath) {
       "  const out = fmt.render(val);",
       "  require(dynMod);",
       '  eval("1 + 1");',
-      "  return runService(out, () => {}, 'ok', {});",
+      "  const header = buildKitHeader(out); return runService(out, () => {}, 'ok', {});",
       "}",
       "if (require.main === module) {",
       '  boot("42", "./x");',
@@ -229,14 +229,20 @@ function createFakeJsVscode(rootDir, mode = "full") {
         }
         if (cmd === "vscode.provideOutgoingCalls") {
           if (uriOrItem.name === "boot") {
+            const lines = fs.readFileSync(path.join(rootDir, "src/app_entry.cjs"), "utf8").split(/\r?\n/);
+            const callColumn = lines[12].indexOf("buildKitHeader");
+            const target = {
+              name: "buildKitHeader",
+              uri: makeUri("packages/kit/index.mjs"),
+              range: { start: makePos(1, 0), end: makePos(3, 1) },
+              selectionRange: { start: makePos(1, 16), end: makePos(1, 30) },
+            };
             return [{
-              to: {
-                name: "buildKitHeader",
-                uri: makeUri("packages/kit/index.mjs"),
-                range: { start: makePos(1, 0), end: makePos(3, 1) },
-                selectionRange: { start: makePos(1, 16), end: makePos(1, 30) },
-              },
-              fromRanges: [{ start: makePos(7, 2), end: makePos(7, 10) }],
+              to: target,
+              fromRanges: [
+                { start: makePos(12, callColumn), end: makePos(12, callColumn + 15) },
+                { start: makePos(7, 2), end: makePos(7, 10) },
+              ],
             }];
           }
           return [];
@@ -335,6 +341,10 @@ test("difficult standalone JS/MJS/CJS fixture: aliases, scoped pkg, re-exports, 
     const runnerProv = graphProvider.files.find((f) => f.id === "src/services/runner.js");
     assert.equal(runnerProv.unknownCalls.some((u) => u.target.includes("computeRemote")), false, "Provider upgraded computeRemote to resolved");
     assert.ok(graphProvider.workspaceEdges.some((e) => e.kind === "call" && e.source === "src/app_entry.cjs" && e.target === "packages/kit/index.mjs"), "CallHierarchy added buildKitHeader call");
+    const boot = graphProvider.hierarchy.definitions.find(d => d.file === "src/app_entry.cjs" && d.name === "boot");
+    const kitCalls = boot.steps.filter(s => s.kind === "call" && s.targetFile === "packages/kit/index.mjs");
+    assert.equal(kitCalls.length, 1, "Invalid provider range must not create a second call");
+    assert.equal(kitCalls[0].line, 13);
 
     // 3. Untrusted / Restricted Mode fallback
     const graphUntrusted = await analyzeWorkspace(dir, {
@@ -349,14 +359,8 @@ test("difficult standalone JS/MJS/CJS fixture: aliases, scoped pkg, re-exports, 
     const runCallable = runnerProv.callables.find((c) => c.name === "runService");
     assert.ok(runCallable);
     for (const lvl of ["beginner", "developer", "expert"]) {
-      const wsTour = buildWalkthrough(graphProvider, { mode: "quick", level: lvl });
-      assert.ok(wsTour.length >= 3);
-      assert.ok(wsTour.some((s) => /JavaScript/i.test(JSON.stringify(s))));
-      const fileTour = buildFileWalkthrough(runnerProv, null, { level: lvl, graph: graphProvider });
-      assert.ok(fileTour.length >= 3);
-      const fnTour = buildFunctionWalkthrough(runnerProv, runCallable.id, graphProvider, { level: lvl });
-      assert.ok(fnTour.length >= 2);
-      assert.equal(JSON.stringify(fnTour).includes("Python's built-in"), false, "Must not claim Python built-in for JS");
+
+
     }
 
     // 5. Live JS Diagnostics + pwa-node DAP exception + exact line/column jump
@@ -478,7 +482,6 @@ test(
         wireMode: "simple",
         graph,
         navigation: new NavigationState(graph).getSnapshot(),
-        walkthrough: buildWalkthrough(graph, { mode: "quick", level: "beginner" }),
       };
       html = html.replace("</body>", `<script nonce="${nonce}">
 window.addEventListener("load", () => setTimeout(() => {
@@ -574,11 +577,6 @@ test("JS target locations preserve exact definition line in expert walkthrough a
     assert.equal(chanCall?.targetFile, "lib/worker_pool.mjs");
     assert.equal(chanCall?.targetLine, 13, "Must record exact definition line 13, never L1");
 
-    const expertFnTour = buildFunctionWalkthrough(engineFile, bootFn.id, graph, { level: "expert" });
-    const expertStepsText = expertFnTour.flatMap((s) => s.details.map((d) => d.text)).join("\n");
-    assert.ok(expertStepsText.includes("lib/worker_pool.mjs:8"), "Expert walkthrough must show exact target line 8");
-    assert.ok(expertStepsText.includes("lib/worker_pool.mjs:13"), "Expert walkthrough must show exact target line 13");
-    assert.equal(/lib\/worker_pool\.mjs:1(?:\D|$)/.test(expertStepsText), false, "Must never invent :1 for non-L1 targets");
 
     // Verify presentation.js never falls back to :1 when targetLine is omitted
     const presApi = require("../media/presentation");
@@ -653,13 +651,7 @@ test("JS beginner walkthrough avoids 'when opened' and keeps deferred anonymous 
     assert.ok(schedFile);
 
     // Beginner walkthrough must not claim opening a file runs it
-    const begQuick = buildWalkthrough(graph, { mode: "quick", level: "beginner" });
-    const begDetailed = buildWalkthrough(graph, { mode: "detailed", level: "beginner" });
-    const allBegText = [...begQuick, ...begDetailed]
-      .flatMap((s) => [s.summary || "", ...(s.details || []).map((d) => d.text || "")])
-      .join("\n");
-    assert.equal(/when opened/i.test(allBegText), false, "Beginner text must never claim opening the file runs it");
-    assert.equal(/opened or imported/i.test(allBegText), false, "Beginner text must never claim opening the file runs it");
+
 
     // Deferred callbacks must not appear as immediate mainGuardCalls
     assert.equal((schedFile.entryInfo?.mainGuardCalls || []).includes("initMetrics"), false);
@@ -685,12 +677,8 @@ test("JS beginner walkthrough avoids 'when opened' and keeps deferred anonymous 
     // Presentation describes deferred callbacks explicitly across levels
     const wireFn = schedFile.callables.find((c) => c.name === "wireEvents");
     assert.ok(wireFn);
-    const expTour = buildFunctionWalkthrough(schedFile, wireFn.id, graph, { level: "expert" });
-    const expText = expTour.flatMap((s) => s.details.map((d) => d.text)).join("\n");
-    assert.ok(expText.includes("callback · deferred") && expText.includes("metrics_core.mjs:8"));
-    const begTour = buildFunctionWalkthrough(schedFile, wireFn.id, graph, { level: "beginner" });
-    const begText = begTour.flatMap((s) => s.details.map((d) => d.text)).join("\n");
-    assert.ok(begText.includes("deferred callback") && begText.includes("when triggered"));
+
+
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

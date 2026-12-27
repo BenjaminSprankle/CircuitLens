@@ -19,7 +19,8 @@ function createNonce() {
  * @param {string} [params.nonce] - optional nonce override for deterministic tests
  * @returns {string}
  */
-function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentationUri, scriptUri, nonce = createNonce() }) {
+function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentationUri, relationsUri, scriptUri, nonce = createNonce() }) {
+  relationsUri = relationsUri || (scriptUri && scriptUri.replace(/circuit\.js$/, "circuitRelations.js"));
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -88,9 +89,6 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
           <div id="search-results" class="search-results hidden" role="listbox"></div>
         </div>
 
-        <button id="btn-walkthrough" class="btn btn-walkthrough" type="button" title="Guided step-by-step tour">
-          Walkthrough
-        </button>
 
         <div class="view-menu-wrap">
           <button
@@ -194,26 +192,6 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
           <button id="btn-web-next-page" class="zoom-btn web-page-btn" type="button" title="Next page of parsed blocks">Next &rarr;</button>
         </div>
 
-        <div id="walkthrough-card" class="walkthrough-card hidden" aria-live="polite">
-          <div class="walkthrough-header">
-            <div class="walkthrough-meta">
-              <span id="wt-badge" class="wt-badge">PATH OVERVIEW</span>
-              <span id="wt-progress" class="wt-progress">Step 1 of 5</span>
-              <button id="btn-wt-mode" class="wt-mode-btn hidden" type="button" title="Switch between Quick Path and Full Tour">Full Tour</button>
-              <button id="btn-wt-return" class="wt-mode-btn hidden" type="button" title="Return to File or Project tour">← File</button>
-            </div>
-            <button id="btn-wt-close" class="icon-close-btn" type="button" title="Close walkthrough" aria-label="Close walkthrough">&times;</button>
-          </div>
-          <div id="wt-title" class="wt-title">How the project is put together</div>
-          <p id="wt-summary" class="wt-summary"></p>
-          <ul id="wt-details" class="wt-details"></ul>
-          <div class="walkthrough-actions">
-            <button id="btn-wt-prev" class="btn" type="button">&larr; Prev</button>
-            <button id="btn-wt-inside" class="btn btn-accent hidden" type="button">Look Inside File</button>
-            <button id="btn-wt-next" class="btn btn-primary" type="button">Next &rarr;</button>
-          </div>
-        </div>
-
         <div id="minimap-container" class="minimap-container hidden" aria-label="Board minimap">
           <div class="minimap-header">MINIMAP</div>
           <svg id="minimap-svg" class="minimap-svg" xmlns="http://www.w3.org/2000/svg"></svg>
@@ -268,6 +246,7 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
             <span id="hierarchy-breadcrumbs" class="hierarchy-breadcrumbs"></span>
           </div>
           <div class="hierarchy-toolbar-right">
+            <button id="btn-native-cursor" class="btn" type="button">Inspect Cursor</button>
             <button id="btn-hier-collapse-all" class="btn" type="button" aria-pressed="false" title="Recursively open all available paths from displayed roots">Explode All</button>
           </div>
         </div>
@@ -300,6 +279,7 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
   <script nonce="${nonce}" src="${layoutUri}"></script>
   ${traceUri ? `<script nonce="${nonce}" src="${traceUri}"></script>` : ""}
   ${presentationUri ? `<script nonce="${nonce}" src="${presentationUri}"></script>` : ""}
+  ${relationsUri ? `<script nonce="${nonce}" src="${relationsUri}"></script>` : ""}
   <script nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;

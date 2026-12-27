@@ -1,3 +1,5 @@
+const { getNativeContext, createNativePresenter } = require("./src/nativeContext");
+const { callProbePosition, normalizeCursorPosition } = require("./src/providerSymbolIdentity");
 const vscode = require("vscode");
 const fs = require("fs");
 const os = require("os");
@@ -7,12 +9,16 @@ const { applyPythonFileResourceOutputs } = require("./src/crossLangBindings");
 const { detectFileLanguage, isSafeWorkspaceRegularFile } = require("./src/languageRouter");
 const { LiveDiagnosticsManager } = require("./src/liveDiagnostics");
 const { NavigationState } = require("./src/navigationState");
+const {isWithinRoot, mappedSourcePath} = require("./src/workspaceScope");
 const { buildWebviewHtml } = require("./src/webviewHtml");
-const { buildWalkthrough, buildFileWalkthrough, buildFunctionWalkthrough } = require("./src/walkthrough");
-const { buildDataFlowIndex, normalizeLevel } = require("./media/dataflowTrace");
+const { normalizeLevel } = require("./media/dataflowTrace");
 const { ProviderRuntime } = require("./src/providerRuntime");
 const { WorkspaceIncrementalCache } = require("./src/incrementalCache");
 const { isRelevantConfigChange, formatLanguageLabel } = require("./src/languageAdapters");
+
+const nativePresenter = createNativePresenter(vscode);
+let nativeCursorAnchor = null;
+let lastSourceCursor = null;
 
 const LEVEL_STATE_KEY = "circuitlens.experienceLevel";
 const WIRE_MODE_STATE_KEY = "circuitlens.wireMode";
@@ -22,9 +28,6 @@ const MAX_INDEXING_AUTO_RETRIES = 3;
 let currentPanel = null;
 let currentNav = null;
 let currentGraph = null;
-let currentDfIndex = null;
-let currentWalkthroughMode = "quick";
-let currentCallableTarget = null;
 let scanSequence = 0;
 let panelRoot = null;
 let liveDiagManager = null;
@@ -62,6 +65,44 @@ function scheduleRecoveryScan(context, delayMs = 450) {
   }, delayMs);
 }
 
+let pendingRefreshFile = null;
+let sourceRefreshTimer = null;
+
+function sourceChanged(context, uri) {
+  if (!panelRoot || !currentPanel || uri?.scheme !== "file") return;
+  if (!isWithinRoot(panelRoot, uri.fsPath)) return;
+  if (lastSourceCursor?.uri.toString() === uri.toString())
+    lastSourceCursor = sourceCursor(vscode.window.activeTextEditor, panelRoot);
+  // Re-exports and provider results can change far from the edited document.
+  incrementalCache?.invalidateUri(uri);
+  // A typing burst invalidates the graph once. Each edit still invalidates
+  // its document cache and extends the debounce window.
+  if (!sourceRefreshTimer) {
+    providerRuntime?.invalidateWorkspace(panelRoot);
+    pendingRefreshFile = currentNav?.activeFileId || pendingRefreshFile;
+    scanSequence += 1;
+    isScanningNow = false;
+    currentNav = null;
+    currentGraph = null;
+    nativeCursorAnchor = null;
+    nativePresenter.clear();
+    fileDetailCache.clear();
+    liveDiagManager?.setPanelInactive();
+    currentPanel.webview.postMessage({type:"sourceInvalidated"});
+  }
+  if (sourceRefreshTimer) clearTimeout(sourceRefreshTimer);
+  const panel = currentPanel;
+  const root = panelRoot;
+  sourceRefreshTimer = setTimeout(() => {
+    sourceRefreshTimer = null;
+    if (currentPanel !== panel || panelRoot !== root) return;
+    const target = pendingRefreshFile;
+    pendingRefreshFile = null;
+    scanAndRender(context, target || null);
+  }, 900);
+}
+
+
 function disposePanelListeners() {
   while (panelDisposables.length > 0) {
     const d = panelDisposables.pop();
@@ -85,6 +126,13 @@ function getActiveEditorTarget(root) {
   const rel = path.relative(root, doc.uri.fsPath);
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
   return { relPath: rel.split(path.sep).join("/"), language: lang };
+}
+
+function sourceCursor(editor, root) {
+  const doc = editor?.document;
+  if (!root || doc?.uri?.scheme !== "file" || !editor.selection?.active ||
+      !isWithinRoot(root, doc.uri.fsPath)) return null;
+  return {uri:doc.uri, pos:normalizeCursorPosition(doc, editor.selection.active)};
 }
 
 function clearPass1CacheFile() {
@@ -148,7 +196,7 @@ async function ensureFileDetail(context, fileId, expectedScanId) {
   }
   let detail = fileDetailCache.get(fileId);
   if (!detail && typeof inspectWorkspaceFile === "function") {
-    const config = vscode.workspace.getConfiguration("circuitlens");
+    const config = vscode.workspace.getConfiguration("circuitlens", vscode.Uri.file(panelRoot));
     const pythonPath = config.get("pythonPath", "");
     detail = await inspectWorkspaceFile(panelRoot, fileId, {
       extensionRoot: context.extensionPath,
@@ -218,9 +266,6 @@ async function ensureActiveFileContext(context, fileId, scanIdAtAction) {
   }
 }
 
-function resolveFileDfIndex(file) {
-  return file && file.localDataFlow ? buildDataFlowIndex(file.localDataFlow) : currentDfIndex;
-}
 
 function updateCapsAfterWebExpand(graph, fileId, updatedFile) {
   if (!graph) return;
@@ -313,10 +358,13 @@ function serializeFileDetail(file) {
 
 function resolveWorkspaceRoot() {
   const folders = vscode.workspace.workspaceFolders;
-  if (folders && folders.length > 0) {
-    return folders[0].uri.fsPath;
-  }
   const activeEditor = vscode.window.activeTextEditor;
+  const activeFolder = activeEditor && vscode.workspace.getWorkspaceFolder?.(activeEditor.document.uri);
+  if (activeFolder?.uri?.scheme === "file") return activeFolder.uri.fsPath;
+  if (folders && folders.length > 0) {
+    const current = folders.find(f => f.uri.scheme === "file" && f.uri.fsPath === panelRoot);
+    return current?.uri.fsPath || folders.find(f => f.uri.scheme === "file")?.uri.fsPath || null;
+  }
   if (activeEditor && activeEditor.document && activeEditor.document.uri.scheme === "file") {
     return path.dirname(activeEditor.document.uri.fsPath);
   }
@@ -335,6 +383,8 @@ async function scanAndRender(context, initialFileRel) {
   }
 
   const panel = currentPanel;
+  if (sourceRefreshTimer) { clearTimeout(sourceRefreshTimer); sourceRefreshTimer = null; }
+  pendingRefreshFile = null;
   const scanId = ++scanSequence;
   const workspaceRoot = panelRoot;
   if (!workspaceRoot) {
@@ -350,7 +400,7 @@ async function scanAndRender(context, initialFileRel) {
     message: `Scanning workspace ${path.basename(workspaceRoot)}...`,
   });
 
-  const config = vscode.workspace.getConfiguration("circuitlens");
+  const config = vscode.workspace.getConfiguration("circuitlens", vscode.Uri.file(workspaceRoot));
   const pythonPath = config.get("pythonPath", "");
   const maxFiles = config.get("maxFiles", 250);
   const webRoots = config.get("webRoots", []);
@@ -371,11 +421,10 @@ async function scanAndRender(context, initialFileRel) {
     liveDiagManager.setPanelInactive();
   }
   fileDetailCache.clear();
+  nativePresenter.clear();
+  nativeCursorAnchor = null;
   currentGraph = null;
-  currentDfIndex = null;
   currentNav = null;
-  currentCallableTarget = null;
-  currentWalkthroughMode = "quick";
 
   try {
     const cacheFile = ensurePass1CacheFile();
@@ -403,7 +452,6 @@ async function scanAndRender(context, initialFileRel) {
     currentDisabledLanguages = new Set(
       Array.isArray(graph?.disabledLanguages) ? graph.disabledLanguages.map((d) => d.language).filter(Boolean) : []
     );
-    currentDfIndex = graph && graph.dataFlow ? buildDataFlowIndex(graph.dataFlow) : null;
     currentNav = new NavigationState(graph);
 
     if (liveDiagManager) {
@@ -439,21 +487,14 @@ async function scanAndRender(context, initialFileRel) {
     }
 
     const activeFile = currentNav.getActiveFile();
-    const activeDf =
-      activeFile && activeFile.localDataFlow
-        ? buildDataFlowIndex(activeFile.localDataFlow)
-        : currentDfIndex;
     currentPanel.webview.postMessage({
       type: "graphData",
       experienceLevel: level,
       wireMode,
       graph: currentGraph,
+      workspaceFolderCount: (vscode.workspace.workspaceFolders || []).filter(f => f.uri.scheme === "file").length,
       diagnosticsMeta: currentGraph.diagnosticsMeta || null,
       navigation: currentNav.getSnapshot(),
-      walkthrough: buildWalkthrough(currentGraph, { mode: "quick", level, dfIndex: currentDfIndex }),
-      fileWalkthrough: activeFile
-        ? buildFileWalkthrough(activeFile, activeDf, { level, graph: currentGraph })
-        : null,
     });
 
     // Bounded automatic retry ONLY when a provider is actively indexing (never loop indefinitely)
@@ -492,7 +533,7 @@ async function scanAndRender(context, initialFileRel) {
  * @param {number} [column=1]
  */
 async function openSourceInEditor(relPath, line, column = 1) {
-  if (!currentNav) {
+  if (!currentNav || !mappedSourcePath(currentNav, panelRoot, relPath)) {
     return;
   }
   const resolved = currentNav.resolveSourceLocation(relPath, line, column);
@@ -529,42 +570,42 @@ async function openSourceInEditor(relPath, line, column = 1) {
  * @param {vscode.ExtensionContext} context
  * @param {string|null} [initialFileRel]
  */
-function openPanel(context, initialFileRel = null) {
+function openPanel(context, initialFileRel = null, rootOverride = null) {
   // Capture the folder and active source file before the webview takes focus.
-  const root = resolveWorkspaceRoot() || panelRoot;
+  const root = rootOverride || resolveWorkspaceRoot() || panelRoot;
+  const cursor = sourceCursor(vscode.window.activeTextEditor, root);
+  lastSourceCursor = cursor || (root === panelRoot ? lastSourceCursor : null);
   pendingActiveTarget = getActiveEditorTarget(root);
   if (currentPanel) {
     currentPanel.reveal(currentPanel.viewColumn);
     if (panelRoot !== root) {
+      if (sourceRefreshTimer) { clearTimeout(sourceRefreshTimer); sourceRefreshTimer = null; }
+      pendingRefreshFile = null;
       if (liveDiagManager) {
         liveDiagManager.setPanelInactive();
       }
       panelRoot = root;
+      nativePresenter.clear();
+      nativeCursorAnchor = null;
+      providerRuntime?.invalidateAll();
+      currentDisabledLanguages = new Set();
       clearPass1CacheFile();
       fileDetailCache.clear();
       currentNav = null;
       currentGraph = null;
-      currentDfIndex = null;
-      currentCallableTarget = null;
     }
     if (initialFileRel && currentNav) {
       const res = currentNav.openFile(initialFileRel);
       if (res.ok) {
-        currentCallableTarget = null;
         const scanIdAtOpen = scanSequence;
         Promise.resolve(ensureActiveFileContext(context, initialFileRel, scanIdAtOpen)).then(() => {
           if (!currentPanel || panelRoot !== root || scanIdAtOpen !== scanSequence || !currentNav) return;
           const level = readSavedLevel(context);
           const activeFile = currentNav.getActiveFile();
-          const activeDf = resolveFileDfIndex(activeFile);
           currentPanel.webview.postMessage({
             type: "navigationUpdate",
             navigation: currentNav.getSnapshot(),
             fileDetail: serializeFileDetail(activeFile),
-            fileWalkthrough:
-              activeFile && currentGraph
-                ? buildFileWalkthrough(activeFile, activeDf, { level, graph: currentGraph })
-                : null,
           });
         });
         return;
@@ -604,6 +645,9 @@ function openPanel(context, initialFileRel = null) {
   const presentationUri = panel.webview.asWebviewUri(
     vscode.Uri.file(path.join(context.extensionPath, "media", "presentation.js"))
   );
+  const relationsUri = panel.webview.asWebviewUri(
+    vscode.Uri.file(path.join(context.extensionPath, "media", "circuitRelations.js"))
+  );
 
   panel.webview.html = buildWebviewHtml({
     cspSource: panel.webview.cspSource,
@@ -611,6 +655,7 @@ function openPanel(context, initialFileRel = null) {
     layoutUri: layoutUri.toString(),
     traceUri: traceUri.toString(),
     presentationUri: presentationUri.toString(),
+    relationsUri: relationsUri.toString(),
     scriptUri: scriptUri.toString(),
   });
 
@@ -626,14 +671,19 @@ function openPanel(context, initialFileRel = null) {
       }
       disposePanelListeners();
       currentPanel = null;
+      scanSequence += 1;
+      if (panelRoot) providerRuntime?.invalidateWorkspace(panelRoot);
+      nativePresenter.clear();
+      nativeCursorAnchor = null;
+      lastSourceCursor = null;
+      if (sourceRefreshTimer) { clearTimeout(sourceRefreshTimer); sourceRefreshTimer = null; }
+      pendingRefreshFile = null;
       panelRoot = null;
       pendingActiveTarget = null;
       clearPass1CacheFile();
       fileDetailCache.clear();
       currentNav = null;
       currentGraph = null;
-      currentDfIndex = null;
-      currentCallableTarget = null;
     })
   );
 
@@ -648,9 +698,20 @@ function openPanel(context, initialFileRel = null) {
         case "ready":
           await scanAndRender(context, initialFileRel);
           break;
+        case "selectWorkspaceFolder": {
+          const folders = (vscode.workspace.workspaceFolders || []).filter(f => f.uri.scheme === "file");
+          if (!folders.length) break;
+          const choice = await vscode.window.showQuickPick(folders.map(f => ({
+            label: f.name, description: f.uri.fsPath, root: f.uri.fsPath
+          })), {placeHolder:"Select the workspace folder to map"});
+          if (choice && panel === currentPanel && folders.some(f => f.uri.fsPath === choice.root)) {
+            openPanel(context, null, choice.root);
+          }
+          break;
+        }
         case "refresh":
           autoRetryCount = 0;
-          if (providerRuntime) providerRuntime.invalidateReadiness();
+          if (providerRuntime && panelRoot) providerRuntime.invalidateWorkspace(panelRoot);
           await scanAndRender(context);
           break;
         case "setWireMode":
@@ -676,31 +737,24 @@ function openPanel(context, initialFileRel = null) {
           break;
         case "openFile":
           if (currentNav && typeof msg.fileId === "string") {
+            if (currentNav.fileIndex.get(msg.fileId)?.opaqueResource) break;
             const res = currentNav.openFile(msg.fileId);
             if (res.ok) {
-              currentCallableTarget = null;
               const scanIdAtOpen = scanSequence;
               await ensureActiveFileContext(context, msg.fileId, scanIdAtOpen);
               if (panel !== currentPanel || scanIdAtOpen !== scanSequence) break;
               const level = readSavedLevel(context);
               const activeFile = currentNav.getActiveFile();
-              const activeDf = resolveFileDfIndex(activeFile);
-              panel.webview.postMessage({
+                  panel.webview.postMessage({
                 type: "navigationUpdate",
                 navigation: currentNav.getSnapshot(),
-                openWalkthrough: Boolean(msg.startWalkthrough),
                 fileDetail: serializeFileDetail(activeFile),
-                fileWalkthrough:
-                  activeFile && currentGraph
-                    ? buildFileWalkthrough(activeFile, activeDf, { level, graph: currentGraph })
-                    : null,
               });
             }
           }
           break;
         case "goToWorkspace":
           if (currentNav) {
-            currentCallableTarget = null;
             currentNav.goToWorkspace();
             panel.webview.postMessage({
               type: "navigationUpdate",
@@ -710,7 +764,6 @@ function openPanel(context, initialFileRel = null) {
           break;
         case "goBack":
           if (currentNav) {
-            currentCallableTarget = null;
             currentNav.goBack();
             const scanIdAtBack = scanSequence;
             const prevTargetId = currentNav.activeFileId;
@@ -718,95 +771,16 @@ function openPanel(context, initialFileRel = null) {
             if (panel !== currentPanel || scanIdAtBack !== scanSequence) break;
             const level = readSavedLevel(context);
             const activeFile = currentNav.getActiveFile();
-            const activeDf = resolveFileDfIndex(activeFile);
-            panel.webview.postMessage({
+              panel.webview.postMessage({
               type: "navigationUpdate",
               navigation: currentNav.getSnapshot(),
               fileDetail: serializeFileDetail(activeFile),
-              fileWalkthrough:
-                activeFile && currentGraph
-                  ? buildFileWalkthrough(activeFile, activeDf, { level, graph: currentGraph })
-                  : null,
             });
           }
-          break;
-        case "requestFullWalkthrough":
-          if (currentGraph) {
-            currentWalkthroughMode = "full";
-            const level = readSavedLevel(context);
-            panel.webview.postMessage({
-              type: "fullWalkthroughData",
-              steps: buildWalkthrough(currentGraph, { mode: "full", level, dfIndex: currentDfIndex }),
-            });
-          }
-          break;
-        case "requestFunctionWalkthrough":
-          if (currentNav && currentGraph && typeof msg.fileId === "string" && typeof msg.callableId === "string") {
-            const file = currentNav.fileIndex.get(msg.fileId);
-            if (!file) break;
-            if (msg.zoomToFile && currentNav.activeFileId !== msg.fileId) {
-              currentNav.openFile(msg.fileId);
-            }
-            const scanIdAtTour = scanSequence;
-            await ensureActiveFileContext(context, msg.fileId, scanIdAtTour);
-            if (panel !== currentPanel || scanIdAtTour !== scanSequence) break;
-            const level = readSavedLevel(context);
-            const fileDf = resolveFileDfIndex(file);
-            const steps = buildFunctionWalkthrough(file, msg.callableId, currentGraph, {
-              level,
-              dfIndex: fileDf,
-            });
-            if (steps.length > 0) {
-              currentCallableTarget = { fileId: msg.fileId, callableId: msg.callableId };
-              const activeFile = currentNav.getActiveFile();
-              panel.webview.postMessage({
-                type: "functionWalkthroughData",
-                fileId: msg.fileId,
-                callableId: msg.callableId,
-                navigation: currentNav.getSnapshot(),
-                steps,
-                fileWalkthrough: activeFile
-                  ? buildFileWalkthrough(activeFile, resolveFileDfIndex(activeFile), { level, graph: currentGraph })
-                  : null,
-              });
-            }
-          }
-          break;
-        case "clearFunctionWalkthrough":
-          currentCallableTarget = null;
           break;
         case "setExperienceLevel": {
           const level = await saveLevel(context, msg.level);
-          const mode = msg.walkthroughMode === "full" ? "full" : "quick";
-          currentWalkthroughMode = mode;
-          if (!currentGraph) {
-            panel.webview.postMessage({ type: "levelData", level, walkthroughMode: mode });
-            break;
-          }
-          const activeFile = currentNav ? currentNav.getActiveFile() : null;
-          const activeDf = resolveFileDfIndex(activeFile);
-          const fnTarget = msg.callableTarget || currentCallableTarget;
-          let fnSteps = null;
-          if (fnTarget && fnTarget.fileId && fnTarget.callableId && currentNav) {
-            const tf = currentNav.fileIndex.get(fnTarget.fileId);
-            if (tf) {
-              fnSteps = buildFunctionWalkthrough(tf, fnTarget.callableId, currentGraph, {
-                level,
-                dfIndex: resolveFileDfIndex(tf),
-              });
-            }
-          }
-          panel.webview.postMessage({
-            type: "levelData",
-            level,
-            walkthroughMode: mode,
-            walkthrough: mode === "quick" ? buildWalkthrough(currentGraph, { mode: "quick", level, dfIndex: currentDfIndex }) : null,
-            walkthroughFull: mode === "full" ? buildWalkthrough(currentGraph, { mode: "full", level, dfIndex: currentDfIndex }) : null,
-            fileWalkthrough: activeFile
-              ? buildFileWalkthrough(activeFile, activeDf, { level, graph: currentGraph })
-              : null,
-            functionWalkthrough: fnSteps,
-          });
+          panel.webview.postMessage({ type: "levelData", level });
           break;
         }
         case "requestExpandedFileDetail":
@@ -815,7 +789,7 @@ function openPanel(context, initialFileRel = null) {
             const normId = msg.fileId.replace(/\\/g, "/").replace(/^\.\//, "");
             const locCheck = currentNav.resolveSourceLocation(normId, 1, 1);
             const targetFile = currentNav.fileIndex.get(msg.fileId) || currentNav.fileIndex.get(normId);
-            if (!locCheck.ok || !isSafeWorkspaceRegularFile(panelRoot, normId) || !targetFile) {
+            if (!locCheck.ok || !isSafeWorkspaceRegularFile(panelRoot, normId) || !targetFile || targetFile.opaqueResource) {
               panel.webview.postMessage({
                 type: "expandedFileDetailData",
                 fileId: msg.fileId,
@@ -936,6 +910,77 @@ function openPanel(context, initialFileRel = null) {
             }
           }
           break;
+        case "nativeOpen":
+          if (typeof msg.id === "string") await nativePresenter.open(msg.id);
+          break;
+        case "nativeInspect": {
+          const generation = scanSequence;
+          let uri, pos;
+          if (msg.cursor) {
+            const editor = vscode.window.activeTextEditor;
+            const cursor = sourceCursor(editor, panelRoot) || (!editor ? lastSourceCursor : null);
+            if (msg.mode !== "relationships" && nativeCursorAnchor) {
+              uri = nativeCursorAnchor.uri; pos = nativeCursorAnchor.pos;
+            } else if (!cursor || !vscode.workspace.getWorkspaceFolder(cursor.uri) ||
+                       !isWithinRoot(panelRoot, cursor.uri.fsPath)) {
+              panel.webview.postMessage({type:"nativeContextData", key:msg.key, requestId:msg.requestId,
+                error:"Open a document in the mapped workspace folder first."});
+              break;
+            }
+            else {
+              ({uri, pos} = cursor);
+              nativeCursorAnchor = {uri, pos};
+            }
+          } else {
+            const file = currentNav?.fileIndex.get(msg.fileId);
+            const def = (currentGraph?.hierarchy?.definitions || []).find(d =>
+              d.id === msg.defId && d.file === msg.fileId);
+            if (!file) break;
+            const line = msg.line || def?.selectionLine || def?.line || 1;
+            const col = msg.column || def?.selectionColumn || 1;
+            if (!Number.isInteger(line) || !Number.isInteger(col) || line < 1 || col < 1) break;
+            const resolved = currentNav.resolveSourceLocation(file.path, line, col);
+            if (!resolved.ok) break;
+            uri = vscode.Uri.file(resolved.absolutePath);
+            const doc = await vscode.workspace.openTextDocument(uri);
+            pos = new vscode.Position(line - 1, col - 1);
+            if (!doc.validatePosition(pos).isEqual(pos)) {
+              panel.webview.postMessage({type:"nativeContextData", key:msg.key, requestId:msg.requestId,
+                error:"Source location changed. Refresh the map."});
+              break;
+            }
+            if (msg.site) {
+              const probe = callProbePosition(doc.getText().split(/\r?\n/), line, col);
+              if (!probe) {
+                panel.webview.postMessage({type:"nativeContextData", key:msg.key, requestId:msg.requestId,
+                  error:"Call location changed or cannot be identified. Refresh the map."});
+                break;
+              }
+              pos = new vscode.Position(probe.line, probe.character);
+            }
+          }
+          try {
+            const mode = ["outline", "workspace", "links"].includes(msg.mode) ? msg.mode : "relationships";
+            let search = "";
+            if (mode === "workspace") {
+              search = await vscode.window.showInputBox({prompt:"Search workspace symbols"});
+              if (search === undefined) {
+                panel.webview.postMessage({type:"nativeContextData", key:msg.key, requestId:msg.requestId,
+                  error:"Workspace search canceled."});
+                break;
+              }
+            }
+            const data = await getNativeContext(vscode, uri, pos, mode, search);
+            if (panel === currentPanel && generation === scanSequence)
+              panel.webview.postMessage({type:"nativeContextData", key:msg.key, requestId:msg.requestId,
+                sections:nativePresenter.present(data, uri)});
+          } catch (error) {
+            if (panel === currentPanel && generation === scanSequence)
+              panel.webview.postMessage({type:"nativeContextData", key:msg.key, requestId:msg.requestId,
+                error:String(error.message || error)});
+          }
+          break;
+        }
         case "openSource":
           await openSourceInEditor(msg.filePath, msg.line || 1, msg.column || 1);
           break;
@@ -955,6 +1000,18 @@ function activate(context) {
   currentDisabledLanguages = new Set();
   autoRetryCount = 0;
   isScanningNow = false;
+
+  // A webview can take focus, leaving activeTextEditor undefined. Retain the
+  // most recent source selection for the mapped root while the panel is open.
+  const rememberCursor = editor => {
+    if (!currentPanel || !editor) return;
+    lastSourceCursor = sourceCursor(editor, panelRoot);
+    nativeCursorAnchor = null;
+  };
+  if (typeof vscode.window.onDidChangeActiveTextEditor === "function")
+    context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(rememberCursor));
+  if (typeof vscode.window.onDidChangeTextEditorSelection === "function")
+    context.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(e => rememberCursor(e.textEditor)));
 
   liveDiagManager = new LiveDiagnosticsManager({
     vscode,
@@ -996,6 +1053,16 @@ function activate(context) {
     );
   }
 
+  if (vscode.workspace && typeof vscode.workspace.onDidChangeWorkspaceFolders === "function") {
+    context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      if (!currentPanel) return;
+      const folders = (vscode.workspace.workspaceFolders || []).filter(f => f.uri.scheme === "file");
+      if (folders.some(f => f.uri.fsPath === panelRoot)) return;
+      if (folders.length) openPanel(context, null, folders[0].uri.fsPath);
+      else currentPanel.dispose();
+    }));
+  }
+
   if (vscode.workspace && typeof vscode.workspace.onDidChangeTextDocument === "function") {
     context.subscriptions.push(
       vscode.workspace.onDidChangeTextDocument((ev) => {
@@ -1003,6 +1070,7 @@ function activate(context) {
           if (providerRuntime) providerRuntime.invalidateUri(ev.document.uri);
           if (incrementalCache) incrementalCache.invalidateUri(ev.document.uri);
           liveDiagManager.markFileScopeStale(ev.document.uri);
+          sourceChanged(context, ev.document.uri);
         }
       })
     );
@@ -1014,6 +1082,7 @@ function activate(context) {
         if (doc && doc.uri) {
           if (providerRuntime) providerRuntime.invalidateUri(doc.uri);
           if (incrementalCache) incrementalCache.invalidateUri(doc.uri);
+          sourceChanged(context, doc.uri);
         }
       })
     );
@@ -1026,6 +1095,7 @@ function activate(context) {
           for (const uri of ev.files) {
             if (providerRuntime) providerRuntime.invalidateUri(uri);
             if (incrementalCache) incrementalCache.invalidateUri(uri);
+            sourceChanged(context, uri);
           }
         }
         if (incrementalCache) incrementalCache.invalidateConfig();
@@ -1041,6 +1111,7 @@ function activate(context) {
           for (const uri of ev.files) {
             if (providerRuntime) providerRuntime.invalidateUri(uri);
             if (incrementalCache) incrementalCache.invalidateUri(uri);
+            sourceChanged(context, uri);
           }
         }
       })
@@ -1055,10 +1126,12 @@ function activate(context) {
             if (item?.oldUri) {
               if (providerRuntime) providerRuntime.invalidateUri(item.oldUri);
               if (incrementalCache) incrementalCache.invalidateUri(item.oldUri);
+              sourceChanged(context, item.oldUri);
             }
             if (item?.newUri) {
               if (providerRuntime) providerRuntime.invalidateUri(item.newUri);
               if (incrementalCache) incrementalCache.invalidateUri(item.newUri);
+              sourceChanged(context, item.newUri);
             }
           }
         }
@@ -1158,7 +1231,7 @@ function activate(context) {
           Boolean(currentGraph?.languages?.includes("cpp")),
       });
       if (SUPPORTED_LANGUAGES.has(lang)) {
-        if (currentDisabledLanguages.has(lang)) {
+        if (workspaceRoot === panelRoot && currentDisabledLanguages.has(lang)) {
           if (typeof vscode.window.showInformationMessage === "function") {
             vscode.window.showInformationMessage(
               `CircuitLens: ${formatLanguageLabel(lang)} is disabled because no working language provider is active.`
@@ -1172,7 +1245,7 @@ function activate(context) {
         }
       }
     }
-    openPanel(context, relPath);
+    openPanel(context, relPath, workspaceRoot);
   });
 
   const statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
@@ -1185,6 +1258,8 @@ function activate(context) {
 }
 
 function deactivate() {
+  if (sourceRefreshTimer) clearTimeout(sourceRefreshTimer);
+  sourceRefreshTimer = null;
   clearRecoveryTimers();
   isScanningNow = false;
   autoRetryCount = 0;

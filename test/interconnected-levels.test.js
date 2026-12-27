@@ -6,7 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { analyzeWorkspace } = require("../src/analyzerRunner");
-const { buildWalkthrough, buildFileWalkthrough, buildFunctionWalkthrough } = require("../src/walkthrough");
+
 const { buildDataFlowIndex, traceValue } = require("../media/dataflowTrace");
 const { presentCallable } = require("../media/presentation");
 
@@ -163,43 +163,19 @@ test("complex multi-package fixture: every file and every callable works in Begi
     let totalCallablesTested = 0;
 
     for (const lvl of ["beginner", "developer", "expert"]) {
-      const wsQuick = buildWalkthrough(graph, { mode: "quick", level: lvl, dfIndex });
-      const wsFull = buildWalkthrough(graph, { mode: "full", level: lvl, dfIndex });
-      assert.ok(wsQuick.length >= 3, `Workspace quick tour (${lvl}) should have steps`);
-      assert.ok(wsFull.length >= wsQuick.length, `Workspace full tour (${lvl}) should cover files`);
+
 
       for (const file of graph.files) {
-        const fTour = buildFileWalkthrough(file, dfIndex, { level: lvl, graph });
-        assert.ok(fTour.length >= 1, `File ${file.id} tour (${lvl}) should produce steps`);
+
 
         for (const callable of file.callables || []) {
           totalCallablesTested += 1;
-          const fnTour = buildFunctionWalkthrough(file, callable.id, graph, { level: lvl, dfIndex });
-          assert.equal(fnTour.length, 3, `Callable ${callable.id} (${lvl}) should have 3 structured steps`);
-          assert.equal(fnTour[0].callableId, callable.id);
-          assert.equal(fnTour[0].fileId, file.id);
 
-          // Verify clickable lines on steps
-          for (const step of fnTour) {
-            assert.ok(step.line >= 1, `Step line must be >= 1 for ${callable.id}`);
-            for (const d of step.details) {
-              if (d.filePath) {
-                assert.equal(d.filePath, file.id);
-                assert.ok(d.line >= 1);
-              }
-            }
-          }
 
-          if (lvl === "beginner") {
-            const narrativeText = fnTour
-              .map((s) => `${s.title} ${s.summary} ${(s.details || []).map((d) => `${d.label}: ${d.text}`).join(" ")}`)
-              .join("\n");
-            assert.equal(
-              bannedBeginnerJargon.test(narrativeText),
-              false,
-              `Beginner narrative for ${callable.id} must not leak raw AST jargon: ${narrativeText}`
-            );
-          }
+          const info=presentCallable(callable,file,graph,{level:lvl});
+          assert.ok(info.purpose);
+          assert.ok(callable.line >= 1 && callable.endLine >= callable.line);
+          for (const step of callable.steps || []) assert.ok(step.line >= 1);
         }
       }
     }
@@ -215,12 +191,6 @@ test("complex multi-package fixture: every file and every callable works in Begi
     assert.notEqual(leftProc.id, rightFnProc.id);
     assert.notEqual(rightFnProc.id, rightMethodProc.id);
 
-    const leftTour = buildFunctionWalkthrough(leftFile, leftProc.id, graph, { level: "developer", dfIndex });
-    const rightMethodTour = buildFunctionWalkthrough(rightFile, rightMethodProc.id, graph, { level: "developer", dfIndex });
-    assert.ok(leftTour[0].summary.includes("pipeline/left_branch.py"));
-    assert.ok(!leftTour[0].summary.includes("TaxCalculator"));
-    assert.ok(rightMethodTour[0].summary.includes("TaxCalculator.process"));
-    assert.ok(!rightMethodTour[0].summary.includes("left_branch"));
 
     // Nested function clamp_positive inside async merge_branches
     const aggFile = graph.files.find((f) => f.id === "pipeline/aggregator.py");
@@ -228,9 +198,7 @@ test("complex multi-package fixture: every file and every callable works in Begi
     const nestedClamp = aggFile.callables.find((c) => c.qualname === "merge_branches.clamp_positive");
     assert.ok(mergeFn && mergeFn.isAsync);
     assert.ok(nestedClamp && nestedClamp.kind === "nested_function" && nestedClamp.parentId === mergeFn.id);
-    const nestedTourBeg = buildFunctionWalkthrough(aggFile, nestedClamp.id, graph, { level: "beginner", dfIndex });
-    assert.equal(nestedTourBeg[0].badge, "NESTED FUNCTION");
-    assert.ok(nestedTourBeg[1].details.some((d) => d.text.includes("If val is below 0")));
+
 
     // Grounded order-total function across all 3 levels (and emit sample for inspection)
     const discFile = graph.files.find((f) => f.id === "pricing/discounts.py");
@@ -265,10 +233,7 @@ test("complex multi-package fixture: every file and every callable works in Begi
     // Empty & syntax-error file fallbacks
     const emptyFile = graph.files.find((f) => f.id === "empty_module.py");
     const brokenFile = graph.files.find((f) => f.id === "broken_syntax.py");
-    const emptyTour = buildFileWalkthrough(emptyFile, dfIndex, { level: "beginner", graph });
-    const brokenTour = buildFileWalkthrough(brokenFile, dfIndex, { level: "beginner", graph });
-    assert.ok(emptyTour[0].summary.includes("empty"));
-    assert.ok(brokenTour[0].summary.includes("syntax") && brokenTour[0].line === 1);
+
 
     // Recursive cycle trace terminates safely
     const cycParam = graph.dataFlow.nodes.find((n) => n.file === "cycles/recursive.py" && n.scope === "cycle_a" && n.symbol === "n");
@@ -298,19 +263,14 @@ test("analyzes installed Python stdlib asyncio package statically with targeted 
   assert.ok(graph.workspaceEdges.length >= 20, "asyncio should have internal cross-file wires");
 
   const dfIndex = buildDataFlowIndex(graph.dataFlow);
-  for (const lvl of ["beginner", "developer", "expert"]) {
-    const wt = buildWalkthrough(graph, { mode: "quick", level: lvl, dfIndex });
-    assert.ok(wt.length >= 4);
-  }
-
+  assert.ok(dfIndex);
   // Pick a real async function or class method inside asyncio (e.g. tasks.py or runners.py)
   const targetFile = graph.files.find((f) => f.id === "runners.py") || graph.files.find((f) => (f.callables || []).length > 0);
   assert.ok(targetFile && targetFile.callables.length > 0);
   const sampleCallable = targetFile.callables[0];
   for (const lvl of ["beginner", "developer", "expert"]) {
-    const tour = buildFunctionWalkthrough(targetFile, sampleCallable.id, graph, { level: lvl, dfIndex });
-    assert.equal(tour.length, 3);
-    assert.equal(tour[0].callableId, sampleCallable.id);
+
+
   }
 
   t.diagnostic(`asyncio scan: files=${graph.files.length}, wsEdges=${graph.workspaceEdges.length}, dfNodes=${graph.dataFlow.stats.nodeCount}, dfEdges=${graph.dataFlow.stats.edgeCount}`);

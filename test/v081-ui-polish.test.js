@@ -9,7 +9,7 @@ const { pathToFileURL } = require("node:url");
 const { analyzeWorkspace } = require("../src/analyzerRunner");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough } = require("../src/walkthrough");
+
 const pres = require("../media/presentation");
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
@@ -406,8 +406,6 @@ test(
         wireMode: "simple",
         graph: graph24,
         navigation: nav24.getSnapshot(),
-        walkthrough: buildWalkthrough(graph24, { mode: "quick", level: "developer" }),
-        fileWalkthrough: null,
       };
       const shuffledPayload = {
         ...initPayload,
@@ -416,12 +414,10 @@ test(
       const fileNavPayload = {
         type: "navigationUpdate",
         navigation: nav24Main.getSnapshot(),
-        fileWalkthrough: null,
       };
       const wsNavPayload = {
         type: "navigationUpdate",
         navigation: nav24.getSnapshot(),
-        fileWalkthrough: null,
       };
       const noMainPayload = {
         type: "graphData",
@@ -429,8 +425,6 @@ test(
         wireMode: "simple",
         graph: graphNoMain,
         navigation: new NavigationState(graphNoMain).getSnapshot(),
-        walkthrough: buildWalkthrough(graphNoMain, { mode: "quick", level: "developer" }),
-        fileWalkthrough: null,
       };
       const graph250Payload = {
         type: "graphData",
@@ -438,8 +432,6 @@ test(
         wireMode: "simple",
         graph: graph250,
         navigation: new NavigationState(graph250).getSnapshot(),
-        walkthrough: [],
-        fileWalkthrough: null,
       };
       const dagPayload = {
         type: "graphData",
@@ -447,8 +439,6 @@ test(
         wireMode: "simple",
         graph: dagGraph,
         navigation: new NavigationState(dagGraph).getSnapshot(),
-        walkthrough: [],
-        fileWalkthrough: null,
       };
 
       const escJson = (obj) => JSON.stringify(obj).replace(/</g, "\\u003c");
@@ -578,29 +568,16 @@ test(
             if (dispatchChip) dispatchChip.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
             window.dispatchEvent(new MessageEvent("message", { data: ${escJson(wsNavPayload)} }));
 
-            // 2. Walkthrough hiding while Hierarchy tab active, restored on Map + tab switch preserves Simple colors
-            var btnWt = document.getElementById("btn-walkthrough");
-            var wtCard = document.getElementById("walkthrough-card");
-            var wtBtnVisibleOnMapBefore = getComputedStyle(btnWt).display !== "none";
-            clickEl(btnWt);
-            var wtCardVisibleOnMapBefore = getComputedStyle(wtCard).display !== "none";
-
-            var tabHier = document.getElementById("tab-hierarchy");
-            var tabMap = document.getElementById("tab-circuit-map");
-            clickEl(tabHier);
-            var wtBtnHiddenOnHier = getComputedStyle(btnWt).display === "none";
-            var wtCardHiddenOnHier = getComputedStyle(wtCard).display === "none";
-
-            clickEl(tabMap);
-            var wtBtnRestoredOnMap = getComputedStyle(btnWt).display !== "none";
-            var wtCardRestoredOnMap = getComputedStyle(wtCard).display !== "none";
-            var wsAfterTabRes = verifyComputedSimple(svg);
-            var tabSwitchColorsPreserved = true;
-            wsRes.chipMap.forEach(function(val, id) {
-              var other = wsAfterTabRes.chipMap.get(id);
-              if (!other || other.barFill !== val.barFill) tabSwitchColorsPreserved = false;
+            var tabHier=document.getElementById("tab-hierarchy");
+            var tabMap=document.getElementById("tab-circuit-map");
+            var noTourControls=!document.getElementById("btn-walkthrough") && !document.getElementById("walkthrough-card");
+            clickEl(tabHier); clickEl(tabMap);
+            var wsAfterTabRes=verifyComputedSimple(svg);
+            var tabSwitchColorsPreserved=true;
+            wsRes.chipMap.forEach(function(val,id) {
+              var other=wsAfterTabRes.chipMap.get(id);
+              if (!other || other.barFill!==val.barFill) tabSwitchColorsPreserved=false;
             });
-            clickEl(document.getElementById("btn-wt-close"));
 
             // 3. Hierarchy toolbar cleanup + Explode All / Collapse All state machine
             clickEl(tabHier);
@@ -746,14 +723,7 @@ test(
               mismatches: blkRes.mismatches,
               hoverZoomMismatches: blkHoverZoomRes.mismatches,
             };
-            report.walkthroughVis = {
-              wtBtnVisibleOnMapBefore: wtBtnVisibleOnMapBefore,
-              wtCardVisibleOnMapBefore: wtCardVisibleOnMapBefore,
-              wtBtnHiddenOnHier: wtBtnHiddenOnHier,
-              wtCardHiddenOnHier: wtCardHiddenOnHier,
-              wtBtnRestoredOnMap: wtBtnRestoredOnMap,
-              wtCardRestoredOnMap: wtCardRestoredOnMap,
-            };
+            report.noTourControls=noTourControls;
             report.hier = {
               noLibBtn: noLibBtn,
               noCounter: noCounter,
@@ -876,15 +846,9 @@ test(
       assert.deepEqual(report.blk.hoverZoomMismatches, []);
 
       // 2. Walkthrough tab visibility
-      assert.deepEqual(report.walkthroughVis, {
-        wtBtnVisibleOnMapBefore: true,
-        wtCardVisibleOnMapBefore: true,
-        wtBtnHiddenOnHier: true,
-        wtCardHiddenOnHier: true,
-        wtBtnRestoredOnMap: true,
-        wtCardRestoredOnMap: true,
-      });
 
+
+      assert.equal(report.noTourControls,true);
       // 3. Hierarchy toolbar + Explode/Collapse state machine + no-main + diamond limits
       assert.equal(report.hier.noLibBtn, true);
       assert.equal(report.hier.noCounter, true);

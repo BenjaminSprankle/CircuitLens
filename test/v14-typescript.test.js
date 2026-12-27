@@ -11,7 +11,7 @@ const { detectFileLanguage, discoverWorkspaceFiles, isTypeDeclarationFile } = re
 const { LiveDiagnosticsManager } = require("../src/liveDiagnostics");
 const { NavigationState } = require("../src/navigationState");
 const { buildWebviewHtml } = require("../src/webviewHtml");
-const { buildWalkthrough, buildFileWalkthrough, buildFunctionWalkthrough } = require("../src/walkthrough");
+
 
 const EXTENSION_ROOT = path.resolve(__dirname, "..");
 const TS_PULSE_ROOT = path.join(EXTENSION_ROOT, "test", "manual", "TypeScriptPulse");
@@ -328,14 +328,10 @@ test("standalone & mixed TS/JS features: variants, tsconfig extends/paths/refere
       const cycFile = graph.files.find((f) => f.id === "src/cycle_one.mts");
       assert.ok((cycFile.jsMeta?.importCycles || []).length >= 1, cfg.name);
 
-      // Walkthrough 3 levels on TS file & .d.ts file
+      // Inspect the runtime callable at each detail level.
       for (const level of ["beginner", "developer", "expert"]) {
-        const wsWt = buildWalkthrough(graph, { level });
-        assert.ok(wsWt.length >= 1);
-        const fWt = buildFileWalkthrough(contractsFile, null, { level, graph });
-        assert.ok(fWt.length >= 1);
-        const fnWt = buildFunctionWalkthrough(uiFile, cardCallable.id, graph, { level });
-        assert.ok(fnWt.length >= 1);
+        const info=require("../media/presentation").presentCallable(cardCallable,uiFile,graph,{level});
+        assert.ok(info.purpose);
       }
     }
   } finally {
@@ -347,7 +343,7 @@ test("preserves ambiguity for multi-implementation interfaces and resolves uniqu
   const dir = makeTempDir("cl-v14-ambig-");
   try {
     writeFiles(dir, {
-      "src/api.ts": [
+      "src/api.d.ts": [
         "export interface Runner {",
         "  run(x: number): number;",
         "}",
@@ -384,10 +380,10 @@ test("preserves ambiguity for multi-implementation interfaces and resolves uniqu
       onCommand: async (cmd, rel, arg1, arg2, { mkUri, mkRange }) => {
         if (cmd === "vscode.executeDefinitionProvider" && rel === "src/caller.ts") {
           if (arg2.line === 2) {
-            return [{ targetUri: mkUri(path.join(dir, "src/api.ts")), targetRange: mkRange(1, 2, 1, 20), targetSelectionRange: mkRange(1, 2, 1, 5) }];
+            return [{ targetUri: mkUri(path.join(dir, "src/api.d.ts")), targetRange: mkRange(1, 17, 3, 1), targetSelectionRange: mkRange(1, 17, 1, 23) }];
           }
           if (arg2.line === 3) {
-            return [{ targetUri: mkUri(path.join(dir, "src/api.ts")), targetRange: mkRange(4, 2, 4, 20), targetSelectionRange: mkRange(4, 2, 4, 6) }];
+            return [{ targetUri: mkUri(path.join(dir, "src/api.d.ts")), targetRange: mkRange(4, 17, 6, 1), targetSelectionRange: mkRange(4, 17, 4, 26) }];
           }
         }
         if (cmd === "vscode.executeImplementationProvider" && rel === "src/caller.ts") {
@@ -562,8 +558,6 @@ test("TypeScriptPulse manual workspace integrates TS filter, badges, hierarchy, 
     wireMode: "detailed",
     graph,
     navigation: nav.getSnapshot(),
-    walkthrough: buildWalkthrough(graph, { mode: "quick", level: "developer" }),
-    fileWalkthrough: null,
   };
   const harness = html.replace(
     "</body>",

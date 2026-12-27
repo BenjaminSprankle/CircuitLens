@@ -1,3 +1,4 @@
+const { matchProviderSymbol, selectPreparedSymbol, sameProviderSite, providerSiteNamesSymbol } = require("./providerSymbolIdentity");
 const fs = require("fs");
 const path = require("path");
 const { toPosixRel, uriToFsPath } = require("./languageRouter");
@@ -447,32 +448,8 @@ function normalizeCppParamTypes(sig) {
 }
 
 function matchCallItemToDef(item, targetFile, defsByFile) {
-  const defs = (defsByFile.get(targetFile) || []).filter((d) => d.kind !== "class");
-  if (defs.length === 0) return { status: "none" };
-  const selL = item.selectionRange?.start ? item.selectionRange.start.line + 1 : null;
-  const startL = item.range?.start ? item.range.start.line + 1 : null;
-  const itemName = String(item.name || "");
-  const itemBase = stripParams(itemName).split("::").pop();
-  const itemParams = extractParenParams(itemName) || extractParenParams(item.detail || "");
-
-  const lineMatches = defs.filter(
-    (d) => (selL !== null && d.selectionLine === selL) || (startL !== null && d.line === startL) || (selL !== null && d.line <= selL && selL <= d.endLine)
-  );
-  if (lineMatches.length === 1) return { status: "unique", def: lineMatches[0] };
-  const pool = lineMatches.length > 1 ? lineMatches : defs;
-  const nameMatches = pool.filter((d) => d.shortName === itemBase || d.qualBase === stripParams(itemName));
-  if (nameMatches.length === 1) return { status: "unique", def: nameMatches[0] };
-  if (nameMatches.length > 1 && itemParams) {
-    const normP = normalizeParamSig(itemParams);
-    const exactMatches = nameMatches.filter((d) => normalizeParamSig(d.paramsKey) === normP);
-    if (exactMatches.length === 1) return { status: "unique", def: exactMatches[0] };
-    if (exactMatches.length > 1) return { status: "ambiguous" };
-    const typeP = normalizeCppParamTypes(itemParams);
-    const typeMatches = nameMatches.filter((d) => normalizeCppParamTypes(d.paramsKey) === typeP);
-    if (typeMatches.length === 1) return { status: "unique", def: typeMatches[0] };
-    if (typeMatches.length > 1) return { status: "ambiguous" };
-  }
-  return nameMatches.length > 1 ? { status: "ambiguous" } : { status: "none" };
+  return matchProviderSymbol((defsByFile.get(targetFile) || []).filter(d => d.kind !== "class"),
+    item?.selectionRange, item);
 }
 
 async function linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById, defBudget, shouldCancel, providerWaitMs = 0, runtime = null) {
@@ -495,26 +472,25 @@ async function linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById
     checkedDeclWait = true;
     if (!res.ok || !res.result) continue;
     const locs = Array.isArray(res.result) ? res.result : [res.result];
+    const matches = new Map();
+    let uncertain = false;
     for (const loc of locs) {
       const fsPath = uriToFsPath(loc?.targetUri || loc?.uri);
       const range = loc?.targetSelectionRange || loc?.targetRange || loc?.range;
-      const targetFile = fsPath ? toPosixRel(root, fsPath) : null;
-      if (!targetFile || !range?.start) continue;
-      const tLine = range.start.line + 1;
-      if (targetFile === def.file && tLine === def.selectionLine) continue;
-      const candidates = (defsByFile.get(targetFile) || []).filter(
-        (c) => !c.isDeclaration && c.kind !== "class" && (c.selectionLine === tLine || c.line === tLine || (c.line <= tLine && tLine <= c.endLine))
-      );
-      const exact = candidates.length === 1
-        ? candidates[0]
-        : candidates.find((c) => c.shortName === def.shortName && normalizeParamSig(c.paramsKey) === normalizeParamSig(def.paramsKey)) ||
-          candidates.find((c) => c.shortName === def.shortName && normalizeCppParamTypes(c.paramsKey) === normalizeCppParamTypes(def.paramsKey));
-      if (exact) {
-        def.definitionTarget = { file: exact.file, line: exact.line, column: exact.selectionColumn, defId: exact.id };
-        exact.declarationTarget = { file: def.file, line: def.line, column: def.selectionColumn, defId: def.id };
-        declToDefId.set(def.id, exact.id);
-        break;
-      }
+      const file = fsPath ? toPosixRel(root, fsPath) : null;
+      if (!file || !range?.start) { uncertain = true; continue; }
+      if (file === def.file && range.start.line + 1 === def.selectionLine &&
+          range.start.character + 1 === def.selectionColumn) continue;
+      const match = matchProviderSymbol((defsByFile.get(file) || []).filter(d => !d.isDeclaration && d.kind !== "class"), range);
+      if (match.status === "unique" && match.def.shortName === def.shortName)
+        matches.set(match.def.id, match.def);
+      else uncertain = true;
+    }
+    if (!uncertain && matches.size === 1) {
+      const exact = [...matches.values()][0];
+      def.definitionTarget = { file: exact.file, line: exact.line, column: exact.selectionColumn, defId: exact.id };
+      exact.declarationTarget = { file: def.file, line: def.line, column: def.selectionColumn, defId: def.id };
+      declToDefId.set(def.id, exact.id);
     }
   }
   const totalDecls = Array.from(allDefsById.values()).filter((d) => d.isDeclaration && d.kind !== "class").length;
@@ -690,6 +666,11 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
     });
   }
 
+  const pureVirtualNames = new Set(Array.from(allDefsById.values()).filter(d => {
+    const line = fileInfos.get(d.file)?.lines?.[(d.selectionLine || d.line) - 1] || "";
+    return d.isDeclaration && /\bvirtual\b/.test(line) && /=\s*0\s*;/.test(line);
+  }).map(d => d.shortName));
+  let virtualQueries = 0;
   for (const def of queue.slice(0, callHierarchyBudget)) {
     if (shouldCancel()) throw new Error("Scan cancelled");
     attempted += 1;
@@ -717,11 +698,8 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
     }
 
     // Keep exact CallHierarchyItem instance returned by provider for round-trip identity
-    const chosen = prep.result.length === 1
-      ? prep.result[0]
-      : prep.result.find((it) => it?.selectionRange?.start && it.selectionRange.start.line + 1 === def.selectionLine) ||
-        prep.result.find((it) => stripParams(it?.name).endsWith(def.shortName)) ||
-        prep.result[0];
+    const chosen = selectPreparedSymbol(prep.result, def, uriToFsPath, uriToFsPath(info.uri));
+    if (!chosen) { if (fStat) fStat.prepFailed += 1; continue; }
 
     const outRes = await safeExec(vscode, "vscode.provideOutgoingCalls", chosen, { __providerRuntime: runtime });
     if (!outRes.ok || !Array.isArray(outRes.result)) {
@@ -776,7 +754,7 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
     for (const oc of outRes.result) {
       if (!oc?.to) continue;
       const toItem = oc.to;
-      const ranges = Array.isArray(oc.fromRanges) && oc.fromRanges.length > 0 ? oc.fromRanges : [null];
+      const ranges = Array.isArray(oc.fromRanges) ? oc.fromRanges : [];
       const toFsPath = uriToFsPath(toItem.uri);
       const toRel = toFsPath ? toPosixRel(root, toFsPath) : null;
       const toBaseName = stripParams(toItem.name || "").split("::").pop();
@@ -798,7 +776,7 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
             if (m?.status === "unique" && !m.def.isDeclaration && m.def.kind !== "class") ids.add(m.def.id);
             else partial = true;
           }
-          steps.push({ kind: "call", line: callLine, column: callCol, label: "Dynamic call",
+          steps.push({ kind: "call", line: callLine, column: callCol, providerCallRange: fromRange, label: "Dynamic call",
             status: "dynamic", candidateDefIds: [...ids], candidatePartial: partial,
             detail: "Provider returned multiple targets for this call site. Runtime selection is unknown." });
           continue;
@@ -806,22 +784,52 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
 
         if (isDynamicCppCallName(toBaseName)) {
           const expr = extractCppCallSnippet(srcLines, callLine, callCol, toItem.name || `${toBaseName}()`);
-          steps.push({ kind: "call", line: callLine, column: callCol, label: toItem.name || toBaseName, expression: expr, status: "dynamic", detail: `Dynamic callback / foreign symbol lookup (${toBaseName})` });
+          steps.push({ kind: "call", line: callLine, column: callCol, providerCallRange: fromRange, label: toItem.name || toBaseName, expression: expr, status: "dynamic", detail: `Dynamic callback / foreign symbol lookup (${toBaseName})` });
           continue;
         }
         if (toFsPath && !toRel) {
-          steps.push({ kind: "call", line: callLine, column: callCol, label: toItem.name || "external", status: "external", detail: `External target (${path.basename(toFsPath)})` });
+          steps.push({ kind: "call", line: callLine, column: callCol, providerCallRange: fromRange, label: toItem.name || "external", status: "external", detail: `External target (${path.basename(toFsPath)})` });
           continue;
         }
         if (!toRel) {
           const expr = extractCppCallSnippet(srcLines, callLine, callCol, toItem.name || "unknown call");
-          steps.push({ kind: "call", line: callLine, column: callCol, label: toItem.name || "unknown call", expression: expr, status: "unresolved", detail: "Provider returned call without a workspace URI" });
+          steps.push({ kind: "call", line: callLine, column: callCol, providerCallRange: fromRange, label: toItem.name || "unknown call", expression: expr, status: "unresolved", detail: "Provider returned call without a workspace URI" });
           continue;
+        }
+
+        // A single hierarchy override does not prove the runtime receiver.
+        if (pureVirtualNames.has(toBaseName)) {
+          const targets = new Map();
+          let uncertain = true;
+          if (virtualQueries++ < 32) {
+            const result = await safeExec(vscode, "vscode.executeDefinitionProvider", info.uri,
+              makePos(vscode, callLine - 1, callCol - 1), { __providerRuntime: runtime });
+            if (result.ok && result.result) {
+              const locations = Array.isArray(result.result) ? result.result : [result.result];
+              uncertain = locations.length === 0;
+              for (const loc of locations) {
+                const fsPath = uriToFsPath(loc?.targetUri || loc?.uri);
+                const rel = fsPath ? toPosixRel(root, fsPath) : null;
+                const range = loc?.targetSelectionRange || loc?.targetRange || loc?.range;
+                const m = rel && matchProviderSymbol(defsByFile.get(rel), range);
+                if (!m || m.status !== "unique" || m.def.isDeclaration) { uncertain = true; continue; }
+                targets.set(m.def.id, m.def);
+              }
+            }
+          }
+          if (uncertain || targets.size !== 1 || !targets.has(
+            matchCallItemToDef(toItem, toRel, defsByFile).def?.id)) {
+            steps.push({ kind: "call", line: callLine, column: callCol, providerCallRange: fromRange,
+              label: toItem.name, status: "dynamic", candidateDefIds: [...targets.keys()],
+              candidatePartial: uncertain, detail: "Virtual dispatch; runtime receiver is unknown." });
+            continue;
+          }
         }
 
         const match = matchCallItemToDef(toItem, toRel, defsByFile);
         if (match.status === "unique") {
           let targetDef = match.def;
+          if (targetDef.id === def.id && !providerSiteNamesSymbol(srcLines, fromRange, targetDef)) continue;
           if (targetDef.isDeclaration && declToDefId.has(targetDef.id)) {
             targetDef = allDefsById.get(declToDefId.get(targetDef.id)) || targetDef;
           } else if (targetDef.isDeclaration) {
@@ -833,7 +841,7 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
             );
             if (exactImpls.length === 1) targetDef = exactImpls[0];
           }
-          steps.push({ kind: "call", line: callLine, column: callCol, label: targetDef.qualname, status: "resolved", targetDefId: targetDef.id, targetFile: targetDef.file, targetLine: targetDef.line, targetName: targetDef.qualname });
+          steps.push({ kind: "call", line: callLine, column: callCol, providerCallRange: fromRange, label: targetDef.qualname, status: "resolved", targetDefId: targetDef.id, targetFile: targetDef.file, targetLine: targetDef.line, targetName: targetDef.qualname });
           if (targetDef.file !== def.file) {
             const bKey = `${def.file}->${targetDef.file}`;
             if (!crossBuckets.has(bKey)) crossBuckets.set(bKey, { id: `ws:cpp:call:${bKey}`, source: def.file, target: targetDef.file, kind: "call", status: "resolved", symbols: [], lines: [] });
@@ -846,7 +854,7 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
           }
         } else {
           const expr = extractCppCallSnippet(srcLines, callLine, callCol, toItem.name || "unknown call");
-          steps.push({ kind: "call", line: callLine, column: callCol, label: toItem.name || "unknown call", expression: expr, status: "unresolved", detail: match.status === "ambiguous" ? "Overload or target ambiguous in provider output — stopped" : `Target not matched in ${toRel} — stopped` });
+          steps.push({ kind: "call", line: callLine, column: callCol, providerCallRange: fromRange, label: toItem.name || "unknown call", expression: expr, status: "unresolved", detail: match.status === "ambiguous" ? "Overload or target ambiguous in provider output — stopped" : `Target not matched in ${toRel} — stopped` });
         }
       }
     }

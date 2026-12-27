@@ -453,3 +453,18 @@ test("layoutHierarchyTree places substantial left-to-right cards with zero overl
     }
   }
 });
+test("unknown badges avoid adjacent cards in a crowded file view", () => {
+  const { routeDanglingWires } = require("../media/layout");
+  const positions = new Map([
+    ["a", { x: 300, y: 300, w: 244, h: 84 }],
+    ...[[30, 190], [300, 190], [570, 190], [30, 300], [570, 300], [30, 410], [300, 410]]
+      .map(([x, y], i) => ["b" + i, { x, y, w: 244, h: 84 }]),
+  ]);
+  const specs = ["longUnknownCall", "otherCall"].map(label => ({ anchorId: "a", wireKind: "unknown_call", label }));
+  const { wires } = routeDanglingWires(specs, positions, null, true);
+  assert.equal(wires.length, specs.length);
+  for (const { badgeBox: a } of wires) for (const b of positions.values()) {
+    assert.ok(a.x >= b.x + b.w || a.x + a.w <= b.x || a.y >= b.y + b.h || a.y + a.h <= b.y,
+      "Unknown badge must not cover a card");
+  }
+});

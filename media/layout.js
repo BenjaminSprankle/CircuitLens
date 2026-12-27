@@ -1000,9 +1000,9 @@
     const occupiedBadges = [];
     const routed = [];
 
-    const buildFanForSide = (anchorId, anchorRect, group, side) => {
+    const buildFanForSide = (anchorId, anchorRect, group, side, extension = 0) => {
       const k = group.length;
-      const obstacles = queryLocalObstacles(allChipRects, maxDanglingW, anchorRect, anchorRect, 200).filter(
+      const obstacles = queryLocalObstacles(allChipRects, maxDanglingW, anchorRect, anchorRect, 360).filter(
         (r) => r.id !== anchorId
       );
       const items = [];
@@ -1033,7 +1033,7 @@
           const stubX = anchorRect.x + anchorRect.w;
           const bendX = stubX + 16 + i * 5;
           tipY = startY + (k === 1 ? 12 : centered * 24 + 4);
-          tipX = stubX + 34 + (i % 2) * 6;
+          tipX = stubX + 34 + (i % 2) * 6 + extension;
           pts = [
             { x: stubX, y: startY },
             { x: bendX, y: startY },
@@ -1049,7 +1049,7 @@
           const stubY = anchorRect.y + anchorRect.h;
           const bendY = stubY + 14 + i * 4;
           tipX = startX + (k === 1 ? 12 : centered * 22);
-          tipY = stubY + 30 + i * 22;
+          tipY = stubY + 30 + i * 22 + extension;
           pts = [
             { x: startX, y: stubY },
             { x: startX, y: bendY },
@@ -1065,7 +1065,7 @@
           const stubX = anchorRect.x;
           const bendX = stubX - 16 - i * 5;
           tipY = startY + (k === 1 ? 12 : centered * 24 + 4);
-          tipX = stubX - 34 - (i % 2) * 6;
+          tipX = stubX - 34 - (i % 2) * 6 - extension;
           pts = [
             { x: stubX, y: startY },
             { x: bendX, y: startY },
@@ -1082,7 +1082,7 @@
           const stubY = anchorRect.y;
           const bendY = stubY - 14 - i * 4;
           tipX = startX + (k === 1 ? 12 : centered * 22);
-          tipY = stubY - 30 - i * 22;
+          tipY = stubY - 30 - i * 22 - extension;
           pts = [
             { x: startX, y: stubY },
             { x: startX, y: bendY },
@@ -1102,17 +1102,20 @@
         const badgeBox = { x: badgeX, y: badgeY, w: badgeW, h: badgeH };
 
         for (const obs of obstacles) {
-          if (rectsOverlap(wireEnv, obs, 6) || rectsOverlap(badgeBox, obs, 4)) {
-            hits += 1;
-          }
+          if (rectsOverlap(wireEnv, obs, 6)) hits += 1;
+          // Keep labels clear of cards even when a wire must pass nearby.
+          if (rectsOverlap(badgeBox, obs, 4)) hits += 10;
         }
         for (const prev of occupiedBadges) {
           if (rectsOverlap(badgeBox, prev, 3)) {
-            hits += 1;
+            hits += 10;
           }
         }
+        for (const prev of items) {
+          if (rectsOverlap(badgeBox, prev.badgeBox, 3)) hits += 10;
+        }
         if (rectsOverlap(badgeBox, anchorRect, 2)) {
-          hits += 1;
+          hits += 10;
         }
 
         items.push({
@@ -1140,15 +1143,13 @@
     for (const [anchorId, group] of byAnchor.entries()) {
       const anchorRect = positions.get(anchorId);
       let best = null;
-      for (const side of sideOrder) {
-        const candidate = buildFanForSide(anchorId, anchorRect, group, side);
-        if (candidate.hits === 0) {
-          best = candidate;
-          break;
+      for (const extension of [0, 24, 48, 72, 96, 144]) {
+        for (const side of sideOrder) {
+          const candidate = buildFanForSide(anchorId, anchorRect, group, side, extension);
+          if (!best || candidate.hits < best.hits) best = candidate;
+          if (best.hits === 0) break;
         }
-        if (!best || candidate.hits < best.hits) {
-          best = candidate;
-        }
+        if (best.hits === 0) break;
       }
 
       if (best) {

@@ -1063,7 +1063,9 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
 
     top_functions = file_info.get("functions", {})
     top_classes = file_info.get("classes", {})
-    bindings = file_info.get("bindings", {})
+    # Extraction registers imports encountered in nested and conditional blocks.
+    # Keep those temporary bindings separate from the parser's resolved imports.
+    bindings = dict(file_info.get("bindings", {}))
 
     out_defs: list[dict[str, Any]] = []
     entry_seeds: list[dict[str, Any]] = []
@@ -1221,14 +1223,15 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
                 if tc and (tc[0] in top_classes or tc[0] in bindings):
                     mod_var_types[stmt.target.id] = ("type",) + tc
 
-    # __main__.py package entry module (if it has top-level calls outside a guard)
+    # Retain calls made by ordinary modules as well as package entry modules.
+    # Ordinary modules are navigable owners, without becoming entry seeds.
     is_main_module = rel == "__main__.py" or rel.endswith("/__main__.py")
-    if is_main_module and non_guard_stmts:
+    if non_guard_stmts:
         m_steps = _extract_steps_from_stmts(
             non_guard_stmts,
             rel=rel,
             owner_class="",
-            parent_qual="__main__",
+            parent_qual="__main__" if is_main_module else "<module>",
             parent_def_id=f"entry:{rel}:__module__",
             local_vars=mod_locals,
             outer_nested={},
@@ -1241,7 +1244,7 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
             class_fields=class_fields,
             fn_returns=fn_returns,
         )
-        if m_steps or main_guard_idx == 0:
+        if m_steps or (is_main_module and main_guard_idx == 0):
             mod_entry_id = f"entry:{rel}:__module__"
             first_line = getattr(non_guard_stmts[0], "lineno", 1) if non_guard_stmts else 1
             last_line = getattr(non_guard_stmts[-1], "end_lineno", file_info.get("lineCount", 1)) or first_line
@@ -1249,21 +1252,22 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
                 "id": mod_entry_id,
                 "file": rel,
                 "kind": "entrypoint",
-                "entryKind": "main_module",
-                "name": "__main__.py",
+                "entryKind": "main_module" if is_main_module else "module",
+                "name": "__main__.py" if is_main_module else "<module>",
                 "qualname": rel,
                 "line": first_line,
                 "endLine": last_line,
                 "steps": m_steps,
             })
-            entry_seeds.append({
-                "defId": mod_entry_id,
-                "file": rel,
-                "entryKind": "main_module",
-                "label": f"{rel} (module entry)",
-                "line": first_line,
-                "endLine": last_line,
-            })
+            if is_main_module:
+                entry_seeds.append({
+                    "defId": mod_entry_id,
+                    "file": rel,
+                    "entryKind": "main_module",
+                    "label": f"{rel} (module entry)",
+                    "line": first_line,
+                    "endLine": last_line,
+                })
 
     return {
         "definitions": out_defs,
@@ -1372,6 +1376,38 @@ def link_hierarchy_definitions(
                 top_def_by_file_name[(rel, d["qualname"])] = d_copy
         for seed in hraw.get("entrySeeds", []):
             entry_seeds.append(seed)
+
+    # A resolved module is insufficient evidence for a named import.
+    # Follow actual exported bindings, with cycles treated as unknown.
+    export_names = {f: set(summaries_by_file[f].get("exportNames", []))
+                    for f in summaries_by_file}
+
+    def has_export(file: str, name: str, seen: set[tuple[str, str]]) -> bool:
+        key = (file, name)
+        if key in seen:
+            return False
+        seen.add(key)
+        if name in export_names.get(file, set()):
+            return True
+        b = bindings_by_file.get(file, {}).get(name)
+        if not b or b.get("status") != "resolved" or not b.get("targetFile"):
+            return False
+        target_name = b.get("symbol")
+        if target_name:
+            return has_export(b["targetFile"], target_name, seen)
+        return b["targetFile"] in summaries_by_file
+
+    invalid = []
+    for file, records in bindings_by_id.items():
+        for rec in records.values():
+            name = rec.get("symbol")
+            target = rec.get("targetFile")
+            if rec.get("status") == "resolved" and name and name != "*" and target:
+                if not has_export(target, name, set()):
+                    invalid.append(rec)
+    for rec in invalid:
+        rec["status"] = "unresolved"
+        rec["targetFile"] = None
 
     def resolve_reexport(file_rel: str, symbol: str) -> tuple[str, str | None]:
         """Follow cross-file re-exports/aliases with cycle guard."""
