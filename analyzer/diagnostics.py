@@ -17,6 +17,16 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from python_type_helpers import (
+    AMBIGUOUS_TYPE,
+    UNTYPED_FIELD,
+    attr_chain as _helper_attr_chain,
+    collect_class_field_info,
+    collect_fn_return_chains,
+    extract_type_chain,
+    merge_var_type_maps,
+)
+
 BUILTINS_SET = set(dir(builtins)) | {"super", "__build_class__", "__import__"}
 STDLIB_MODULES = set(getattr(sys, "stdlib_module_names", set()))
 
@@ -511,6 +521,9 @@ class _FileReferenceAnalyzer:
         self._top_import_by_key: dict[tuple[int, str], dict[str, Any]] = {
             (imp["line"], imp["localName"]): imp for imp in file_info.get("imports", [])
         }
+        self._binding_by_id: dict[str, dict[str, Any]] = {
+            imp["id"]: imp for imp in file_info.get("imports", [])
+        }
         self._handled_attr_nodes: set[int] = set()
 
         caps = file_info.get("capabilities") or {}
@@ -529,6 +542,7 @@ class _FileReferenceAnalyzer:
         mod_scope.has_dynamic_ns = bool(caps.get("hasDynamicExports"))
         self.scopes: list[_ScopeFrame] = [mod_scope]
         self.fn_return_bindings: dict[str, dict[str, Any]] = self._compute_fn_return_bindings(file_info.get("tree"))
+        self.fn_return_chains: dict[str, tuple[str, ...]] = collect_fn_return_chains(file_info.get("tree"))
 
     def _compute_fn_return_bindings(self, tree: ast.Module | None) -> dict[str, dict[str, Any]]:
         """
@@ -724,7 +738,7 @@ class _FileReferenceAnalyzer:
         cls_info = self.file_info.get("classes", {}).get(cls_name)
         if not cls_info:
             return False
-        if any(m.get("name") == method_name for m in cls_info.get("methods", [])):
+        if any(m.get("name") == method_name and not m.get("isProperty") for m in cls_info.get("methods", [])):
             return True
         for base in cls_info.get("bases", []):
             base_short = base.split(".")[-1]
@@ -734,9 +748,470 @@ class _FileReferenceAnalyzer:
             if rk == "binding" and isinstance(rv, dict) and rv.get("status") == "resolved" and rv.get("targetFile"):
                 tinfo = self.all_files.get(rv["targetFile"])
                 tcls = tinfo.get("classes", {}).get(base_short) if tinfo else None
-                if tcls and any(m.get("name") == method_name for m in tcls.get("methods", [])):
+                if tcls and any(m.get("name") == method_name and not m.get("isProperty") for m in tcls.get("methods", [])):
                     return True
         return False
+
+    def _get_file_fn_return_chains(self, file_rel: str) -> dict[str, tuple[str, ...]]:
+        finfo = self.all_files.get(file_rel)
+        if not finfo:
+            return {}
+        cached = finfo.get("_fn_return_chains")
+        if cached is None:
+            cached = collect_fn_return_chains(finfo.get("tree"))
+            finfo["_fn_return_chains"] = cached
+        return cached
+
+    def _get_class_field_info(self, file_rel: str, cls_name: str) -> dict[str, Any]:
+        finfo = self.all_files.get(file_rel)
+        if not finfo:
+            return {"fields": {}, "propertyNames": set(), "methodNames": set()}
+        cache = finfo.setdefault("_class_field_info", {})
+        if cls_name in cache:
+            return cache[cls_name]
+        cls_meta = finfo.get("classes", {}).get(cls_name)
+        cls_node = cls_meta.get("node") if cls_meta else None
+        if isinstance(cls_node, ast.ClassDef):
+            info = collect_class_field_info(cls_node, self._get_file_fn_return_chains(file_rel))
+        else:
+            info = {"fields": {}, "propertyNames": set(), "methodNames": set()}
+        cache[cls_name] = info
+        return info
+
+    def _resolve_type_chain_target(
+        self,
+        from_file: str,
+        type_chain: tuple[str, ...] | list[str] | str,
+        *,
+        allow_local_lookup: bool = False,
+    ) -> tuple[str, Any, str] | None:
+        """
+        Resolve a type chain like ("Worker",) or ("pkg", "Worker") in `from_file`'s scope.
+        Returns ("workspace_cls", file_rel, cls_name), ("external_type", binding, label),
+        ("unresolved_binding", binding, label), or None if shadowed/unknown.
+        """
+        if not type_chain or type_chain in (AMBIGUOUS_TYPE, UNTYPED_FIELD):
+            return None
+        chain = (type_chain,) if isinstance(type_chain, str) else tuple(type_chain)
+        root = chain[0]
+        finfo = self.all_files.get(from_file)
+        if not finfo:
+            return None
+
+        if len(chain) == 1:
+            if allow_local_lookup and from_file == self.rel:
+                lk, lv = self._lookup_name(root)
+                if lk in ("local", "module_var", "local_fn", "broken_already", "uncertain_star", "unbound"):
+                    return None
+                if lk == "local_cls":
+                    return ("workspace_cls", from_file, root)
+                if lk == "binding" and isinstance(lv, dict):
+                    b = lv
+                else:
+                    return None
+            else:
+                if root in finfo.get("classes", {}):
+                    return ("workspace_cls", from_file, root)
+                b = finfo.get("bindings", {}).get(root)
+                if not isinstance(b, dict):
+                    return None
+
+            if b.get("status") == "external":
+                return ("external_type", b, root)
+            if b.get("status") == "unresolved":
+                return ("unresolved_binding", b, root)
+            if b.get("status") == "resolved" and b.get("targetFile"):
+                cur_file = b["targetFile"]
+                cur_sym = b.get("symbol") or root
+                seen: set[tuple[str, str]] = set()
+                for _ in range(6):
+                    if (cur_file, cur_sym) in seen:
+                        break
+                    seen.add((cur_file, cur_sym))
+                    tinfo = self.all_files.get(cur_file)
+                    if not tinfo:
+                        break
+                    if cur_sym in tinfo.get("classes", {}):
+                        return ("workspace_cls", cur_file, cur_sym)
+                    tb = tinfo.get("bindings", {}).get(cur_sym)
+                    if isinstance(tb, dict) and tb.get("status") == "resolved" and tb.get("targetFile"):
+                        cur_file = tb["targetFile"]
+                        cur_sym = tb.get("symbol") or cur_sym
+                    elif isinstance(tb, dict) and tb.get("status") == "external":
+                        return ("external_type", tb, cur_sym)
+                    else:
+                        break
+            return None
+
+        # Multi-segment type chain: mod.Class or pkg.mod.Class
+        if allow_local_lookup and from_file == self.rel:
+            lk, lv = self._lookup_name(root)
+            if lk != "binding" or not isinstance(lv, dict):
+                return None
+            b = lv
+        else:
+            b = finfo.get("bindings", {}).get(root)
+            if not isinstance(b, dict):
+                return None
+
+        if b.get("status") == "external":
+            return ("external_type", b, ".".join(chain))
+        if b.get("status") == "unresolved":
+            return ("unresolved_binding", b, ".".join(chain))
+        if b.get("status") == "resolved" and b.get("targetFile") and not b.get("symbol"):
+            tf = b["targetFile"]
+            sym = chain[1]
+            mod_prefixes = finfo.get("modulePrefixes", {})
+            for plen in range(len(chain) - 1, 0, -1):
+                pfx = ".".join(chain[:plen])
+                if pfx in mod_prefixes and plen < len(chain):
+                    tf = mod_prefixes[pfx]
+                    sym = chain[plen]
+                    break
+            tinfo = self.all_files.get(tf)
+            if tinfo and sym in tinfo.get("classes", {}):
+                return ("workspace_cls", tf, sym)
+        return None
+
+    def _find_class_field_entry(
+        self,
+        file_rel: str,
+        cls_name: str,
+        attr_name: str,
+        seen: set[tuple[str, str]] | None = None,
+    ) -> tuple[str, Any]:
+        """Look up a field or method on `(file_rel, cls_name)` walking bases cleanly."""
+        if seen is None:
+            seen = set()
+        if (file_rel, cls_name) in seen:
+            return ("none", None)
+        seen.add((file_rel, cls_name))
+
+        cinfo = self._get_class_field_info(file_rel, cls_name)
+        if attr_name in cinfo["fields"]:
+            return ("field", (file_rel, cinfo["fields"][attr_name]))
+        if attr_name in cinfo["methodNames"]:
+            return ("method", (file_rel, cls_name))
+
+        finfo = self.all_files.get(file_rel)
+        cls_meta = finfo.get("classes", {}).get(cls_name) if finfo else None
+        if cls_meta:
+            for base in cls_meta.get("bases", []):
+                base_parts = tuple(p for p in base.split(".") if p)
+                if not base_parts:
+                    continue
+                bt = self._resolve_type_chain_target(file_rel, base_parts, allow_local_lookup=False)
+                if bt and bt[0] == "workspace_cls":
+                    res_kind, res_val = self._find_class_field_entry(bt[1], bt[2], attr_name, seen)
+                    if res_kind != "none":
+                        return (res_kind, res_val)
+        return ("none", None)
+
+    def _find_class_method_target(
+        self,
+        file_rel: str,
+        cls_name: str,
+        method_name: str,
+        seen: set[tuple[str, str]] | None = None,
+    ) -> tuple[str, str, dict[str, Any]] | None:
+        if seen is None:
+            seen = set()
+        if (file_rel, cls_name) in seen:
+            return None
+        seen.add((file_rel, cls_name))
+        finfo = self.all_files.get(file_rel)
+        cls_meta = finfo.get("classes", {}).get(cls_name) if finfo else None
+        if not cls_meta:
+            return None
+        for m in cls_meta.get("methods", []):
+            if m.get("name") == method_name and not m.get("isProperty"):
+                return (file_rel, cls_name, m)
+        for base in cls_meta.get("bases", []):
+            base_parts = tuple(p for p in base.split(".") if p)
+            if not base_parts:
+                continue
+            bt = self._resolve_type_chain_target(file_rel, base_parts, allow_local_lookup=False)
+            if bt and bt[0] == "workspace_cls":
+                hit = self._find_class_method_target(bt[1], bt[2], method_name, seen)
+                if hit:
+                    return hit
+        return None
+
+    def _walk_receiver_fields(
+        self,
+        start_target: tuple[str, Any, str],
+        field_segments: list[str],
+    ) -> tuple[str, Any, str]:
+        cur = start_target
+        for seg in field_segments:
+            if cur[0] == "external_type":
+                return cur
+            if cur[0] == "unresolved_binding":
+                return cur
+            if cur[0] != "workspace_cls":
+                return ("untyped", None, seg)
+            cur_file, cur_cls = cur[1], cur[2]
+            fkind, fval = self._find_class_field_entry(cur_file, cur_cls, seg)
+            if fkind == "method":
+                return ("non_field_method", cur_file, f"{cur_cls}.{seg}")
+            if fkind != "field":
+                return ("unknown_attr", cur_file, f"{cur_cls}.{seg}")
+            owner_file, ftype = fval
+            if ftype == AMBIGUOUS_TYPE:
+                return ("ambiguous_field", owner_file, f"{cur_cls}.{seg}")
+            if ftype == UNTYPED_FIELD:
+                return ("untyped", owner_file, f"{cur_cls}.{seg}")
+            nxt = self._resolve_type_chain_target(owner_file, ftype, allow_local_lookup=False)
+            if not nxt:
+                return ("untyped", owner_file, f"{cur_cls}.{seg}")
+            cur = nxt
+        return cur
+
+    def _emit_resolved_receiver_method_call(
+        self,
+        node: ast.Call,
+        walked: tuple[str, Any, str],
+        chain: list[str],
+        scope_id: str,
+        line: int,
+    ) -> None:
+        full_name = ".".join(chain)
+        method_name = chain[-1]
+        kind, payload, label_hint = walked
+
+        if kind == "external_type":
+            if isinstance(payload, dict) and payload.get("id") and payload.get("status"):
+                if payload["id"] in self._binding_by_id:
+                    self._add_internal(
+                        payload["id"],
+                        scope_id,
+                        "call",
+                        f"{label_hint}.{method_name}()",
+                        payload["status"],
+                        line,
+                        f"Calls external/stdlib method '{method_name}()' on {label_hint}",
+                    )
+            return
+
+        if kind == "unresolved_binding":
+            b = payload
+            self._add_unknown_call(
+                node,
+                "unresolved",
+                f"{label_hint}.{method_name}",
+                f"Method call on '{label_hint}' from unresolved module '{b.get('module', '')}'.",
+                binding_id=b.get("id") if isinstance(b, dict) else None,
+            )
+            return
+
+        if kind == "workspace_cls":
+            t_file, t_cls = payload, label_hint
+            t_info = self.all_files.get(t_file)
+            cls_meta = t_info.get("classes", {}).get(t_cls) if t_info else None
+            cinfo = self._get_class_field_info(t_file, t_cls)
+            if method_name in cinfo["propertyNames"]:
+                self._add_unknown_call(
+                    node,
+                    "unresolved",
+                    f"{full_name}()",
+                    f"'{method_name}' on '{t_cls}' is a @property, not a callable method.",
+                )
+                return
+            mhit = self._find_class_method_target(t_file, t_cls, method_name)
+            if mhit:
+                m_file, m_cls, _ = mhit
+                if m_file == self.rel:
+                    m_cls_id = self.file_info.get("classes", {}).get(m_cls, {}).get("id")
+                    if m_cls_id and m_cls_id != scope_id:
+                        self._add_internal(
+                            scope_id,
+                            m_cls_id,
+                            "call",
+                            f"{m_cls}.{method_name}()",
+                            "resolved",
+                            line,
+                            f"Method call '{full_name}()' resolved to {m_cls}.{method_name}()",
+                        )
+                    return
+                root_b = None
+                lk, lv = self._lookup_name(chain[0])
+                if lk == "binding" and isinstance(lv, dict) and lv.get("targetFile") == m_file:
+                    root_b = lv
+                if root_b:
+                    self._add_internal(
+                        root_b["id"],
+                        scope_id,
+                        "call",
+                        f"{m_cls}.{method_name}()",
+                        root_b["status"],
+                        line,
+                        f"Method call '{full_name}()' resolved to {m_cls}.{method_name}()",
+                    )
+                self.cross_file_calls.append({
+                    "targetFile": m_file,
+                    "symbol": f"{m_cls}.{method_name}",
+                    "kind": "call",
+                    "label": f"calls {m_cls}.{method_name}()",
+                    "line": line,
+                })
+                return
+            # Method not found on resolved workspace class
+            if method_name not in COMMON_BUILTIN_METHODS:
+                detail = f"Method '{method_name}()' was not found on '{t_cls}'."
+                self.unresolved_refs.append({
+                    "fromId": scope_id,
+                    "label": f"unresolved: {full_name}()",
+                    "line": line,
+                    "detail": detail,
+                })
+                self._add_unknown_call(node, "unresolved", f"{full_name}()", detail)
+            return
+
+        # untyped / ambiguous_field / unknown_attr / non_field_method
+        if method_name in COMMON_BUILTIN_METHODS:
+            return
+        recv_label = ".".join(chain[:-1])
+        if kind == "non_field_method":
+            detail = f"'{label_hint}' is a method, not an object field; '.{method_name}()' is unresolved."
+        elif kind == "ambiguous_field":
+            detail = f"Field '{recv_label}' has ambiguous assignments across methods/branches; '.{method_name}()' not guessed."
+        else:
+            detail = f"Receiver '{recv_label}' has no statically resolved class type; target of '.{method_name}()' is unresolved."
+        self.unresolved_refs.append({
+            "fromId": scope_id,
+            "label": f"unresolved: {full_name}()",
+            "line": line,
+            "detail": detail,
+        })
+        self._add_unknown_call(node, "unresolved", f"{full_name}()", detail)
+
+    def _canonical_type_token(self, resolved: tuple[str, Any, str] | None) -> tuple[str, ...] | None:
+        if not resolved:
+            return None
+        rkind, rpay, rlbl = resolved
+        if rkind == "workspace_cls":
+            return ("ws", str(rpay), str(rlbl))
+        if rkind == "external_type" and isinstance(rpay, dict):
+            bid = str(rpay.get("id") or "")
+            if bid:
+                self._binding_by_id[bid] = rpay
+            return ("ext", bid, str(rlbl))
+        if rkind == "unresolved_binding" and isinstance(rpay, dict):
+            bid = str(rpay.get("id") or "")
+            if bid:
+                self._binding_by_id[bid] = rpay
+            return ("unres", bid, str(rlbl))
+        return None
+
+    def _resolve_type_token(self, token: tuple[str, ...] | str | None) -> tuple[str, Any, str] | None:
+        if not token or token in (AMBIGUOUS_TYPE, UNTYPED_FIELD):
+            return None
+        if isinstance(token, tuple) and len(token) == 3 and token[0] in ("ws", "ext", "unres"):
+            tag, a, b = token
+            if tag == "ws":
+                return ("workspace_cls", a, b)
+            if tag == "ext":
+                return ("external_type", self._binding_by_id.get(a, {"id": a, "status": "external"}), b)
+            if tag == "unres":
+                return ("unresolved_binding", self._binding_by_id.get(a, {"id": a, "status": "unresolved"}), b)
+        return self._resolve_type_chain_target(self.rel, token, allow_local_lookup=True)
+
+    def _infer_expr_type_token(self, expr: ast.AST | None) -> tuple[str, ...] | None:
+        if expr is None or _is_foreign_loader_expr(expr):
+            return None
+        is_awaited = isinstance(expr, ast.Await)
+        inner = expr.value if is_awaited else expr
+
+        if isinstance(inner, ast.Call):
+            ch = _helper_attr_chain(inner.func)
+            if not ch:
+                return None
+            if len(ch) == 1:
+                lk, lv = self._lookup_name(ch[0])
+                if lk == "local_fn":
+                    ret_ch = self.fn_return_chains.get(ch[0])
+                    if ret_ch:
+                        return self._canonical_type_token(
+                            self._resolve_type_chain_target(self.rel, ret_ch, allow_local_lookup=True)
+                        )
+                    return None
+                if lk == "local_cls" and not is_awaited:
+                    return ("ws", self.rel, ch[0])
+                if lk == "binding" and isinstance(lv, dict):
+                    if lv.get("status") == "external" and not is_awaited:
+                        return self._canonical_type_token(("external_type", lv, ch[0]))
+                    if lv.get("status") == "resolved" and lv.get("targetFile"):
+                        tf = lv["targetFile"]
+                        sym = lv.get("symbol") or ch[0]
+                        tinfo = self.all_files.get(tf)
+                        if tinfo and sym in tinfo.get("classes", {}) and not is_awaited:
+                            return ("ws", tf, sym)
+                        ret_ch = self._get_file_fn_return_chains(tf).get(sym)
+                        if ret_ch:
+                            return self._canonical_type_token(
+                                self._resolve_type_chain_target(tf, ret_ch, allow_local_lookup=False)
+                            )
+                return None
+
+            # len(ch) >= 2
+            if ch[0] in ("self", "cls"):
+                owner_cls = self._find_enclosing_class_name()
+                if not owner_cls:
+                    return None
+                walked = self._walk_receiver_fields(("workspace_cls", self.rel, owner_cls), list(ch[1:-1]))
+                if walked[0] == "workspace_cls":
+                    t_file, t_cls = walked[1], walked[2]
+                    ret_ch = self._get_file_fn_return_chains(t_file).get(f"{t_cls}.{ch[-1]}")
+                    if ret_ch:
+                        return self._canonical_type_token(
+                            self._resolve_type_chain_target(t_file, ret_ch, allow_local_lookup=False)
+                        )
+                return None
+
+            lk, lv = self._lookup_name(ch[0])
+            if lk == "binding" and isinstance(lv, dict) and lv.get("status") == "resolved" and lv.get("targetFile"):
+                tf, attr_name, _ = self._resolve_module_attr_chain(list(ch))
+                if tf and attr_name:
+                    tinfo = self.all_files.get(tf)
+                    if tinfo and attr_name in tinfo.get("classes", {}) and not is_awaited:
+                        return ("ws", tf, attr_name)
+                    ret_ch = self._get_file_fn_return_chains(tf).get(attr_name)
+                    if ret_ch:
+                        return self._canonical_type_token(
+                            self._resolve_type_chain_target(tf, ret_ch, allow_local_lookup=False)
+                        )
+            elif lk == "binding" and isinstance(lv, dict) and lv.get("status") == "external" and not is_awaited:
+                return self._canonical_type_token(("external_type", lv, ".".join(ch)))
+            else:
+                vt = self._lookup_var_type(ch[0])
+                start_t = self._resolve_type_token(vt)
+                if start_t:
+                    walked = self._walk_receiver_fields(start_t, list(ch[1:-1]))
+                    if walked[0] == "workspace_cls":
+                        t_file, t_cls = walked[1], walked[2]
+                        ret_ch = self._get_file_fn_return_chains(t_file).get(f"{t_cls}.{ch[-1]}")
+                        if ret_ch:
+                            return self._canonical_type_token(
+                                self._resolve_type_chain_target(t_file, ret_ch, allow_local_lookup=False)
+                            )
+            return None
+
+        if isinstance(inner, ast.Attribute) and not is_awaited:
+            ch = _helper_attr_chain(inner)
+            if not ch or len(ch) < 2:
+                return None
+            if ch[0] in ("self", "cls"):
+                owner_cls = self._find_enclosing_class_name()
+                if not owner_cls:
+                    return None
+                walked = self._walk_receiver_fields(("workspace_cls", self.rel, owner_cls), list(ch[1:]))
+                return self._canonical_type_token(walked)
+            vt = self._lookup_var_type(ch[0])
+            start_t = self._resolve_type_token(vt)
+            if start_t:
+                walked = self._walk_receiver_fields(start_t, list(ch[1:]))
+                return self._canonical_type_token(walked)
+        return None
 
     def _add_internal(self, source: str, target: str, kind: str, label: str, status: str, line: int, detail: str) -> None:
         key = (source, target, kind, label)
@@ -851,7 +1326,7 @@ class _FileReferenceAnalyzer:
 
         return "unbound", None
 
-    def _lookup_var_type(self, name: str) -> str | None:
+    def _lookup_var_type(self, name: str) -> tuple[str, ...] | str | None:
         for i in range(len(self.scopes) - 1, -1, -1):
             frame = self.scopes[i]
             if frame.kind == "class" and i < len(self.scopes) - 1:
@@ -1540,14 +2015,36 @@ class _FileReferenceAnalyzer:
                             binding_id=attr_b["id"],
                         )
                     return
+
             owner_cls = self._find_enclosing_class_name()
-            if owner_cls and not self._class_has_method(owner_cls, chain[1]):
-                self._add_unknown_call(
-                    node,
-                    "unresolved",
-                    f"{full_name}()",
-                    f"Method '{chain[1]}()' on '{owner_cls}' was not found in static class definitions.",
+            if len(chain) == 2:
+                if owner_cls:
+                    cinfo = self._get_class_field_info(self.rel, owner_cls)
+                    if chain[1] in cinfo["propertyNames"]:
+                        self._add_unknown_call(
+                            node,
+                            "unresolved",
+                            f"{full_name}()",
+                            f"'{chain[1]}' on '{owner_cls}' is a @property, not a callable method.",
+                        )
+                        return
+                    if not self._class_has_method(owner_cls, chain[1]):
+                        self._add_unknown_call(
+                            node,
+                            "unresolved",
+                            f"{full_name}()",
+                            f"Method '{chain[1]}()' on '{owner_cls}' was not found in static class definitions.",
+                        )
+                return
+
+            # len(chain) >= 3: self.field.method() / self.a.b.method()
+            if owner_cls:
+                walked = self._walk_receiver_fields(
+                    ("workspace_cls", self.rel, owner_cls),
+                    chain[1:-1],
                 )
+                self._emit_resolved_receiver_method_call(node, walked, chain, scope_id, line)
+                return
             return
 
         # Foreign handle (e.g. ctypes.CDLL / cffi.FFI().dlopen): calls on it are unresolved foreign calls
@@ -1594,6 +2091,14 @@ class _FileReferenceAnalyzer:
                     f"Receiver '{root_name}' was reassigned after import; target of '.{chain[1]}()' is unresolved.",
                 )
                 return
+
+            # If `from mod import ClassName` and `len(chain) >= 3`, walk class fields (ClassName.field.method())
+            if b.get("symbol") and b.get("status") == "resolved" and b.get("targetFile") and len(chain) >= 3:
+                cls_t = self._resolve_type_chain_target(self.rel, (root_name,), allow_local_lookup=True)
+                if cls_t and cls_t[0] == "workspace_cls":
+                    walked = self._walk_receiver_fields(cls_t, chain[1:-1])
+                    self._emit_resolved_receiver_method_call(node, walked, chain, scope_id, line)
+                    return
 
             target_file, attr_name, _ = self._resolve_module_attr_chain(chain)
             if (
@@ -1655,6 +2160,13 @@ class _FileReferenceAnalyzer:
                 )
         elif lookup_kind == "local_cls":
             cls_info = lookup_val
+            if len(chain) >= 3:
+                walked = self._walk_receiver_fields(
+                    ("workspace_cls", self.rel, cls_info["name"]),
+                    chain[1:-1],
+                )
+                self._emit_resolved_receiver_method_call(node, walked, chain, scope_id, line)
+                return
             if cls_info["id"] != scope_id:
                 self._add_internal(
                     scope_id, cls_info["id"], "call", f"calls {full_name}()", "resolved", line,
@@ -1662,42 +2174,21 @@ class _FileReferenceAnalyzer:
                 )
         else:
             inferred_type = self._lookup_var_type(root_name)
-            if inferred_type:
-                tk, tv = self._lookup_name(inferred_type)
-                if tk == "local_cls" and tv["id"] != scope_id:
-                    self._add_internal(
-                        scope_id, tv["id"], "call", f"{inferred_type}.{chain[1]}()", "resolved", line,
-                        f"Method call on '{root_name}' typed/instantiated as {inferred_type}",
-                    )
-                    return
-                if tk == "binding" and isinstance(tv, dict):
-                    self._add_internal(
-                        tv["id"], scope_id, "call", f"{inferred_type}.{chain[1]}()", tv["status"], line,
-                        f"Method call on '{root_name}' typed as imported {inferred_type}",
-                    )
-                    if tv["status"] == "resolved" and tv.get("targetFile"):
-                        self.cross_file_calls.append({
-                            "targetFile": tv["targetFile"],
-                            "symbol": f"{inferred_type}.{chain[1]}",
-                            "kind": "call",
-                            "label": f"calls {inferred_type}.{chain[1]}()",
-                            "line": line,
-                        })
-                    elif tv["status"] == "unresolved":
-                        self._add_unknown_call(
-                            node,
-                            "unresolved",
-                            f"{inferred_type}.{chain[1]}",
-                            f"Method call on '{inferred_type}' from unresolved module '{tv['module']}'.",
-                        )
+            if inferred_type and inferred_type != AMBIGUOUS_TYPE:
+                start_tgt = self._resolve_type_token(inferred_type)
+                if start_tgt:
+                    walked = self._walk_receiver_fields(start_tgt, chain[1:-1])
+                    self._emit_resolved_receiver_method_call(node, walked, chain, scope_id, line)
                     return
 
             # Ordinary untyped receiver call (e.g. adapter.transform()): keep as ordinary unresolved, NOT red diagnostic
             if chain[-1] not in COMMON_BUILTIN_METHODS and lookup_kind in ("local", "module_var", "unbound", "uncertain_star"):
                 detail = (
                     f"Receiver '{root_name}' has no statically resolved class type; target of '.{chain[1]}()' is unresolved."
+                    if lookup_kind == "local" and len(chain) == 2
+                    else f"Receiver '{'.'.join(chain[:-1])}' has no statically resolved class type; target of '.{chain[-1]}()' is unresolved."
                     if lookup_kind == "local"
-                    else f"Receiver '{root_name}' could not be resolved statically for call '.{chain[1]}()'."
+                    else f"Receiver '{'.'.join(chain[:-1])}' could not be resolved statically for call '.{chain[-1]}()'."
                 )
                 self.unresolved_refs.append({
                     "fromId": scope_id,
@@ -1983,16 +2474,17 @@ class _FileReferenceAnalyzer:
                     origin_id = f"nested:{self.rel}:{origin_name}@{stmt.lineno}"
 
                 fn_locals = _collect_function_locals(stmt)
-                var_types: dict[str, str] = {}
+                var_types: dict[str, tuple[str, ...] | str] = {}
                 for arg in stmt.args.posonlyargs + stmt.args.args + stmt.args.kwonlyargs:
-                    if isinstance(arg.annotation, ast.Name):
-                        var_types[arg.arg] = arg.annotation.id
-                for sub in ast.walk(stmt):
-                    if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
-                        if _is_foreign_loader_expr(sub.value):
-                            pass
-                        elif isinstance(sub.value, ast.Call) and isinstance(sub.value.func, ast.Name):
-                            var_types[sub.targets[0].id] = sub.value.func.id
+                    if arg.arg in ("self", "cls"):
+                        continue
+                    tc = extract_type_chain(arg.annotation)
+                    if tc:
+                        tok = self._canonical_type_token(
+                            self._resolve_type_chain_target(self.rel, tc, allow_local_lookup=False)
+                        )
+                        if tok:
+                            var_types[arg.arg] = tok
 
                 fn_frame = _ScopeFrame(
                     kind="function",
@@ -2020,36 +2512,71 @@ class _FileReferenceAnalyzer:
             if isinstance(stmt, ast.If):
                 self._handle_expr(stmt.test, in_try_name_attr, in_type_checking)
                 tc = in_type_checking or _is_type_checking_guard(stmt.test)
+                base_vt = dict(cur.var_types)
+                branch_vts: list[dict[str, tuple[str, ...] | str]] = []
+                cur.var_types = dict(base_vt)
                 self._visit_stmts(stmt.body, in_optional_import=in_optional_import, in_type_checking=tc, in_try_name_attr=in_try_name_attr)
-                self._visit_stmts(stmt.orelse, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
+                branch_vts.append(dict(cur.var_types))
+                if stmt.orelse:
+                    cur.var_types = dict(base_vt)
+                    self._visit_stmts(stmt.orelse, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
+                    branch_vts.append(dict(cur.var_types))
+                cur.var_types = merge_var_type_maps(base_vt, branch_vts)
                 continue
 
             if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
                 catches_imp = any(_handler_catches(h, {"ImportError", "ModuleNotFoundError"}) for h in stmt.handlers)
                 catches_name = any(_handler_catches(h, {"NameError", "AttributeError"}) for h in stmt.handlers)
+                base_vt = dict(cur.var_types)
+                branch_vts = []
+                cur.var_types = dict(base_vt)
                 self._visit_stmts(
                     stmt.body,
                     in_optional_import=in_optional_import or catches_imp,
                     in_type_checking=in_type_checking,
                     in_try_name_attr=in_try_name_attr or catches_name,
                 )
+                branch_vts.append(dict(cur.var_types))
                 for h in stmt.handlers:
                     self._handle_expr(h.type, in_try_name_attr, in_type_checking)
+                    cur.var_types = dict(base_vt)
                     self._visit_stmts(h.body, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
-                self._visit_stmts(stmt.orelse, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
-                self._visit_stmts(stmt.finalbody, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
+                    branch_vts.append(dict(cur.var_types))
+                if stmt.orelse:
+                    cur.var_types = dict(base_vt)
+                    self._visit_stmts(stmt.orelse, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
+                    branch_vts.append(dict(cur.var_types))
+                cur.var_types = merge_var_type_maps(base_vt, branch_vts)
+                if stmt.finalbody:
+                    self._visit_stmts(stmt.finalbody, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
                 continue
 
             if isinstance(stmt, (ast.For, ast.AsyncFor)):
                 self._handle_expr(stmt.iter, in_try_name_attr, in_type_checking)
+                base_vt = dict(cur.var_types)
+                branch_vts = []
+                cur.var_types = dict(base_vt)
                 self._visit_stmts(stmt.body, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
-                self._visit_stmts(stmt.orelse, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
+                branch_vts.append(dict(cur.var_types))
+                if stmt.orelse:
+                    cur.var_types = dict(base_vt)
+                    self._visit_stmts(stmt.orelse, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
+                    branch_vts.append(dict(cur.var_types))
+                cur.var_types = merge_var_type_maps(base_vt, branch_vts)
                 continue
 
             if isinstance(stmt, ast.While):
                 self._handle_expr(stmt.test, in_try_name_attr, in_type_checking)
+                base_vt = dict(cur.var_types)
+                branch_vts = []
+                cur.var_types = dict(base_vt)
                 self._visit_stmts(stmt.body, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
-                self._visit_stmts(stmt.orelse, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
+                branch_vts.append(dict(cur.var_types))
+                if stmt.orelse:
+                    cur.var_types = dict(base_vt)
+                    self._visit_stmts(stmt.orelse, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
+                    branch_vts.append(dict(cur.var_types))
+                cur.var_types = merge_var_type_maps(base_vt, branch_vts)
                 continue
 
             if isinstance(stmt, (ast.With, ast.AsyncWith)):
@@ -2060,18 +2587,24 @@ class _FileReferenceAnalyzer:
 
             if hasattr(ast, "Match") and isinstance(stmt, ast.Match):
                 self._handle_expr(stmt.subject, in_try_name_attr, in_type_checking)
+                base_vt = dict(cur.var_types)
+                branch_vts = []
                 for case in stmt.cases:
                     self._handle_expr(case.guard, in_try_name_attr, in_type_checking)
+                    cur.var_types = dict(base_vt)
                     self._visit_stmts(case.body, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
+                    branch_vts.append(dict(cur.var_types))
+                cur.var_types = merge_var_type_maps(base_vt, branch_vts)
                 continue
 
             if isinstance(stmt, ast.Assign):
                 self._handle_expr(stmt.value, in_try_name_attr, in_type_checking)
+                inferred_tok = self._infer_expr_type_token(stmt.value) if len(stmt.targets) == 1 else None
                 for t in stmt.targets:
                     if isinstance(t, ast.Name):
                         if _is_foreign_loader_expr(stmt.value):
                             cur.foreign_handles.add(t.id)
-                            cur.var_types.pop(t.id, None)
+                            cur.var_types[t.id] = AMBIGUOUS_TYPE
                             cur.bindings.pop(t.id, None)
                         elif isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name):
                             callee_id = stmt.value.func.id
@@ -2079,12 +2612,21 @@ class _FileReferenceAnalyzer:
                             if lk == "local_fn" and callee_id in self.fn_return_bindings:
                                 cur.bindings[t.id] = self.fn_return_bindings[callee_id]
                                 cur.local_names.add(t.id)
+                                cur.var_types[t.id] = AMBIGUOUS_TYPE
                             else:
                                 cur.bindings.pop(t.id, None)
-                                if cur.kind != "module":
-                                    cur.var_types[t.id] = callee_id
+                                prev = cur.var_types.get(t.id)
+                                if inferred_tok and (prev is None or prev == inferred_tok):
+                                    cur.var_types[t.id] = inferred_tok
+                                else:
+                                    cur.var_types[t.id] = AMBIGUOUS_TYPE
                         else:
                             cur.bindings.pop(t.id, None)
+                            prev = cur.var_types.get(t.id)
+                            if inferred_tok and (prev is None or prev == inferred_tok):
+                                cur.var_types[t.id] = inferred_tok
+                            else:
+                                cur.var_types[t.id] = AMBIGUOUS_TYPE
                     else:
                         self._handle_expr(t, in_try_name_attr, in_type_checking)
                 continue
@@ -2096,7 +2638,21 @@ class _FileReferenceAnalyzer:
                     cur.bindings.pop(stmt.target.id, None)
                     if _is_foreign_loader_expr(stmt.value):
                         cur.foreign_handles.add(stmt.target.id)
-                        cur.var_types.pop(stmt.target.id, None)
+                        cur.var_types[stmt.target.id] = AMBIGUOUS_TYPE
+                    else:
+                        tc = extract_type_chain(stmt.annotation)
+                        ann_tok = (
+                            self._canonical_type_token(
+                                self._resolve_type_chain_target(self.rel, tc, allow_local_lookup=True)
+                            )
+                            if tc
+                            else None
+                        )
+                        prev = cur.var_types.get(stmt.target.id)
+                        if ann_tok and (prev is None or prev == ann_tok):
+                            cur.var_types[stmt.target.id] = ann_tok
+                        else:
+                            cur.var_types[stmt.target.id] = AMBIGUOUS_TYPE
                 continue
 
             for child in ast.iter_child_nodes(stmt):

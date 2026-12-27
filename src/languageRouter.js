@@ -484,6 +484,7 @@ module.exports = {
   CSS_EXTS,
   CANONICAL_LANGUAGES,
   IGNORED_DIRS,
+  isIgnoredDirName,
   detectFileLanguage,
   discoverWorkspaceFiles,
   isSafeWorkspaceRegularFile,

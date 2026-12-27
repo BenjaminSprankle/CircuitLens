@@ -121,6 +121,23 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
   const topLevelCalls = [];
   const topLevelVars = new Map();
   const pendingOverloads = new Map();
+  const webNavRefs = [];
+  const servedMounts = [];
+  const handledStaticMountExprs = new WeakSet();
+  const integrationRefs = {
+    routes: [],
+    routerMounts: [],
+    serverListens: [],
+    httpRequests: [],
+    subprocesses: [],
+    nativeLoads: [],
+  };
+  const routerMountPrefixes = new Map();
+  const ambiguousRouterMountVars = new Set();
+  const createServerTargets = new Map();
+  const fileDirPosix = path.posix.dirname(String(fileRel || "").replace(/\\/g, "/")) === "."
+    ? ""
+    : path.posix.dirname(String(fileRel || "").replace(/\\/g, "/"));
   let defsTruncated = false;
   let astNodesCapped = false;
   let nodeVisits = 0;
@@ -337,6 +354,187 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
     return Boolean(first && /^[A-Z]/.test(first));
   }
 
+  function extractStaticString(node) {
+    const u = unwrapExpr(node);
+    if (!u) return null;
+    if (ts.isStringLiteralLike(u) || ts.isNoSubstitutionTemplateLiteral(u)) {
+      return u.text;
+    }
+    return null;
+  }
+
+  function addWebNavRef(kind, rawTarget, line, column, ownerDef, exprText) {
+    if (webNavRefs.length >= 200) return;
+    if (typeof rawTarget !== "string") return;
+    const trimmed = rawTarget.trim();
+    if (!trimmed) return;
+    webNavRefs.push({
+      kind,
+      rawTarget: trimmed,
+      line,
+      column: column || 1,
+      ownerDefId: ownerDef ? ownerDef.id : null,
+      ownerQualname: ownerDef ? ownerDef.qualname : "__module__",
+      expr: clipText(exprText || trimmed, 80),
+    });
+  }
+
+  function addServedMount(fsDir, urlPrefix, line, column, source, appVar = null) {
+    if (servedMounts.length >= 64) return;
+    if (fsDir === null || fsDir === undefined) return;
+    const cleanPrefix = typeof urlPrefix === "string" && urlPrefix.trim() ? urlPrefix.trim() : "/";
+    servedMounts.push({ fsDir, urlPrefix: cleanPrefix, line, column: column || 1, source, ...(appVar ? { appVar } : {}) });
+  }
+
+  function extractStaticInt(node) {
+    const u = unwrapExpr(node);
+    if (u && ts.isNumericLiteral(u)) {
+      const n = Number(u.text);
+      return Number.isInteger(n) ? n : null;
+    }
+    return null;
+  }
+
+  function joinRoutePrefix(prefix, subRoute) {
+    const p = String(prefix || "").trim().replace(/\/+$/, "");
+    let r = String(subRoute || "").trim();
+    if (!r.startsWith("/")) r = `/${r}`;
+    if (!p || p === "/") return r;
+    return r === "/" ? p : `${p}${r}`;
+  }
+
+  function hasHandlerSseEvidence(fnNode) {
+    if (!fnNode) return false;
+    let found = false;
+    const visit = (n) => {
+      if (found || !n) return;
+      if (ts.isStringLiteralLike(n) && n.text.toLowerCase().includes("text/event-stream")) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(fnNode);
+    return found;
+  }
+
+  function isFromModuleBinding(binding, modNames) {
+    if (!binding || binding.kind !== "import") return false;
+    return modNames.includes(String(binding.rawSpec || ""));
+  }
+
+  function extractStaticDirMountArg(expr, scope) {
+    const u = unwrapExpr(expr);
+    if (!u) return null;
+    const lit = extractStaticString(u);
+    if (lit !== null) {
+      const clean = lit.replace(/\\/g, "/").trim();
+      if (!clean || clean.startsWith("/") || /^[a-zA-Z]:/.test(clean) || clean.includes("\0")) return null;
+      const joined = fileDirPosix ? path.posix.normalize(path.posix.join(fileDirPosix, clean)) : path.posix.normalize(clean);
+      if (joined === ".." || joined.startsWith("../")) return null;
+      return joined === "." ? "" : joined.replace(/\/+$/, "");
+    }
+    if (ts.isCallExpression(u)) {
+      const chain = extractMemberChain(u.expression);
+      const last = chain.parts[chain.parts.length - 1];
+      if (!chain.chainedFromCall && (last === "join" || last === "resolve") && (u.arguments || []).length >= 1) {
+        if (chain.parts.length === 2) {
+          const b = resolveInScope(scope, chain.parts[0]);
+          if (b && b.kind === "import" && b.rawSpec !== "path" && b.rawSpec !== "node:path") return null;
+        }
+        const arg0 = unwrapExpr(u.arguments[0]);
+        const isDirname = ts.isIdentifier(arg0) && arg0.text === "__dirname" && !resolveInScope(scope, "__dirname");
+        let baseSub = null;
+        let startIdx = 1;
+        if (isDirname) {
+          baseSub = fileDirPosix;
+        } else if (
+          ts.isCallExpression(arg0) &&
+          extractMemberChain(arg0.expression).parts.slice(-1)[0] === "dirname" &&
+          arg0.arguments?.length === 1
+        ) {
+          const innerStr = extractStaticDirMountArg(arg0.arguments[0], scope);
+          if (innerStr !== null) baseSub = innerStr;
+        }
+        if (baseSub !== null) {
+          const parts = baseSub ? [baseSub] : [];
+          for (let i = startIdx; i < u.arguments.length; i += 1) {
+            const s = extractStaticString(u.arguments[i]);
+            if (s === null || s.includes("\0") || /^[a-zA-Z]:/.test(s)) return null;
+            const cleanSeg = s.replace(/\\/g, "/");
+            if (cleanSeg.startsWith("/")) return null;
+            parts.push(cleanSeg);
+          }
+          const joined = path.posix.normalize(parts.join("/") || ".");
+          if (joined === ".." || joined.startsWith("../")) return null;
+          return joined === "." ? "" : joined.replace(/\/+$/, "");
+        }
+      }
+      if (!chain.chainedFromCall && chain.parts.length === 1 && chain.parts[0] === "fileURLToPath" && u.arguments?.length === 1) {
+        return extractStaticDirMountArg(u.arguments[0], scope);
+      }
+    }
+    if (ts.isNewExpression(u) && ts.isIdentifier(u.expression) && u.expression.text === "URL" && (u.arguments || []).length === 2) {
+      const relArg = extractStaticString(u.arguments[0]);
+      const baseArg = unwrapExpr(u.arguments[1]);
+      const baseChain = extractMemberChain(baseArg);
+      const isImportMetaUrl =
+        ts.isPropertyAccessExpression(baseArg) &&
+        baseArg.name.text === "url" &&
+        ts.isMetaProperty(baseArg.expression);
+      if (relArg !== null && (isImportMetaUrl || baseChain.parts.join(".") === "import.meta.url")) {
+        const clean = relArg.replace(/\\/g, "/").trim();
+        if (!clean || clean.startsWith("/") || /^[a-zA-Z]:/.test(clean) || clean.includes("\0")) return null;
+        const joined = fileDirPosix ? path.posix.normalize(path.posix.join(fileDirPosix, clean)) : path.posix.normalize(clean);
+        if (joined === ".." || joined.startsWith("../")) return null;
+        return joined === "." ? "" : joined.replace(/\/+$/, "");
+      }
+    }
+    return null;
+  }
+
+  function extractExpressStaticCall(expr, scope) {
+    const u = unwrapExpr(expr);
+    if (!u || !ts.isCallExpression(u) || (u.arguments || []).length === 0) return null;
+    const ch = extractMemberChain(u.expression);
+    if (ch.chainedFromCall || ch.parts.length === 0) return null;
+    const full = ch.parts.join(".");
+    const b0 = resolveInScope(scope, ch.parts[0]);
+    const isExpressStatic =
+      full === "express.static" ||
+      (b0 && b0.kind === "import" && (b0.rawSpec === "express" || b0.rawSpec === "serve-static") &&
+        (ch.parts.length === 1 || ch.parts[ch.parts.length - 1] === "static"));
+    if (!isExpressStatic) return null;
+    const fsDir = extractStaticDirMountArg(u.arguments[0], scope);
+    if (fsDir === null) return null;
+    return { callNode: u, fsDir };
+  }
+
+  function tryRecordNavAssignment(binExpr, scope) {
+    if (!binExpr || !ts.isBinaryExpression(binExpr) || binExpr.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
+    const lhsChain = extractMemberChain(binExpr.left);
+    if (lhsChain.chainedFromCall || lhsChain.parts.length === 0) return false;
+    const full = lhsChain.parts.join(".");
+    const rootName = lhsChain.parts[0];
+    if (resolveInScope(scope, rootName)) return false;
+    if (
+      full === "location" ||
+      full === "location.href" ||
+      full === "window.location" ||
+      full === "window.location.href" ||
+      full === "document.location" ||
+      full === "document.location.href"
+    ) {
+      const target = extractStaticString(binExpr.right);
+      if (target !== null) {
+        const p = posOf(binExpr);
+        addWebNavRef("location_assign", target, p.line, p.column, scope.ownerDef, nodeText(binExpr));
+      }
+      return true;
+    }
+    return false;
+  }
+
   function scanExpression(expr, scope, stepSink, nestedDepth, viaCallLabel = null) {
     if (!expr || astNodesCapped || !tickVisit()) return;
     if (ts.isTypeNode && ts.isTypeNode(expr)) return;
@@ -462,6 +660,24 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
       const arg0 = expr.arguments[0];
       if (expr.arguments.length === 1 && arg0 && ts.isStringLiteralLike(arg0)) {
         recordImportStatement(arg0.text, "cjs", [], p.line, p.column, false);
+        if (arg0.text.endsWith(".node") && integrationRefs.nativeLoads.length < 64) {
+          const clean = arg0.text.replace(/\\/g, "/");
+          const joined = clean.startsWith("./") || clean.startsWith("../")
+            ? path.posix.normalize(fileDirPosix ? path.posix.join(fileDirPosix, clean) : clean)
+            : clean;
+          if (!joined.startsWith("..")) {
+            integrationRefs.nativeLoads.push({
+              kind: "napi",
+              rawTarget: joined,
+              libName: path.posix.basename(joined),
+              symbols: [],
+              line: p.line,
+              col: p.column,
+              ownerId: scope.ownerDef ? scope.ownerDef.id : `entry:${fileRel}:__module__`,
+              ownerName: scope.ownerDef ? scope.ownerDef.qualname : "__module__",
+            });
+          }
+        }
       } else {
         const impId = recordImportStatement(arg0 ? nodeText(arg0, 48) : "<dynamic>", "dynamic_expr", [], p.line, p.column, false);
         stepSink.push({
@@ -509,6 +725,29 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
             resolvedBinding: resolveInScope(scope, parts[0]),
             classContext: scope.classDef ? scope.classDef.name : null,
           });
+        }
+        // Phase 3: new EventSource(url)
+        if (
+          parts.length === 1 &&
+          parts[0] === "EventSource" &&
+          !resolveInScope(scope, "EventSource") &&
+          (expr.arguments || []).length >= 1 &&
+          integrationRefs.httpRequests.length < 128
+        ) {
+          const urlStr = extractStaticString(expr.arguments[0]);
+          if (urlStr && urlStr.trim()) {
+            integrationRefs.httpRequests.push({
+              kind: "sse",
+              method: "GET",
+              rawUrl: urlStr.trim(),
+              line: p.line,
+              col: p.column,
+              ownerId: scope.ownerDef ? scope.ownerDef.id : `entry:${fileRel}:__module__`,
+              ownerName: scope.ownerDef ? scope.ownerDef.qualname : "__module__",
+              sse: true,
+              framework: "EventSource",
+            });
+          }
         }
       } else {
         scanExpression(expr.expression, scope, stepSink, nestedDepth);
@@ -569,6 +808,325 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
           let inner = callee;
           while (inner && ts.isPropertyAccessExpression(inner)) inner = unwrapExpr(inner.expression);
           if (inner) scanExpression(inner, scope, stepSink, nestedDepth);
+          // Handle chained http.createServer(app).listen(port)
+          if (parts.length === 1 && lastName === "listen" && inner && ts.isCallExpression(inner) && (expr.arguments || []).length >= 1 && integrationRefs.serverListens.length < 16) {
+            const innerCh = extractMemberChain(inner.expression).parts;
+            if ((innerCh.join(".") === "http.createServer" || innerCh.join(".") === "https.createServer" || innerCh.join(".") === "createServer") && (inner.arguments || []).length >= 1) {
+              const appArg = unwrapExpr(inner.arguments[0]);
+              if (appArg && ts.isIdentifier(appArg)) {
+                let portNum = extractStaticInt(expr.arguments[0]);
+                if (portNum === null && ts.isObjectLiteralExpression(unwrapExpr(expr.arguments[0]))) {
+                  for (const prop of unwrapExpr(expr.arguments[0]).properties || []) {
+                    if (ts.isPropertyAssignment(prop) && prop.name?.text === "port") portNum = extractStaticInt(prop.initializer);
+                  }
+                }
+                if (portNum && portNum >= 1 && portNum <= 65535) {
+                  integrationRefs.serverListens.push({ port: portNum, host: "localhost", line: p.line, appVar: appArg.text, framework: "node.listen" });
+                }
+              }
+            }
+          }
+        }
+
+        // Static navigation & served mount extraction (Phase 2)
+        if (!chain.chainedFromCall && parts.length > 0) {
+          const rootBindingForNav = resolveInScope(scope, rootName);
+          if (!rootBindingForNav) {
+            if (
+              (fullTarget === "location.assign" ||
+                fullTarget === "location.replace" ||
+                fullTarget === "window.location.assign" ||
+                fullTarget === "window.location.replace" ||
+                fullTarget === "document.location.assign" ||
+                fullTarget === "document.location.replace" ||
+                fullTarget === "window.open" ||
+                fullTarget === "globalThis.open") &&
+              (expr.arguments || []).length >= 1
+            ) {
+              const targetStr = extractStaticString(expr.arguments[0]);
+              if (targetStr !== null) {
+                addWebNavRef(
+                  lastName === "open" ? "window_open" : "location_assign",
+                  targetStr,
+                  p.line,
+                  p.column,
+                  scope.ownerDef,
+                  nodeText(expr)
+                );
+              }
+            } else if (
+              (fullTarget === "history.pushState" ||
+                fullTarget === "history.replaceState" ||
+                fullTarget === "window.history.pushState" ||
+                fullTarget === "window.history.replaceState") &&
+              (expr.arguments || []).length >= 3
+            ) {
+              const targetStr = extractStaticString(expr.arguments[2]);
+              if (targetStr !== null) {
+                addWebNavRef("history_state", targetStr, p.line, p.column, scope.ownerDef, nodeText(expr));
+              }
+            }
+          }
+
+          if (
+            (fullTarget === "http.createServer" || fullTarget === "https.createServer" || fullTarget === "createServer") &&
+            (expr.arguments || []).length >= 1 &&
+            expr.parent &&
+            ts.isVariableDeclaration(expr.parent) &&
+            ts.isIdentifier(expr.parent.name)
+          ) {
+            const appArg = unwrapExpr(expr.arguments[0]);
+            if (appArg && ts.isIdentifier(appArg)) {
+              createServerTargets.set(expr.parent.name.text, appArg.text);
+            }
+          }
+
+          if (lastName === "use" && (expr.arguments || []).length >= 1) {
+            const firstArg = expr.arguments[0];
+            const prefixStr = extractStaticString(firstArg);
+            const mountPrefix = prefixStr !== null && prefixStr.startsWith("/") ? prefixStr : "";
+            const argStart = prefixStr !== null && prefixStr.startsWith("/") ? 1 : 0;
+            for (let ai = argStart; ai < (expr.arguments || []).length; ai += 1) {
+              const argN = unwrapExpr(expr.arguments[ai]);
+              if (argN && ts.isIdentifier(argN)) {
+                const rb = resolveInScope(scope, argN.text);
+                if (integrationRefs.routerMounts.length < 64) {
+                  integrationRefs.routerMounts.push({
+                    appVar: rootName,
+                    routerVar: argN.text,
+                    prefix: mountPrefix,
+                    line: p.line,
+                    ...(rb && rb.kind === "import" ? { rawSpec: rb.rawSpec, importSymbol: rb.importedName || "default", importLine: rb.line } : {}),
+                  });
+                }
+                if (routerMountPrefixes.has(argN.text) && routerMountPrefixes.get(argN.text) !== mountPrefix) {
+                  ambiguousRouterMountVars.add(argN.text);
+                } else if (!ambiguousRouterMountVars.has(argN.text)) {
+                  routerMountPrefixes.set(argN.text, mountPrefix);
+                }
+              }
+              const stCall = extractExpressStaticCall(expr.arguments[ai], scope);
+              if (stCall) {
+                handledStaticMountExprs.add(stCall.callNode);
+                addServedMount(stCall.fsDir, mountPrefix || "/", p.line, p.column, "express.static", rootName);
+              }
+            }
+          } else if (lastName === "register" && (expr.arguments || []).length >= 2) {
+            const optObj = unwrapExpr(expr.arguments[1]);
+            if (optObj && ts.isObjectLiteralExpression(optObj)) {
+              let fsDir = null;
+              let urlPrefix = "/";
+              for (const prop of optObj.properties || []) {
+                if (ts.isPropertyAssignment(prop) && prop.name) {
+                  const key = ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name) ? prop.name.text : "";
+                  if (key === "root") fsDir = extractStaticDirMountArg(prop.initializer, scope);
+                  else if (key === "prefix") {
+                    const pfx = extractStaticString(prop.initializer);
+                    if (pfx !== null) urlPrefix = pfx;
+                  }
+                }
+              }
+              if (fsDir !== null) {
+                addServedMount(fsDir, urlPrefix, p.line, p.column, "fastify.static");
+              }
+            }
+          } else if (!handledStaticMountExprs.has(expr)) {
+            const stCall = extractExpressStaticCall(expr, scope);
+            if (stCall) {
+              addServedMount(stCall.fsDir, "/", p.line, p.column, "express.static");
+            }
+          }
+
+          // Phase 3: Express/Fastify routes, listen(), fetch/axios HTTP, child_process subprocess, native addon/FFI
+          const args = expr.arguments || [];
+          const httpMethodsSet = new Set(["get", "post", "put", "delete", "patch", "head", "options"]);
+          if (parts.length === 2 && httpMethodsSet.has(lastName.toLowerCase()) && args.length >= 2) {
+            const b0 = resolveInScope(scope, rootName);
+            const routeStr = extractStaticString(args[0]);
+            const lastArg = unwrapExpr(args[args.length - 1]);
+            const looksLikeHandler = lastArg && (ts.isArrowFunction(lastArg) || ts.isFunctionExpression(lastArg) || ts.isIdentifier(lastArg));
+            const looksLikeAxios = isFromModuleBinding(b0, ["axios"]);
+            if (routeStr && routeStr.startsWith("/") && looksLikeHandler && !looksLikeAxios && integrationRefs.routes.length < 128) {
+              const mountedPfx = ambiguousRouterMountVars.has(rootName) ? "" : routerMountPrefixes.get(rootName) || "";
+              const fullRoute = joinRoutePrefix(mountedPfx, routeStr);
+              integrationRefs.routes.push({
+                method: lastName.toUpperCase(),
+                path: fullRoute,
+                line: p.line,
+                col: p.column,
+                ownerId: scope.ownerDef ? scope.ownerDef.id : `entry:${fileRel}:__module__`,
+                ownerName: scope.ownerDef ? scope.ownerDef.qualname : "__module__",
+                sse: hasHandlerSseEvidence(lastArg),
+                appVar: rootName,
+                framework: "express/fastify",
+              });
+            }
+          }
+          if (parts.length === 2 && lastName === "listen" && args.length >= 1 && integrationRefs.serverListens.length < 16) {
+            let portNum = extractStaticInt(args[0]);
+            if (portNum === null) {
+              const objArg = unwrapExpr(args[0]);
+              if (objArg && ts.isObjectLiteralExpression(objArg)) {
+                for (const prop of objArg.properties || []) {
+                  if (ts.isPropertyAssignment(prop) && prop.name && (prop.name.text === "port")) {
+                    portNum = extractStaticInt(prop.initializer);
+                  }
+                }
+              }
+            }
+            if (portNum && portNum >= 1 && portNum <= 65535) {
+              const resolvedAppVar = createServerTargets.get(rootName) || rootName;
+              integrationRefs.serverListens.push({
+                port: portNum,
+                host: "localhost",
+                line: p.line,
+                appVar: resolvedAppVar,
+                framework: "node.listen",
+              });
+            }
+          }
+          if (fullTarget === "fetch" && !resolveInScope(scope, "fetch") && args.length >= 1 && integrationRefs.httpRequests.length < 128) {
+            const urlStr = extractStaticString(args[0]);
+            if (urlStr && urlStr.trim()) {
+              let method = "GET";
+              let methodValid = true;
+              let isSse = false;
+              const initArg = args.length >= 2 ? unwrapExpr(args[1]) : null;
+              if (initArg && ts.isObjectLiteralExpression(initArg)) {
+                for (const prop of initArg.properties || []) {
+                  if (!ts.isPropertyAssignment(prop) || !prop.name) continue;
+                  const k = prop.name.text || prop.name.value;
+                  if (k === "method") {
+                    const m = extractStaticString(prop.initializer);
+                    if (m && httpMethodsSet.has(m.toLowerCase())) method = m.toUpperCase();
+                    else methodValid = false;
+                  } else if (k === "headers" && ts.isObjectLiteralExpression(unwrapExpr(prop.initializer))) {
+                    for (const hp of unwrapExpr(prop.initializer).properties || []) {
+                      if (ts.isPropertyAssignment(hp) && (hp.name?.text || hp.name?.value || "").toLowerCase() === "accept") {
+                        if (extractStaticString(hp.initializer) === "text/event-stream") isSse = true;
+                      }
+                    }
+                  }
+                }
+              }
+              if (methodValid) {
+                integrationRefs.httpRequests.push({
+                  kind: isSse ? "sse" : "http",
+                  method,
+                  rawUrl: urlStr.trim(),
+                  line: p.line,
+                  col: p.column,
+                  ownerId: scope.ownerDef ? scope.ownerDef.id : `entry:${fileRel}:__module__`,
+                  ownerName: scope.ownerDef ? scope.ownerDef.qualname : "__module__",
+                  sse: isSse,
+                  framework: "fetch",
+                });
+              }
+            }
+          } else if (parts.length === 2 && httpMethodsSet.has(lastName.toLowerCase()) && args.length >= 1 && integrationRefs.httpRequests.length < 128) {
+            const b0 = resolveInScope(scope, rootName);
+            if (isFromModuleBinding(b0, ["axios"]) || rootName === "axios") {
+              const urlStr = extractStaticString(args[0]);
+              if (urlStr && urlStr.trim()) {
+                integrationRefs.httpRequests.push({
+                  kind: "http",
+                  method: lastName.toUpperCase(),
+                  rawUrl: urlStr.trim(),
+                  line: p.line,
+                  col: p.column,
+                  ownerId: scope.ownerDef ? scope.ownerDef.id : `entry:${fileRel}:__module__`,
+                  ownerName: scope.ownerDef ? scope.ownerDef.qualname : "__module__",
+                  sse: false,
+                  framework: "axios",
+                });
+              }
+            }
+          }
+          // Subprocess: child_process fork/spawn/execFile
+          if (args.length >= 1 && integrationRefs.subprocesses.length < 64) {
+            const b0 = resolveInScope(scope, rootName);
+            const isCpMod = isFromModuleBinding(b0, ["child_process", "node:child_process"]);
+            if (isCpMod && (lastName === "fork" || lastName === "spawn" || lastName === "execFile")) {
+              if (lastName === "fork") {
+                const targetPath = extractStaticDirMountArg(args[0], scope);
+                if (targetPath) {
+                  integrationRefs.subprocesses.push({
+                    runtime: "node",
+                    relTarget: targetPath,
+                    pathMode: "file_rel",
+                    line: p.line,
+                    col: p.column,
+                    ownerId: scope.ownerDef ? scope.ownerDef.id : `entry:${fileRel}:__module__`,
+                    ownerName: scope.ownerDef ? scope.ownerDef.qualname : "__module__",
+                  });
+                }
+              } else if (args.length >= 2 && ts.isArrayLiteralExpression(unwrapExpr(args[1]))) {
+                // Verify no shell: true
+                let shellTrue = false;
+                if (args.length >= 3 && ts.isObjectLiteralExpression(unwrapExpr(args[2]))) {
+                  for (const prop of unwrapExpr(args[2]).properties || []) {
+                    if (ts.isPropertyAssignment(prop) && prop.name?.text === "shell" && prop.initializer.kind === ts.SyntaxKind.TrueKeyword) {
+                      shellTrue = true;
+                    }
+                  }
+                }
+                const cmdCh = extractMemberChain(args[0]).parts.join(".");
+                const cmdLit = extractStaticString(args[0]);
+                const arrElts = unwrapExpr(args[1]).elements || [];
+                if (!shellTrue && arrElts.length >= 1) {
+                  let rt = null;
+                  if (cmdCh === "process.execPath" || cmdLit === "node" || cmdLit === "nodejs") rt = "node";
+                  else if (cmdLit === "python" || cmdLit === "python3" || cmdLit === "py") rt = "python";
+                  if (rt) {
+                    const targetPath = extractStaticDirMountArg(arrElts[0], scope);
+                    if (targetPath) {
+                      integrationRefs.subprocesses.push({
+                        runtime: rt,
+                        relTarget: targetPath,
+                        pathMode: "file_rel",
+                        line: p.line,
+                        col: p.column,
+                        ownerId: scope.ownerDef ? scope.ownerDef.id : `entry:${fileRel}:__module__`,
+                        ownerName: scope.ownerDef ? scope.ownerDef.qualname : "__module__",
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          }
+          // Native lib: ffi.Library(...) / koffi.load(...) / bindings("addon")
+          if (args.length >= 1 && integrationRefs.nativeLoads.length < 64) {
+            const b0 = resolveInScope(scope, rootName);
+            const isFfiLib =
+              fullTarget === "ffi.Library" ||
+              (isFromModuleBinding(b0, ["ffi-napi", "ffi"]) && (parts.length === 1 || lastName === "Library")) ||
+              (isFromModuleBinding(b0, ["koffi"]) && lastName === "load");
+            const isBindingsCall = (isFromModuleBinding(b0, ["bindings"]) || fullTarget === "bindings") && parts.length === 1;
+            if (isFfiLib || isBindingsCall) {
+              const rawT = extractStaticString(args[0]);
+              if (rawT && rawT.trim()) {
+                const syms = [];
+                if (isFfiLib && args.length >= 2 && ts.isObjectLiteralExpression(unwrapExpr(args[1]))) {
+                  for (const prop of unwrapExpr(args[1]).properties || []) {
+                    if (ts.isPropertyAssignment(prop) && prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name))) {
+                      syms.push(prop.name.text);
+                    }
+                  }
+                }
+                integrationRefs.nativeLoads.push({
+                  kind: isBindingsCall ? "napi" : "ffi",
+                  rawTarget: rawT.trim(),
+                  libName: path.posix.basename(rawT.trim().replace(/\\/g, "/")),
+                  symbols: syms,
+                  line: p.line,
+                  col: p.column,
+                  ownerId: scope.ownerDef ? scope.ownerDef.id : `entry:${fileRel}:__module__`,
+                  ownerName: scope.ownerDef ? scope.ownerDef.qualname : "__module__",
+                });
+              }
+            }
+          }
         }
 
         if (isDynGlobal || isDynReflect || isDynMethod || chain.chainedFromCall) {
@@ -627,6 +1185,24 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
       }
       const attrs = opening.attributes?.properties || [];
       for (const attr of attrs) {
+        if (
+          parts.length === 1 &&
+          (parts[0] === "a" || parts[0] === "area") &&
+          ts.isJsxAttribute(attr) &&
+          attr.name?.text === "href" &&
+          attr.initializer
+        ) {
+          let hrefVal = null;
+          if (ts.isStringLiteralLike(attr.initializer)) {
+            hrefVal = attr.initializer.text;
+          } else if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
+            hrefVal = extractStaticString(attr.initializer.expression);
+          }
+          if (hrefVal !== null) {
+            const ap = posOf(attr);
+            addWebNavRef("jsx_href", hrefVal, ap.line, ap.column, scope.ownerDef, `<${parts[0]} href="${hrefVal}">`);
+          }
+        }
         if (ts.isJsxAttribute(attr) && attr.initializer && ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
           const propVia = parts.length > 0 ? `<${parts.join(".")}>.${attr.name?.text || "prop"}` : attr.name?.text || "prop";
           scanExpression(attr.initializer.expression, scope, stepSink, nestedDepth, propVia);
@@ -661,6 +1237,11 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
     if (ts.isClassExpression(expr)) {
       handleClassDecl(expr, false, scope, stepSink, nestedDepth);
       return;
+    }
+
+    // Navigation assignment expression (`window.location.href = "/app.html"`, `location = "./next.html"`)
+    if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      tryRecordNavAssignment(expr, scope);
     }
 
     // Recurse into runtime child expressions (skipping type nodes)
@@ -1711,6 +2292,12 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
         return;
       }
       if (ts.isBinaryExpression(stmt.expression) && stmt.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(stmt.expression.left)) {
+        if (tryRecordNavAssignment(stmt.expression, scope)) {
+          const beforeCalls = stepSink.length;
+          scanExpression(stmt.expression.right, scope, stepSink, nestedDepth);
+          if (isTopLevel && stepSink.length > beforeCalls) hasTopLevelEffects = true;
+          return;
+        }
         const beforeCalls = stepSink.length;
         scanExpression(stmt.expression.right, scope, stepSink, nestedDepth);
         scope.bindings.set(stmt.expression.left.text, { kind: "local_var", line: p.line });
@@ -1794,6 +2381,9 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
     mainGuardLine,
     hasDynamicExports,
     usedTypeScriptAst: true,
+    webNavRefs,
+    servedMounts,
+    integrationRefs,
   };
 }
 

@@ -500,19 +500,21 @@ test(
               var mkPath = mkId ? svg.querySelector("#" + mkId + " path") : null;
               var wpStroke = getComputedStyle(wp).stroke;
               var mkFill = mkPath ? getComputedStyle(mkPath).fill : "";
+              var kind = w.getAttribute("data-wire-kind");
+              var expected = info && info.barFill;
               if (mkFill !== wpStroke) {
                 mismatches.push({ src: src, wpStroke: wpStroke, mkFill: mkFill });
               }
               if (info) {
                 matchedChipCount += 1;
-                if (wpStroke !== info.barFill || wpStroke !== info.dotFill) {
+                if (wpStroke !== expected || wpStroke !== info.dotFill) {
                   mismatches.push({ src: src, wpStroke: wpStroke, info: info });
                 }
               }
               if (pulse) {
                 pulseCount += 1;
                 var pStroke = getComputedStyle(pulse).stroke;
-                if (pStroke !== wpStroke || (info && pStroke !== info.barFill)) {
+                if (pStroke !== wpStroke || (info && pStroke !== expected)) {
                   mismatches.push({ src: src, pulseMismatch: pStroke, wpStroke: wpStroke, bar: info && info.barFill });
                 }
               }

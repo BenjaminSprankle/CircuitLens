@@ -1026,7 +1026,7 @@ function linkPythonWebResourceRefs(pyGraph, webGraph) {
  * Link explicit HTML <script src="..."> references to scanned local JS/JSX/MJS/CJS/TS/TSX/MTS/CTS files.
  * Uses safe relative path resolution (no basename guesses, no external URLs, no runtime execution).
  */
-function linkHtmlScriptRefs(webGraph, jsGraph) {
+function linkHtmlScriptRefs(webGraph, jsGraph, servedRootContext = null) {
   const jsFiles = jsGraph?.files || [];
   if (jsFiles.length === 0) return { extraEdges: [], linkedScriptCount: 0 };
 
@@ -1055,8 +1055,17 @@ function linkHtmlScriptRefs(webGraph, jsGraph) {
 
     for (const inp of inputs) {
       if (!inp || inp.webKind !== "script_ref") continue;
-      const res = resolveWebReference(htmlFile.id, inp.module, jsFileSet, lowerJsMap);
-      if (res.status !== "resolved" || !res.targetFile) continue;
+      const res = resolveWebReference(htmlFile.id, inp.module, jsFileSet, lowerJsMap, servedRootContext);
+      if (res.status !== "resolved" || !res.targetFile) {
+        if (res.ambiguous || res.escapedWorkspace || res.escapedServedRoot) {
+          inp.ambiguous = Boolean(res.ambiguous);
+          inp.candidates = res.candidates;
+          inp.escapedWorkspace = Boolean(res.escapedWorkspace);
+          inp.escapedServedRoot = Boolean(res.escapedServedRoot);
+          if (res.detail) inp.detail = res.detail;
+        }
+        continue;
+      }
 
       const targetJs = jsFileMap.get(res.targetFile);
       if (!targetJs) continue;
@@ -1125,6 +1134,158 @@ function linkHtmlScriptRefs(webGraph, jsGraph) {
   return { extraEdges, linkedScriptCount };
 }
 
+/**
+ * Link static JS/TS navigation references (`window.location`, `location.href`, `window.open`,
+ * `history.pushState`, JSX `<a href>`) to local HTML documents using served roots and safe path rules.
+ */
+function linkJsWebNavRefs(jsGraph, webGraph, servedRootContext = null) {
+  const htmlFiles = (webGraph?.files || []).filter((f) => f && f.language === "html");
+  const allWebFiles = webGraph?.files || [];
+  if (allWebFiles.length === 0 || !(jsGraph?.files || []).length) {
+    return { extraEdges: [], linkedNavCount: 0 };
+  }
+
+  const webFileMap = new Map(allWebFiles.map((f) => [f.id, f]));
+  const htmlSet = new Set(htmlFiles.map((f) => f.id));
+  const htmlLower = new Map(htmlFiles.map((f) => [f.id.toLowerCase(), f.id]));
+  const allWebSet = new Set(allWebFiles.map((f) => f.id));
+  const allWebLower = new Map(allWebFiles.map((f) => [f.id.toLowerCase(), f.id]));
+
+  const jsDefsById = new Map(
+    (jsGraph?.hierarchy?.definitions || []).map((d) => [d.id, d])
+  );
+  const webDefsByFile = new Map();
+  for (const d of webGraph?.hierarchy?.definitions || []) {
+    if (!d || !d.file) continue;
+    if (!webDefsByFile.has(d.file)) webDefsByFile.set(d.file, d);
+  }
+
+  const buckets = new Map();
+  let linkedNavCount = 0;
+
+  for (const jsFile of jsGraph.files || []) {
+    const navRefs = Array.isArray(jsFile?.webNavRefs) ? jsFile.webNavRefs : [];
+    if (navRefs.length === 0) continue;
+
+    const resolvedDecisions = [];
+    const outputs = jsFile.internal?.outputs || (jsFile.internal ? (jsFile.internal.outputs = []) : []);
+    const internalEdges = jsFile.internal?.edges || (jsFile.internal ? (jsFile.internal.edges = []) : []);
+
+    for (let idx = 0; idx < navRefs.length; idx += 1) {
+      const nr = navRefs[idx];
+      if (!nr || !nr.rawTarget) continue;
+
+      let res = resolveWebReference(jsFile.id, nr.rawTarget, htmlSet, htmlLower, servedRootContext, {
+        allowDirectoryIndex: true,
+      });
+      if (res.status === "unresolved" && !res.ambiguous && !res.escapedWorkspace && !res.escapedServedRoot) {
+        res = resolveWebReference(jsFile.id, nr.rawTarget, allWebSet, allWebLower, servedRootContext, {
+          allowDirectoryIndex: true,
+        });
+      }
+
+      resolvedDecisions.push({
+        ...nr,
+        status: res.status,
+        targetFile: res.targetFile || null,
+        ambiguous: Boolean(res.ambiguous),
+        candidates: res.candidates,
+        escapedWorkspace: Boolean(res.escapedWorkspace),
+        escapedServedRoot: Boolean(res.escapedServedRoot),
+        servedRoot: res.servedRoot || null,
+        urlPrefix: res.urlPrefix || null,
+        detail: res.detail || null,
+      });
+
+      if (res.status !== "resolved" || !res.targetFile) continue;
+      const targetWeb = webFileMap.get(res.targetFile);
+      if (!targetWeb) continue;
+
+      linkedNavCount += 1;
+      const outId = `out:nav:${jsFile.id}:${idx}:${nr.line || 1}`;
+      const ownerDef = nr.ownerDefId ? jsDefsById.get(nr.ownerDefId) : null;
+      const ownerComponentId = ownerDef
+        ? ownerDef.parentId || ownerDef.id
+        : `entry:${jsFile.id}`;
+
+      outputs.push({
+        id: outId,
+        kind: "output_nav",
+        name: targetWeb.id,
+        rawTarget: nr.rawTarget,
+        targetFile: targetWeb.id,
+        line: nr.line || 1,
+        label: `nav: ${nr.rawTarget}`,
+        detail: `JS/TS navigation (${nr.kind}) to ${targetWeb.id}${res.servedRoot ? ` via served root '${res.servedRoot}'` : ""}`,
+      });
+
+      if (jsFile.internal?.components?.some((c) => c.id === ownerComponentId)) {
+        internalEdges.push({
+          source: ownerComponentId,
+          target: outId,
+          kind: "navigation",
+          label: `nav: ${targetWeb.name || targetWeb.id}`,
+          status: "resolved",
+          line: nr.line || 1,
+          detail: `Navigates to ${targetWeb.id}`,
+        });
+      }
+
+      const targetDocDef = webDefsByFile.get(targetWeb.id) || null;
+      if (ownerDef && Array.isArray(ownerDef.steps)) {
+        ownerDef.steps.push({
+          kind: "nav_link",
+          status: "resolved",
+          line: nr.line || 1,
+          column: nr.column || 1,
+          label: `nav: ${nr.rawTarget} -> ${targetWeb.id}`,
+          targetDefId: targetDocDef ? targetDocDef.id : null,
+          targetFile: targetWeb.id,
+          targetLine: targetDocDef ? targetDocDef.line : 1,
+          targetColumn: 1,
+          targetName: targetWeb.id,
+          detail: `Navigates to ${targetWeb.id}`,
+        });
+      }
+
+      targetWeb.incomingFiles = Array.from(new Set([...(targetWeb.incomingFiles || []), jsFile.id])).sort();
+      targetWeb.webMeta = targetWeb.webMeta || {};
+      targetWeb.webMeta.linkedByJs = Array.from(new Set([...(targetWeb.webMeta.linkedByJs || []), jsFile.id])).sort();
+
+      const key = `${jsFile.id}->${targetWeb.id}`;
+      if (!buckets.has(key)) {
+        buckets.set(key, {
+          id: `ws:js:nav:${key}`,
+          source: jsFile.id,
+          target: targetWeb.id,
+          kind: "navigation",
+          status: "resolved",
+          symbols: [],
+          lines: [],
+          isCrossLanguage: true,
+        });
+      }
+      const b = buckets.get(key);
+      if (nr.rawTarget && !b.symbols.includes(nr.rawTarget)) b.symbols.push(nr.rawTarget);
+      if (Number.isInteger(nr.line) && !b.lines.includes(nr.line)) b.lines.push(nr.line);
+    }
+
+    jsFile.resolvedWebNavRefs = resolvedDecisions;
+  }
+
+  const extraEdges = Array.from(buckets.values()).map((b) => {
+    const preview = b.symbols.slice(0, 2).join(", ") + (b.symbols.length > 2 ? ` +${b.symbols.length - 2}` : "");
+    return {
+      ...b,
+      label: preview ? `nav: ${preview}` : "navigation",
+      lines: b.lines.sort((a, c) => a - c),
+      detail: `JS/TS navigation link from ${b.source} to ${b.target}${preview ? ` (${preview})` : ""}`,
+    };
+  });
+
+  return { extraEdges, linkedNavCount };
+}
+
 module.exports = {
   ANON_NS_SEGMENT_RE,
   isAnonymousNsSegment,
@@ -1135,5 +1296,6 @@ module.exports = {
   linkExplicitCrossLanguageBindings,
   linkPythonWebResourceRefs,
   linkHtmlScriptRefs,
+  linkJsWebNavRefs,
   applyPythonFileResourceOutputs,
 };

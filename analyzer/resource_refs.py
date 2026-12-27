@@ -278,6 +278,12 @@ class _Extractor:
         self.classes: dict[str, ast.ClassDef] = {}
         self.module_env: dict[str, Any] = {}
         self.refs: list[dict[str, Any]] = []
+        self.served_mounts: list[dict[str, Any]] = []
+        self._mounted_static_call_ids: set[int] = set()
+        self._assign_lhs_by_call_id: dict[int, str] = {}
+        for _n in ast.walk(tree):
+            if isinstance(_n, ast.Assign) and len(_n.targets) == 1 and isinstance(_n.targets[0], ast.Name) and isinstance(_n.value, ast.Call):
+                self._assign_lhs_by_call_id[id(_n.value)] = _n.targets[0].id
 
     def add_ref(
         self,
@@ -858,6 +864,101 @@ class _Extractor:
                     assert ref is not None
                     self.add_ref(ref, sub, sub.func.attr, is_def, owner_id, owner_name, ast.unparse(sub) if hasattr(ast, "unparse") else f".{sub.func.attr}()")
 
+            # 2b. FastAPI/Starlette StaticFiles & Flask static_folder served mounts
+            elif (
+                isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "mount"
+                and len(sub.args) >= 2
+                and isinstance(sub.args[0], ast.Constant)
+                and isinstance(sub.args[0].value, str)
+                and sub.args[0].value.startswith("/")
+                and isinstance(sub.args[1], ast.Call)
+            ):
+                sf_call = sub.args[1]
+                sf_name = (
+                    sf_call.func.id
+                    if isinstance(sf_call.func, ast.Name)
+                    else sf_call.func.attr
+                    if isinstance(sf_call.func, ast.Attribute)
+                    else ""
+                )
+                if sf_name == "StaticFiles" and sf_name not in shadowed:
+                    dir_expr = None
+                    for kw in sf_call.keywords:
+                        if kw.arg == "directory":
+                            dir_expr = kw.value
+                            break
+                    if dir_expr is None and sf_call.args:
+                        dir_expr = sf_call.args[0]
+                    if dir_expr is not None:
+                        ref, _ = self.eval_path(
+                            dir_expr, env, shadowed,
+                            self_attrs=self_attrs, optional_unset_params=optional_unset_params,
+                        )
+                        if isinstance(ref, PathRef) and not ref.is_file_anchor:
+                            self._mounted_static_call_ids.add(id(sf_call))
+                            app_var = sub.func.value.id if isinstance(sub.func.value, ast.Name) else ""
+                            self.served_mounts.append({
+                                "path": ref.rel_posix() or ".",
+                                "urlPrefix": sub.args[0].value,
+                                "line": getattr(sub, "lineno", 1) or 1,
+                                "source": f"fastapi.StaticFiles:{self.rel_path}",
+                                **({"appVar": app_var} if app_var else {}),
+                            })
+
+            elif (
+                id(sub) not in self._mounted_static_call_ids
+                and (
+                    (isinstance(sub.func, ast.Name) and sub.func.id == "StaticFiles")
+                    or (isinstance(sub.func, ast.Attribute) and sub.func.attr == "StaticFiles")
+                )
+            ):
+                dir_expr = None
+                for kw in sub.keywords:
+                    if kw.arg == "directory":
+                        dir_expr = kw.value
+                        break
+                if dir_expr is None and sub.args:
+                    dir_expr = sub.args[0]
+                if dir_expr is not None:
+                    ref, _ = self.eval_path(
+                        dir_expr, env, shadowed,
+                        self_attrs=self_attrs, optional_unset_params=optional_unset_params,
+                    )
+                    if isinstance(ref, PathRef) and not ref.is_file_anchor:
+                        self.served_mounts.append({
+                            "path": ref.rel_posix() or ".",
+                            "urlPrefix": "/",
+                            "line": getattr(sub, "lineno", 1) or 1,
+                            "source": f"fastapi.StaticFiles:{self.rel_path}",
+                        })
+
+            elif (
+                (isinstance(sub.func, ast.Name) and sub.func.id == "Flask")
+                or (isinstance(sub.func, ast.Attribute) and sub.func.attr == "Flask")
+            ):
+                dir_expr = None
+                url_pfx = "/static"
+                for kw in sub.keywords:
+                    if kw.arg == "static_folder":
+                        dir_expr = kw.value
+                    elif kw.arg == "static_url_path" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        url_pfx = kw.value.value
+                if dir_expr is not None:
+                    ref, _ = self.eval_path(
+                        dir_expr, env, shadowed,
+                        self_attrs=self_attrs, optional_unset_params=optional_unset_params,
+                    )
+                    if isinstance(ref, PathRef) and not ref.is_file_anchor:
+                        flask_app = self._assign_lhs_by_call_id.get(id(sub), "")
+                        self.served_mounts.append({
+                            "path": ref.rel_posix() or ".",
+                            "urlPrefix": url_pfx or "/",
+                            "line": getattr(sub, "lineno", 1) or 1,
+                            "source": f"flask.static:{self.rel_path}",
+                            **({"appVar": flask_app} if flask_app else {}),
+                        })
+
             # 3. self.<method>(...) within class
             elif (
                 cur_class is not None
@@ -1264,3 +1365,23 @@ def extract_python_resource_refs(rel_path: str, tree: ast.Module | None) -> list
     if tree is None or not rel_path:
         return []
     return _Extractor(rel_path, tree).extract()
+
+
+def extract_python_resource_and_mounts(rel_path: str, tree: ast.Module | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Extract verified static __file__-rooted resource references and static directory mounts
+    (e.g. FastAPI StaticFiles, Flask static_folder).
+    """
+    if tree is None or not rel_path:
+        return [], []
+    ext = _Extractor(rel_path, tree)
+    refs = ext.extract()
+    seen_m: set[tuple[str, str, int]] = set()
+    mounts: list[dict[str, Any]] = []
+    for m in ext.served_mounts:
+        k = (m["path"], m["urlPrefix"], m["line"])
+        if k in seen_m:
+            continue
+        seen_m.add(k)
+        mounts.append(m)
+    return refs, mounts

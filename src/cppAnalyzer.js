@@ -757,6 +757,22 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
 
     const srcLines = fileInfos.get(def.file)?.lines || [];
     const steps = [];
+    // Multiple provider targets for the exact same source range are alternatives.
+    // Calls on the same line with different ranges remain separate calls.
+    const rangeGroups = new Map();
+    const rangeKey = r => r?.start && r?.end
+      ? `${r.start.line}:${r.start.character}:${r.end.line}:${r.end.character}` : null;
+    for (const oc of outRes.result) {
+      if (!oc?.to) continue;
+      for (const r of oc.fromRanges || []) {
+        const key = rangeKey(r);
+        if (!key) continue;
+        if (!rangeGroups.has(key)) rangeGroups.set(key, new Map());
+        const to = oc.to;
+        rangeGroups.get(key).set(JSON.stringify([uriToFsPath(to.uri), to.selectionRange?.start, to.name]), to);
+      }
+    }
+    const handledRanges = new Set();
     for (const oc of outRes.result) {
       if (!oc?.to) continue;
       const toItem = oc.to;
@@ -768,6 +784,25 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
       for (const fromRange of ranges) {
         const callLine = fromRange?.start ? fromRange.start.line + 1 : def.line;
         const callCol = fromRange?.start ? (fromRange.start.character || 0) + 1 : def.selectionColumn;
+        const key = rangeKey(fromRange);
+        const alternatives = key && rangeGroups.get(key);
+        if (alternatives?.size > 1) {
+          if (handledRanges.has(key)) continue;
+          handledRanges.add(key);
+          const ids = new Set();
+          let partial = false;
+          for (const item of alternatives.values()) {
+            const fsPath = uriToFsPath(item.uri);
+            const rel = fsPath ? toPosixRel(root, fsPath) : null;
+            const m = rel ? matchCallItemToDef(item, rel, defsByFile) : null;
+            if (m?.status === "unique" && !m.def.isDeclaration && m.def.kind !== "class") ids.add(m.def.id);
+            else partial = true;
+          }
+          steps.push({ kind: "call", line: callLine, column: callCol, label: "Dynamic call",
+            status: "dynamic", candidateDefIds: [...ids], candidatePartial: partial,
+            detail: "Provider returned multiple targets for this call site. Runtime selection is unknown." });
+          continue;
+        }
 
         if (isDynamicCppCallName(toBaseName)) {
           const expr = extractCppCallSnippet(srcLines, callLine, callCol, toItem.name || `${toBaseName}()`);

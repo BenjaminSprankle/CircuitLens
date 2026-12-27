@@ -260,6 +260,10 @@
       output_nav: "Navigation Target",
       output_styled: "Styled Document",
       output_resource: "Resource Reference",
+      output_http: "HTTP Service Call",
+      output_sse: "SSE Event Stream",
+      output_subprocess: "Subprocess Entrypoint",
+      output_native: "Native Shared Library",
       html_element: "HTML Element",
       style_block: "Embedded <style>",
       css_rule: "CSS Rule",
@@ -1233,9 +1237,13 @@
       { id: "arrow-style-match", color: "#c084fc" },
       { id: "arrow-script-ref", color: "#facc15" },
       { id: "arrow-resource", color: "#a3e635" },
+      { id: "arrow-http", color: "#fb923c" },
+      { id: "arrow-sse", color: "#06b6d4" },
+      { id: "arrow-subprocess", color: "#a78bfa" },
+      { id: "arrow-native", color: "#e879f9" },
       { id: "arrow-external", color: "#64748b" },
       { id: "arrow-unresolved", color: "#d97706" },
-      { id: "arrow-dynamic", color: "#fb7185" },
+      { id: "arrow-dynamic", color: "#ff4df0" },
     ];
     for (const m of markers) {
       const marker = svgEl("marker", {
@@ -1282,7 +1290,7 @@
       const col = sourceColor || getSourceColor(edge.source);
       return ensureSimpleSourceMarker(edge.source, col);
     }
-    if (edge.status === "dynamic") return "url(#arrow-dynamic)";
+    if (edge.kind === "dynamic_call" || edge.status === "dynamic") return "url(#arrow-dynamic)";
     if (edge.status === "unresolved") return "url(#arrow-unresolved)";
     if (edge.status === "external") return "url(#arrow-external)";
     if (edge.kind === "call") return "url(#arrow-call)";
@@ -1294,6 +1302,10 @@
     if (edge.kind === "style_match") return "url(#arrow-style-match)";
     if (edge.kind === "script_ref") return "url(#arrow-script-ref)";
     if (edge.kind === "resource") return "url(#arrow-resource)";
+    if (edge.kind === "http_endpoint") return "url(#arrow-http)";
+    if (edge.kind === "sse_stream") return "url(#arrow-sse)";
+    if (edge.kind === "subprocess") return "url(#arrow-subprocess)";
+    if (edge.kind === "native_lib") return "url(#arrow-native)";
     return "url(#arrow-import)";
   }
 
@@ -2650,11 +2662,20 @@
   function appendWireElements(wiresLayer, edge, edgeId, geom, onClick) {
     const isSimple = state.wireMode !== "detailed";
     const sourceColor = isSimple ? getSourceColor(edge.source) : null;
+    const isIntegrationEdge = Boolean(
+      edge.isIntegration ||
+      edge.kind === "http_endpoint" ||
+      edge.kind === "sse_stream" ||
+      edge.kind === "subprocess" ||
+      edge.kind === "native_lib"
+    );
     const g = svgEl("g", {
-      class: `wire-group${state.selectedId === edgeId ? " selected" : ""}`,
+      class: `wire-group${isIntegrationEdge ? " is-integration" : ""}${state.selectedId === edgeId ? " selected" : ""}`,
       "data-edge-id": edgeId,
       "data-source": edge.source,
       "data-target": edge.target,
+      "data-wire-kind": edge.kind,
+      ...(isIntegrationEdge ? { "data-integration-kind": edge.kind } : {}),
       ...(sourceColor ? { "data-source-color": sourceColor } : {}),
     });
 
@@ -2784,7 +2805,7 @@
           {
             x: 14,
             y: 81,
-            fill: hasErr ? "#f87171" : warnCount > 0 ? "#fbbf24" : metrics.dynamicRefs ? "#fb7185" : "#f59e0b",
+            fill: hasErr ? "#f87171" : warnCount > 0 ? "#fbbf24" : metrics.dynamicRefs ? "#ff4df0" : "#f59e0b",
             class: "chip-warning",
           },
           `▲ ${truncate(warnings.join(" · "), 28)}`
@@ -3222,6 +3243,10 @@
     if (node.kind === "output_nav") return "NAV";
     if (node.kind === "output_styled") return "STYLED";
     if (node.kind === "output_resource") return node.isDefault ? "DEFAULT" : "RES";
+    if (node.kind === "output_http") return "HTTP";
+    if (node.kind === "output_sse") return "SSE";
+    if (node.kind === "output_subprocess") return "SUBPROC";
+    if (node.kind === "output_native") return "NATIVE";
     if (node.kind === "output_export") return "EXPORT";
     return "";
   }
@@ -3233,12 +3258,16 @@
     if (node.kind === "html_element" || node.kind === "output_nav") return "#2dd4bf";
     if (node.kind === "style_block" || node.kind === "output_styled") return "#c084fc";
     if (node.kind === "output_resource") return "#a3e635";
+    if (node.kind === "output_http") return "#fb923c";
+    if (node.kind === "output_sse") return "#06b6d4";
+    if (node.kind === "output_subprocess") return "#a78bfa";
+    if (node.kind === "output_native") return "#e879f9";
     if (node.kind === "css_rule") return "#f472b6";
     if (node.kind === "css_atrule") return "#38bdf8";
     if (node.kind === "class" || node.kind === "interface" || node.kind === "type_alias" || node.kind === "enum" || node.kind === "declaration") return "#a78bfa";
     if (node.kind === "input_type_import" && node.status === "resolved") return "#94a3b8";
     if (node.kind === "input_import" && node.status === "resolved") return node.webKind === "stylesheet" ? "#f472b6" : "#60a5fa";
-    if (node.kind === "dynamic_sink" || node.status === "dynamic") return "#fb7185";
+    if (node.kind === "dynamic_sink" || node.status === "dynamic") return "#ff4df0";
     if (node.kind === "unresolved_sink" || node.status === "unresolved") return "#f59e0b";
     return null;
   }
@@ -3507,7 +3536,7 @@
     state.currentVisibleEdges = visibleEdges;
 
     for (const [edge, geom] of routeEdges(visibleEdges, positions, true)) {
-      const edgeId = `${edge.source}->${edge.target}:${edge.label}`;
+      const edgeId = edge.id || `${edge.source}->${edge.target}:${edge.kind}:${edge.line || 1}:${edge.label}`;
       appendWireElements(wiresLayer, edge, edgeId, geom, () => inspectInternalEdge(file, edge));
     }
 
@@ -5706,10 +5735,23 @@
       ? `<div class="inspector-tour-row"><button id="btn-jump-pair" type="button" class="btn btn-mini accent">${navPairLabel} (${escapeHtml(navPairTarget.file)}:L${navPairTarget.line})</button></div>`
       : "";
 
+    const candidateWires = [
+      ...(file.internal?.edges || []),
+      ...(state.graph?.workspaceEdges || []).filter(e => e.source === file.id),
+    ].filter(e => e.kind === "dynamic_call" && e.sourceDefId === callable.id);
+    const candidatesHtml = candidateWires.length
+      ? `<div class="detail-section"><h3>Dynamic call candidates (${candidateWires.length} wires)</h3>
+          <p class="muted">These targets appear in the source. Runtime selection is unknown.</p>
+          <ul class="detail-list">${candidateWires.map((e, i) => `<li>
+            <button type="button" class="btn-mini" data-candidate-index="${i}">${escapeHtml(e.label)} · ${escapeHtml(e.targetFile)}:L${e.targetLine}</button>
+            <span class="muted">from L${e.line}</span></li>`).join("")}</ul></div>`
+      : "";
+
     els.inspectorBody.innerHTML = `
       ${backBar}
       ${navPairBtn}
       ${renderCallableInspectorContent(file, callable)}
+      ${candidatesHtml}
       ${renderValuePickerSection(scopeValues, `Trace a Value in ${callable.name}`)}
       <div class="detail-section">
         <h3>Location</h3>
@@ -5719,6 +5761,12 @@
     `;
     document.getElementById("btn-jump-pair")?.addEventListener("click", () => {
       post({ type: "openSource", filePath: navPairTarget.file, line: navPairTarget.line || 1, column: navPairTarget.column || 1 });
+    });
+    els.inspectorBody.querySelectorAll("[data-candidate-index]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const e = candidateWires[Number(btn.dataset.candidateIndex)];
+        if (e) post({ type: "openSource", filePath: e.targetFile, line: e.targetLine });
+      });
     });
 
     document.getElementById("btn-back-parent")?.addEventListener("click", () => {
@@ -5761,16 +5809,35 @@
   }
 
   function inspectWorkspaceEdge(edge) {
-    els.inspectorTitle.textContent = edge.kind === "resource" ? "Resource Reference" : "Connection";
-    setOpenSourceButton(edge.source, (edge.lines && edge.lines[0]) || 1);
+    const intTitleMap = {
+      resource: "Resource Reference",
+      http_endpoint: "HTTP Service Connection",
+      sse_stream: "SSE Event Stream",
+      subprocess: "Subprocess Entrypoint",
+      native_lib: "Native Shared Library",
+      dynamic_call: "Dynamic Call Candidate",
+    };
+    els.inspectorTitle.textContent = intTitleMap[edge.kind] || "Connection";
+    setOpenSourceButton(edge.kind === "dynamic_call" ? edge.targetFile : edge.source,
+      edge.kind === "dynamic_call" ? edge.targetLine : (edge.lines && edge.lines[0]) || 1);
     const syms = (edge.symbols || []).map((s) => `<li>${escapeHtml(s)}</li>`).join("");
+    const evItems = Array.isArray(edge.evidence) && edge.evidence.length > 0
+      ? `<div class="detail-section"><h3>Verification Evidence</h3><ul class="detail-list">${edge.evidence.map((ev) => `<li>${escapeHtml(ev)}</li>`).join("")}</ul></div>`
+      : "";
     const bundleHtml = edge.bundledEdges
       ? `<div class="detail-section"><h3>Bundled Links (${edge.bundledEdges.length})</h3><ul class="detail-list">${edge.bundledEdges
           .map((sub) => `<li>${escapeHtml(sub.kind.toUpperCase())}: ${escapeHtml(sub.label)}</li>`)
           .join("")}</ul></div>`
       : "";
     const detailNote = edge.detail ? `<div style="margin-top:4px;font-size:12px" class="muted">${escapeHtml(edge.detail)}</div>` : "";
-    const kindRow = edge.kind ? `<div class="detail-kv"><span>Kind</span><span>${escapeHtml(edge.kind === "resource" ? (edge.isDefault ? "default resource" : "static resource") : edge.kind)}</span></div>` : "";
+    const kindLabelMap = {
+      resource: edge.isDefault ? "default resource" : "static resource",
+      http_endpoint: "integration (HTTP API)",
+      sse_stream: "integration (SSE stream)",
+      subprocess: "integration (subprocess)",
+      native_lib: "integration (native shared library)",
+    };
+    const kindRow = edge.kind ? `<div class="detail-kv"><span>Kind</span><span>${escapeHtml(kindLabelMap[edge.kind] || edge.kind)}</span></div>` : "";
 
     els.inspectorBody.innerHTML = `
       <div class="plain-callout">
@@ -5783,12 +5850,13 @@
         <div class="detail-kv"><span>From</span><code>${escapeHtml(edge.source)}</code></div>
         <div class="detail-kv"><span>To</span><code>${escapeHtml(edge.target)}</code></div>
         ${kindRow}
-        <div class="detail-kv"><span>Confidence</span><span class="pill ${escapeHtml(edge.status)}">${escapeHtml(edge.status)}</span></div>
+        <div class="detail-kv"><span>Connection</span><span class="pill ${escapeHtml(edge.status)}">${escapeHtml(edge.kind === "dynamic_call" ? "Dynamic candidate" : edge.status)}</span></div>
         <div class="detail-kv"><span>Lines</span><span>${(edge.lines || []).join(", ")}</span></div>
       </div>
+      ${evItems}
       ${bundleHtml}
       <div class="detail-section">
-        <h3>Symbols</h3>
+        <h3>${edge.isIntegration ? "Endpoints / Targets" : "Symbols"}</h3>
         ${syms ? `<ul class="detail-list">${syms}</ul>` : `<p class="muted">Module-level link.</p>`}
       </div>
     `;
@@ -5824,8 +5892,8 @@
             </li>`;
         })
         .join("")}</ul></div>`;
-    } else if ((node.kind === "input_import" || node.kind === "input_type_import" || node.kind === "output_nav" || node.kind === "output_styled" || node.kind === "output_resource") && node.targetFile) {
-      extra = `<div class="detail-section"><button id="btn-jump-import" class="btn btn-primary btn-block" type="button">Look Inside ${escapeHtml(node.targetFile)} &rarr;</button></div>`;
+    } else if ((node.kind === "input_import" || node.kind === "input_type_import" || node.kind === "output_nav" || node.kind === "output_styled" || node.kind === "output_resource" || node.kind === "output_http" || node.kind === "output_sse" || node.kind === "output_subprocess" || node.kind === "output_native") && node.targetFile) {
+      extra = `<div class="detail-section">${node.evidence ? `<p class="muted" style="margin-bottom:8px">Evidence: ${escapeHtml(node.evidence)}</p>` : ""}<button id="btn-jump-import" class="btn btn-primary btn-block" type="button">Look Inside ${escapeHtml(node.targetFile)} &rarr;</button></div>`;
     } else if (node.kind === "output_export" && node.consumers && node.consumers.length) {
       extra = `<div class="detail-section"><h3>Used By</h3><ul class="detail-list">${node.consumers
         .map((c) => `<li>${escapeHtml(c)}</li>`)
@@ -5874,14 +5942,16 @@
   }
 
   function inspectInternalEdge(file, edge) {
-    els.inspectorTitle.textContent = "Internal Wire";
-    setOpenSourceButton(file.path, edge.line || 1);
+    els.inspectorTitle.textContent = edge.kind === "dynamic_call" ? "Dynamic Call Candidate" : "Internal Wire";
+    setOpenSourceButton(edge.kind === "dynamic_call" ? edge.targetFile : file.path,
+      edge.kind === "dynamic_call" ? edge.targetLine : edge.line || 1);
     els.inspectorBody.innerHTML = `
       <div class="plain-callout">${escapeHtml(edge.detail || edge.label)}</div>
       <div class="detail-section">
         <h3>Details</h3>
         <div class="detail-kv"><span>Label</span><code>${escapeHtml(edge.label)}</code></div>
-        <div class="detail-kv"><span>Confidence</span><span class="pill ${escapeHtml(edge.status)}">${escapeHtml(edge.status)}</span></div>
+        <div class="detail-kv"><span>Connection</span><span class="pill ${escapeHtml(edge.status)}">${escapeHtml(edge.kind === "dynamic_call" ? "Dynamic candidate" : edge.status)}</span></div>
+        ${edge.kind === "dynamic_call" ? `<div class="detail-kv"><span>Target</span><span>${escapeHtml(edge.targetFile)}:${edge.targetLine}</span></div>` : ""}
         <div class="detail-kv"><span>Line</span><span>${edge.line || 1}</span></div>
       </div>
     `;
@@ -6203,13 +6273,13 @@
 
   function hierAccentForSpec(r) {
     if (r.diagSummary) return r.diagSummary.severity === "error" ? PROBLEM_ERROR_COLOR : PROBLEM_WARNING_COLOR;
-    if (r.parseError) return "#fb7185";
+    if (r.parseError) return "#ef4444";
     switch (r.badgeClass) {
       case "entry": return "#5eead4";
       case "branch": return "#a78bfa";
       case "folder": return "#38bdf8";
       case "file": return "#94a3b8";
-      case "dynamic": return "#fb7185";
+      case "dynamic": return "#ff4df0";
       case "unknown": return "#d97706";
       case "cycle": return "#a78bfa";
       default: return r.kindBadge === "METHOD" || r.kindBadge === "LOCAL" ? "#4ade80" : "#60a5fa";
@@ -6480,6 +6550,29 @@
       const targetDefId = step.targetDefId || null;
       const targetDef = targetDefId ? idx.defById.get(targetDefId) : null;
 
+      if (status === "dynamic" && Array.isArray(step.candidateDefIds) && step.candidateDefIds.length) {
+        const candidates = step.candidateDefIds.map(id => idx.defById.get(id)).filter(Boolean);
+        const expanded = state.hierarchyExpanded.has(stepPathKey);
+        const group = registerNode({
+          type: "node", pathKey: stepPathKey, depth, expandable: candidates.length > 0, expanded,
+          kindBadge: "DYNAMIC", badgeClass: "dynamic", label: step.label || "Dynamic call",
+          subtitle: `${srcFile}:L${step.line || 1}`,
+          meta: `${candidates.length} callable candidate(s) · runtime selection unknown`,
+          filePath: srcFile, line: step.line || 1, ancestryLabels, diags: [], detail: step.detail || "",
+        }, parentChildren);
+        if (group && expanded) for (const d of candidates) {
+          registerNode({
+            type: "node", pathKey: `${stepPathKey}/candidate:${d.id}`, depth: depth + 1,
+            expandable: false, expanded: false, defId: d.id, kindBadge: "CANDIDATE", badgeClass: "dynamic",
+            label: d.qualname || d.name, subtitle: `${d.file}:L${d.line}`,
+            meta: "Source-backed candidate", filePath: d.file, line: d.line,
+            column: d.selectionColumn || 1, callLine: step.line, callFile: srcFile,
+            ancestryLabels, diags: idx.diagsByDef.get(d.id) || [],
+          }, group.children);
+        }
+        return;
+      }
+
       if (status === "resolved" && targetDef) {
         const targetStepsCount = Array.isArray(targetDef.steps) ? targetDef.steps.length : 0;
         const isCycle = ancestryIds.includes(targetDef.id);
@@ -6501,6 +6594,10 @@
           : step.kind === "navigation" ? "NAV"
           : step.kind === "style_match" ? "MATCH"
           : step.kind === "script_ref" ? "SCRIPT"
+          : step.kind === "http_endpoint" ? "HTTP"
+          : step.kind === "sse_stream" ? "SSE"
+          : step.kind === "subprocess" ? "SUBPROC"
+          : step.kind === "native_lib" ? "NATIVE"
           : targetDef.kind === "nested_function" ? "LOCAL"
           : targetDef.kind === "method" ? "METHOD"
           : targetDef.kind === "html_element" ? "EL"

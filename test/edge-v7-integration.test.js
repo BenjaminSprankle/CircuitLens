@@ -467,6 +467,7 @@ test(
               var srcId = w.getAttribute("data-source");
               var expectedFill = chipColorById.get(srcId);
               var path = w.querySelector(".wire-path");
+              var kind = w.getAttribute("data-wire-kind");
               var pulse = w.querySelector(".wire-pulse");
               var mkId = (path.getAttribute("marker-end") || "").replace(/^url\\(#|\\)$/g, "");
               var mkPath = mkId ? svgEl.querySelector("#" + mkId + " path") : null;
@@ -522,7 +523,7 @@ test(
               clickEl(document.getElementById("btn-fit"));
 
               var fileSimpleWireColors = Array.from(svg.querySelectorAll(".wire-group"))
-                .filter(function(w) { return !!w.getAttribute("data-source-color"); }).length;
+                .filter(function(w) { return !!w.getAttribute("data-source-color") || ["call","data","dynamic_call"].includes(w.getAttribute("data-wire-kind")); }).length;
               var fileSimpleChipDots = svg.querySelectorAll(".chip-source-dot").length;
               report.fileScaleSimple = {
                 chips: svg.querySelectorAll(".chip-group").length,
@@ -563,7 +564,7 @@ test(
 
               var blockSimpleWires = svg.querySelectorAll(".wire-group").length;
               var blockSimpleColoredWires = Array.from(svg.querySelectorAll(".wire-group"))
-                .filter(function(w) { return !!w.getAttribute("data-source-color"); }).length;
+                .filter(function(w) { return !!w.getAttribute("data-source-color") || ["call","data","dynamic_call"].includes(w.getAttribute("data-wire-kind")); }).length;
               var blockSimpleColoredChips = Array.from(svg.querySelectorAll(".chip-group"))
                 .filter(function(c) { return !!c.getAttribute("data-source-color"); }).length;
               var blockSimpleDots = svg.querySelectorAll(".chip-source-dot").length;

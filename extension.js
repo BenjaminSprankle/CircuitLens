@@ -11,6 +11,7 @@ const { buildWebviewHtml } = require("./src/webviewHtml");
 const { buildWalkthrough, buildFileWalkthrough, buildFunctionWalkthrough } = require("./src/walkthrough");
 const { buildDataFlowIndex, normalizeLevel } = require("./media/dataflowTrace");
 const { ProviderRuntime } = require("./src/providerRuntime");
+const { WorkspaceIncrementalCache } = require("./src/incrementalCache");
 const { isRelevantConfigChange, formatLanguageLabel } = require("./src/languageAdapters");
 
 const LEVEL_STATE_KEY = "circuitlens.experienceLevel";
@@ -28,6 +29,7 @@ let scanSequence = 0;
 let panelRoot = null;
 let liveDiagManager = null;
 let providerRuntime = null;
+let incrementalCache = null;
 let currentDisabledLanguages = new Set();
 let autoRetryTimer = null;
 let autoRetryCount = 0;
@@ -152,6 +154,8 @@ async function ensureFileDetail(context, fileId, expectedScanId) {
       extensionRoot: context.extensionPath,
       pythonPath,
       providerRuntime,
+      incrementalCache,
+      webRoots: config.get("webRoots", []),
       disabledLanguages: currentDisabledLanguages,
     });
     if (expectedScanId !== scanSequence || !currentGraph) return null;
@@ -349,6 +353,7 @@ async function scanAndRender(context, initialFileRel) {
   const config = vscode.workspace.getConfiguration("circuitlens");
   const pythonPath = config.get("pythonPath", "");
   const maxFiles = config.get("maxFiles", 250);
+  const webRoots = config.get("webRoots", []);
   const previousFileId = currentNav?.activeFileId;
   const isRescan = initialFileRel === undefined;
   const previousLang = isRescan && previousFileId && currentNav?.fileIndex?.get(previousFileId)?.language
@@ -378,8 +383,10 @@ async function scanAndRender(context, initialFileRel) {
       extensionRoot: context.extensionPath,
       vscode,
       providerRuntime,
+      incrementalCache,
       pythonPath,
       maxFiles,
+      webRoots,
       mode: "auto",
       scalableThresholdFiles: maxFiles,
       summaryMaxFiles: 100000,
@@ -828,6 +835,7 @@ function openPanel(context, initialFileRel = null) {
                 maxCssRules: 12000,
                 linkedCssFiles,
                 providerRuntime,
+                incrementalCache,
                 disabledLanguages: currentDisabledLanguages,
                 shouldCancel: () => panel !== currentPanel || scanIdAtReq !== scanSequence,
               });
@@ -896,6 +904,7 @@ function openPanel(context, initialFileRel = null) {
                 maxHtmlElements: 4000,
                 maxCssRules: 3000,
                 providerRuntime,
+                incrementalCache,
                 disabledLanguages: currentDisabledLanguages,
                 shouldCancel: () => panel !== currentPanel || scanIdAtReq !== scanSequence,
               });
@@ -942,6 +951,7 @@ function openPanel(context, initialFileRel = null) {
  */
 function activate(context) {
   providerRuntime = new ProviderRuntime({ vscode });
+  incrementalCache = new WorkspaceIncrementalCache();
   currentDisabledLanguages = new Set();
   autoRetryCount = 0;
   isScanningNow = false;
@@ -991,6 +1001,7 @@ function activate(context) {
       vscode.workspace.onDidChangeTextDocument((ev) => {
         if (ev && ev.document && ev.document.uri && Array.isArray(ev.contentChanges) && ev.contentChanges.length > 0) {
           if (providerRuntime) providerRuntime.invalidateUri(ev.document.uri);
+          if (incrementalCache) incrementalCache.invalidateUri(ev.document.uri);
           liveDiagManager.markFileScopeStale(ev.document.uri);
         }
       })
@@ -1000,8 +1011,9 @@ function activate(context) {
   if (vscode.workspace && typeof vscode.workspace.onDidSaveTextDocument === "function") {
     context.subscriptions.push(
       vscode.workspace.onDidSaveTextDocument((doc) => {
-        if (doc && doc.uri && providerRuntime) {
-          providerRuntime.invalidateUri(doc.uri);
+        if (doc && doc.uri) {
+          if (providerRuntime) providerRuntime.invalidateUri(doc.uri);
+          if (incrementalCache) incrementalCache.invalidateUri(doc.uri);
         }
       })
     );
@@ -1010,9 +1022,13 @@ function activate(context) {
   if (vscode.workspace && typeof vscode.workspace.onDidDeleteFiles === "function") {
     context.subscriptions.push(
       vscode.workspace.onDidDeleteFiles((ev) => {
-        if (providerRuntime && Array.isArray(ev?.files)) {
-          for (const uri of ev.files) providerRuntime.invalidateUri(uri);
+        if (Array.isArray(ev?.files)) {
+          for (const uri of ev.files) {
+            if (providerRuntime) providerRuntime.invalidateUri(uri);
+            if (incrementalCache) incrementalCache.invalidateUri(uri);
+          }
         }
+        if (incrementalCache) incrementalCache.invalidateConfig();
         liveDiagManager.handleFilesDeleted(ev);
       })
     );
@@ -1021,8 +1037,11 @@ function activate(context) {
   if (vscode.workspace && typeof vscode.workspace.onDidCreateFiles === "function") {
     context.subscriptions.push(
       vscode.workspace.onDidCreateFiles((ev) => {
-        if (providerRuntime && Array.isArray(ev?.files)) {
-          for (const uri of ev.files) providerRuntime.invalidateUri(uri);
+        if (Array.isArray(ev?.files)) {
+          for (const uri of ev.files) {
+            if (providerRuntime) providerRuntime.invalidateUri(uri);
+            if (incrementalCache) incrementalCache.invalidateUri(uri);
+          }
         }
       })
     );
@@ -1031,10 +1050,16 @@ function activate(context) {
   if (vscode.workspace && typeof vscode.workspace.onDidRenameFiles === "function") {
     context.subscriptions.push(
       vscode.workspace.onDidRenameFiles((ev) => {
-        if (providerRuntime && Array.isArray(ev?.files)) {
+        if (Array.isArray(ev?.files)) {
           for (const item of ev.files) {
-            if (item?.oldUri) providerRuntime.invalidateUri(item.oldUri);
-            if (item?.newUri) providerRuntime.invalidateUri(item.newUri);
+            if (item?.oldUri) {
+              if (providerRuntime) providerRuntime.invalidateUri(item.oldUri);
+              if (incrementalCache) incrementalCache.invalidateUri(item.oldUri);
+            }
+            if (item?.newUri) {
+              if (providerRuntime) providerRuntime.invalidateUri(item.newUri);
+              if (incrementalCache) incrementalCache.invalidateUri(item.newUri);
+            }
           }
         }
       })
@@ -1045,6 +1070,7 @@ function activate(context) {
     context.subscriptions.push(
       vscode.extensions.onDidChange(() => {
         if (providerRuntime) providerRuntime.invalidateReadiness();
+        if (incrementalCache) incrementalCache.invalidateConfig();
         autoRetryCount = 0;
         if (currentPanel && (currentDisabledLanguages.size > 0 || !currentGraph)) {
           scheduleRecoveryScan(context, 600);
@@ -1058,6 +1084,7 @@ function activate(context) {
       vscode.workspace.onDidChangeConfiguration((ev) => {
         if (!isRelevantConfigChange(ev)) return;
         if (providerRuntime) providerRuntime.invalidateReadiness();
+        if (incrementalCache) incrementalCache.invalidateAll();
         autoRetryCount = 0;
         if (currentPanel) {
           scheduleRecoveryScan(context, 450);
@@ -1070,6 +1097,7 @@ function activate(context) {
     context.subscriptions.push(
       vscode.workspace.onDidGrantWorkspaceTrust(() => {
         if (providerRuntime) providerRuntime.invalidateAll();
+        if (incrementalCache) incrementalCache.invalidateAll();
         autoRetryCount = 0;
         if (currentPanel) {
           scheduleRecoveryScan(context, 300);
@@ -1167,6 +1195,10 @@ function deactivate() {
   if (providerRuntime) {
     providerRuntime.invalidateAll();
     providerRuntime = null;
+  }
+  if (incrementalCache) {
+    incrementalCache.invalidateAll();
+    incrementalCache = null;
   }
   if (liveDiagManager) {
     liveDiagManager.setPanelInactive();

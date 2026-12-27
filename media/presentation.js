@@ -357,6 +357,23 @@
     const target = rawTarget ? formatReadableName(rawTarget) : "";
     const inputs = cleanStepInputs(step);
 
+    // The table and key select the callee. The data-flow inputs also contain
+    // those names, so they cannot be treated as the call's argument list.
+    const indexedCall = step.call && String(step.expr || "").match(/^\s*([\w.]+)\s*\[([^\]]+)\]\s*\(/);
+    if (indexedCall && ["assign", "attr_write", "update", "call", "return"].includes(kind)) {
+      const tableName = formatReadableName(indexedCall[1]);
+      const key = indexedCall[2].trim();
+      const keyName = /^[a-zA-Z_]\w*$/.test(key) ? formatReadableName(key) : key;
+      const action = `calls the step selected from ${tableName} using ${keyName}`;
+      if (compact) return kind === "return" ? `${action} and returns its result` : action;
+      const lead = action.charAt(0).toUpperCase() + action.slice(1);
+      if (kind === "return") return `${lead} and returns its result.`;
+      if (kind === "attr_write") return `${lead} and saves the result on this item as ${target}.`;
+      if (kind === "update") return `${lead} and updates ${target}.`;
+      if (kind === "assign" && target) return `${lead} and saves the result as ${target}.`;
+      return `${lead}.`;
+    }
+
     const saveSuffix = (verbWord) => {
       if (compact) return `for ${target}`;
       if (kind === "attr_write") return `and saves it onto this item's ${target}`;

@@ -21,7 +21,7 @@ The default threshold comes from [models.py](sample-project/models.py). The dete
 
 | Question | Where to look |
 | --- | --- |
-| Which files depend on this one? | **Circuit Map** uses arrows between files. **Simple** colors wires by source. **Detailed** distinguishes connection types and shows unresolved calls. |
+| Which files depend on this one? | **Circuit Map** uses arrows between files. **Simple** colors connections by source. **Detailed** distinguishes connection types and shows the legend. |
 | What can happen after this function runs? | **Hierarchy** expands one path at a time. Follow a branch or jump to its source line. |
 | What does this code do? | **Walkthrough** explains a project, file, or callable. Switch between **Beginner**, **Developer**, and **Expert** for different levels of detail. |
 | Where did this value come from? | Select a value to trace supported assignments and consumers across Python files. |
@@ -47,6 +47,12 @@ In VS Code, run **Extensions: Install from VSIX...**, choose the generated `circ
 ## What the map can tell you
 
 A wire represents evidence in the source or information supplied by a language provider. A path through the hierarchy is one possible route. The inputs, environment, and state of a running program determine which route it takes.
+
+### Code wires
+
+Simple mode colors wires and arrowheads by their source. Detailed mode uses green for direct calls, orange for data transfer, and bright pink for dynamic call candidates. A dynamic site can have a wire to each callable explicitly listed in the source. Select a wire to open its target, or inspect a function to see its candidates and call lines. The map does not determine which target runs. An unknown endpoint remains when no target is established or the visible list is incomplete.
+
+Python supports literal dictionaries, lists and tuples, indexed calls, and conditional callable expressions. JavaScript and TypeScript support literal objects and arrays, indexed calls, and simple conditional callable expressions. Named imports can link these across scanned files. A known key selects only its entry and produces a green call when the target is established. Variable selection produces pink candidates. Mutation, escaping tables, shadowing, unsupported expressions, missing files, and scan limits can prevent links. Java and JavaScript/TypeScript providers can contribute multiple concrete definitions returned for the same call site. C++ can use multiple concrete Call Hierarchy targets for the same source range. Implementation and reference lists alone do not establish candidates. HTML and CSS retain their existing analysis boundaries.
 
 | Language | Evidence used | Where coverage can stop |
 | --- | --- | --- |

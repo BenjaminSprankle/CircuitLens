@@ -37,7 +37,9 @@ from hierarchy_index import (  # noqa: E402
     link_hierarchy_definitions,
 )
 from python_dataflow import PythonDataFlowAnalyzer, _is_main_guard  # noqa: E402
-from resource_refs import extract_python_resource_refs  # noqa: E402
+from resource_refs import extract_python_resource_refs, extract_python_resource_and_mounts  # noqa: E402
+from integration_refs import extract_python_integration_refs  # noqa: E402
+from dynamic_wires import collect_wires  # noqa: E402
 
 IGNORED_DIRS = {
     ".git",
@@ -495,6 +497,11 @@ def parse_file_symbols(
                         mid = f"{mid}@{body_item.lineno}"
                     used_mids.add(mid)
                     _collect_local_imports_in_stmts(body_item.body, mid)
+                    decs = [safe_unparse(d) for d in body_item.decorator_list]
+                    is_prop = any(
+                        d == "property" or d.endswith(".property") or d == "cached_property" or d.endswith(".cached_property")
+                        for d in decs
+                    )
                     methods.append({
                         "id": mid,
                         "qualname": qual,
@@ -504,6 +511,8 @@ def parse_file_symbols(
                         "args": args,
                         "returns": safe_unparse(body_item.returns),
                         "isAsync": isinstance(body_item, ast.AsyncFunctionDef),
+                        "decorators": decs,
+                        "isProperty": is_prop,
                     })
             classes[stmt.name] = {
                 "id": f"cls:{rel}:{stmt.name}",
@@ -563,6 +572,7 @@ def parse_file_symbols(
                 "valuePreview": safe_unparse(stmt.value),
             }
 
+    res_refs, served_mounts = extract_python_resource_and_mounts(rel, tree)
     return {
         "id": rel,
         "path": rel,
@@ -580,7 +590,9 @@ def parse_file_symbols(
         "modulePrefixes": module_prefixes,
         "explicitExports": extract_all_exports(tree),
         "entryInfo": detect_entry_info(rel, tree),
-        "resourceRefs": extract_python_resource_refs(rel, tree),
+        "resourceRefs": res_refs,
+        "servedMounts": served_mounts,
+        "integrationRefs": extract_python_integration_refs(rel, tree),
         "capabilities": collect_module_capabilities(tree) if collect_capabilities else {},
         "diagnostics": [],
     }
@@ -950,6 +962,7 @@ def analyze_workspace(
             "diagnostics": file_diagnostics,
             "unknownCalls": analysis.get("unknownCalls", []),
             "resourceRefs": info.get("resourceRefs", []),
+            "integrationRefs": info.get("integrationRefs", {}),
             "incomingFiles": sorted({inc["fromFile"] for inc in incoming_by_file.get(rel, [])}),
             "entryInfo": info["entryInfo"],
             "callables": callables_by_file.get(rel, []),
@@ -1008,6 +1021,11 @@ def analyze_workspace(
     # Pass 4: Static AST Data Flow Extraction (language-neutral DataFlowGraph)
     dfg = PythonDataFlowAnalyzer(parsed_files).analyze()
     data_flow = dfg.to_dict()
+    dynamic_wire_evidence = collect_wires(parsed_files)
+
+    all_served_mounts: list[dict[str, Any]] = []
+    for info in parsed_files.values():
+        all_served_mounts.extend(info.get("servedMounts", []))
 
     # Release ASTs and intermediate indexes before serializing JSON
     del dfg
@@ -1068,7 +1086,9 @@ def analyze_workspace(
             "entrySeedCount": len(hierarchy_data["entrySeeds"]),
         },
         "files": files_output,
+        "dynamicWireEvidence": dynamic_wire_evidence,
         "workspaceEdges": workspace_edges,
+        "servedMounts": all_served_mounts,
         "hierarchy": {
             "definitions": hierarchy_data["definitions"],
             "entrySeeds": hierarchy_data["entrySeeds"],
@@ -1134,6 +1154,8 @@ def _build_light_file_summary(
         "importsCount": len(info["imports"]),
         "entryInfo": info["entryInfo"],
         "resourceRefs": info.get("resourceRefs", []),
+        "servedMounts": info.get("servedMounts", []),
+        "integrationRefs": info.get("integrationRefs", {}),
         "rawImports": raw_imports,
         "hierarchyRaw": hraw,
     }
@@ -1381,6 +1403,7 @@ def analyze_scalable_workspace(
             "diagnostics": [],
             "unknownCalls": f_unknowns,
             "resourceRefs": fsum.get("resourceRefs", []),
+            "integrationRefs": fsum.get("integrationRefs", {}),
             "incomingFiles": sorted(incoming_by_file.get(rel, set())),
             "entryInfo": fsum["entryInfo"],
         })
@@ -1455,6 +1478,7 @@ def analyze_scalable_workspace(
         },
         "files": files_output,
         "workspaceEdges": workspace_edges,
+        "servedMounts": [m for fsum in summaries_by_file.values() for m in fsum.get("servedMounts", [])],
         "hierarchy": {
             "definitions": linked["definitions"],
             "entrySeeds": linked["entrySeeds"],
@@ -1877,6 +1901,7 @@ def inspect_single_file(workspace_root: str, rel_path: str, summary_max_files: i
         "callables": callables,
         "unknownCalls": res.get("unknownCalls", []),
         "resourceRefs": target_info.get("resourceRefs", []),
+        "integrationRefs": target_info.get("integrationRefs", {}),
         "internal": {
             "inputs": inputs,
             "components": components,

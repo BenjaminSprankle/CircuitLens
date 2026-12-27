@@ -12,6 +12,15 @@ import ast
 import builtins
 from typing import Any
 
+from python_type_helpers import (
+    AMBIGUOUS_TYPE,
+    UNTYPED_FIELD,
+    collect_class_field_info,
+    collect_fn_return_chains,
+    extract_type_chain,
+    merge_var_type_maps,
+)
+
 MAX_CALLABLE_OPS = 24
 MAX_SUB_OPS = 4
 MAX_CALL_SITES = 24
@@ -90,6 +99,181 @@ def _collect_locals(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]
     return names
 
 
+def _get_fn_returns(file_info: dict[str, Any]) -> dict[str, tuple[str, ...]]:
+    cached = file_info.get("_cf_fn_returns")
+    if cached is None:
+        cached = collect_fn_return_chains(file_info.get("tree"))
+        file_info["_cf_fn_returns"] = cached
+    return cached
+
+
+def _get_class_fields(file_info: dict[str, Any], cls_name: str) -> dict[str, Any]:
+    cache = file_info.setdefault("_cf_class_fields", {})
+    if cls_name in cache:
+        return cache[cls_name]
+    cls_meta = file_info.get("classes", {}).get(cls_name)
+    cls_node = cls_meta.get("node") if cls_meta else None
+    if isinstance(cls_node, ast.ClassDef):
+        info = collect_class_field_info(cls_node, _get_fn_returns(file_info))
+    else:
+        info = {"fields": {}, "propertyNames": set(), "methodNames": set()}
+    cache[cls_name] = info
+    return info
+
+
+def _resolve_type_chain_in_file(
+    file_info: dict[str, Any],
+    all_files: dict[str, dict[str, Any]],
+    type_chain: tuple[str, ...] | list[str],
+    local_vars: set[str] | None = None,
+) -> tuple[str, Any] | None:
+    if not type_chain:
+        return None
+    root = type_chain[0]
+    if local_vars is not None and root in local_vars:
+        return None
+    rel = file_info["id"]
+    bindings = file_info.get("bindings", {})
+    if len(type_chain) == 1:
+        if root in file_info.get("classes", {}):
+            return ("ws", rel, root)
+        b = bindings.get(root)
+        if not isinstance(b, dict):
+            return None
+        if b.get("status") == "external":
+            return ("ext", b.get("module") or root)
+        if b.get("status") == "resolved" and b.get("targetFile"):
+            cur_f = b["targetFile"]
+            cur_s = b.get("symbol") or root
+            seen: set[tuple[str, str]] = set()
+            for _ in range(6):
+                if (cur_f, cur_s) in seen:
+                    break
+                seen.add((cur_f, cur_s))
+                tf_info = all_files.get(cur_f)
+                if not tf_info:
+                    break
+                if cur_s in tf_info.get("classes", {}):
+                    return ("ws", cur_f, cur_s)
+                tb = tf_info.get("bindings", {}).get(cur_s)
+                if isinstance(tb, dict) and tb.get("status") == "resolved" and tb.get("targetFile"):
+                    cur_f = tb["targetFile"]
+                    cur_s = tb.get("symbol") or cur_s
+                elif isinstance(tb, dict) and tb.get("status") == "external":
+                    return ("ext", tb.get("module") or cur_s)
+                else:
+                    break
+        return None
+    b = bindings.get(root)
+    if not isinstance(b, dict):
+        return None
+    if b.get("status") == "external":
+        return ("ext", f"{b.get('module') or root}.{'.'.join(type_chain[1:])}")
+    if b.get("status") == "resolved" and b.get("targetFile") and not b.get("symbol"):
+        tf = b["targetFile"]
+        sym = type_chain[1]
+        mod_prefixes = file_info.get("modulePrefixes", {})
+        for plen in range(len(type_chain) - 1, 0, -1):
+            pfx = ".".join(type_chain[:plen])
+            if pfx in mod_prefixes and plen < len(type_chain):
+                tf = mod_prefixes[pfx]
+                sym = type_chain[plen]
+                break
+        tf_info = all_files.get(tf)
+        if tf_info and sym in tf_info.get("classes", {}):
+            return ("ws", tf, sym)
+    return None
+
+
+def _lookup_field_on_class(
+    cls_file: str,
+    cls_name: str,
+    attr_name: str,
+    all_files: dict[str, dict[str, Any]],
+    seen: set[tuple[str, str]] | None = None,
+) -> tuple[str, Any] | None:
+    if seen is None:
+        seen = set()
+    if (cls_file, cls_name) in seen:
+        return None
+    seen.add((cls_file, cls_name))
+    finfo = all_files.get(cls_file)
+    if not finfo:
+        return None
+    cinfo = _get_class_fields(finfo, cls_name)
+    if attr_name in cinfo["fields"]:
+        return (cls_file, cinfo["fields"][attr_name])
+    if attr_name in cinfo["methodNames"]:
+        return (cls_file, "__NON_FIELD_METHOD__")
+    cls_meta = finfo.get("classes", {}).get(cls_name)
+    if cls_meta:
+        for base in cls_meta.get("bases", []):
+            bt = _resolve_type_chain_in_file(finfo, all_files, tuple(p for p in base.split(".") if p))
+            if bt and bt[0] == "ws":
+                hit = _lookup_field_on_class(bt[1], bt[2], attr_name, all_files, seen)
+                if hit is not None:
+                    return hit
+    return None
+
+
+def _walk_fields_from_token(
+    start_tok: tuple[str, ...] | None,
+    field_segs: list[str],
+    all_files: dict[str, dict[str, Any]],
+) -> tuple[str, ...] | None:
+    cur = start_tok
+    for seg in field_segs:
+        if not cur:
+            return None
+        if cur[0] == "ext":
+            return cur
+        if cur[0] != "ws":
+            return None
+        _, c_file, c_cls = cur
+        fhit = _lookup_field_on_class(c_file, c_cls, seg, all_files)
+        if not fhit:
+            return None
+        owner_file, fval = fhit
+        if fval in (AMBIGUOUS_TYPE, UNTYPED_FIELD, "__NON_FIELD_METHOD__"):
+            return None
+        owner_info = all_files.get(owner_file)
+        if not owner_info:
+            return None
+        nxt = _resolve_type_chain_in_file(owner_info, all_files, tuple(fval))
+        if not nxt:
+            return None
+        cur = nxt
+    return cur
+
+
+def _find_method_meta_with_bases(
+    cls_file: str,
+    cls_name: str,
+    method_name: str,
+    all_files: dict[str, dict[str, Any]],
+    callable_index: dict[tuple[str, str], dict[str, Any]],
+    seen: set[tuple[str, str]] | None = None,
+) -> tuple[str, str, dict[str, Any]] | None:
+    if seen is None:
+        seen = set()
+    if (cls_file, cls_name) in seen:
+        return None
+    seen.add((cls_file, cls_name))
+    meta = callable_index.get((cls_file, f"{cls_name}.{method_name}"))
+    if meta:
+        return (cls_file, cls_name, meta)
+    finfo = all_files.get(cls_file)
+    cls_meta = finfo.get("classes", {}).get(cls_name) if finfo else None
+    if cls_meta:
+        for base in cls_meta.get("bases", []):
+            bt = _resolve_type_chain_in_file(finfo, all_files, tuple(p for p in base.split(".") if p))
+            if bt and bt[0] == "ws":
+                hit = _find_method_meta_with_bases(bt[1], bt[2], method_name, all_files, callable_index, seen)
+                if hit:
+                    return hit
+    return None
+
+
 def _resolve_call_target(
     call: ast.Call,
     file_info: dict[str, Any],
@@ -97,7 +281,7 @@ def _resolve_call_target(
     local_vars: set[str],
     owner_class: str,
     callable_index: dict[tuple[str, str], dict[str, Any]],
-    var_types: dict[str, tuple[str, str]],
+    var_types: dict[str, tuple[str, ...] | str],
 ) -> dict[str, Any]:
     line = getattr(call, "lineno", 1)
     func = call.func
@@ -235,31 +419,60 @@ def _resolve_call_target(
         return with_bindings({"line": line, "target": root, "status": "unresolved"})
 
     # Attribute call a.b(...)
-    if root == "self" and owner_class:
-        meta = callable_index.get((rel, f"{owner_class}.{chain[1]}"))
-        if meta:
-            return with_bindings({
-                "line": line,
-                "target": f"{owner_class}.{chain[1]}",
-                "status": "resolved",
-                "targetFile": rel,
-                "targetCallableId": meta["id"],
-                "targetLine": meta["line"],
-            }, meta.get("paramNames"))
+    if root in ("self", "cls") and owner_class:
+        if len(chain) == 2:
+            hit = _find_method_meta_with_bases(rel, owner_class, chain[1], all_files, callable_index)
+            if hit:
+                m_file, m_cls, meta = hit
+                return with_bindings({
+                    "line": line,
+                    "target": f"{m_cls}.{chain[1]}",
+                    "status": "resolved",
+                    "targetFile": m_file,
+                    "targetCallableId": meta["id"],
+                    "targetLine": meta["line"],
+                }, meta.get("paramNames"))
+            return with_bindings({"line": line, "target": full, "status": "unresolved"})
+        walked = _walk_fields_from_token(("ws", rel, owner_class), chain[1:-1], all_files)
+        if walked and walked[0] == "ext":
+            return with_bindings({"line": line, "target": f"{walked[1]}.{chain[-1]}", "status": "external"})
+        if walked and walked[0] == "ws":
+            hit = _find_method_meta_with_bases(walked[1], walked[2], chain[-1], all_files, callable_index)
+            if hit:
+                m_file, m_cls, meta = hit
+                return with_bindings({
+                    "line": line,
+                    "target": f"{m_cls}.{chain[-1]}",
+                    "status": "resolved",
+                    "targetFile": m_file,
+                    "targetCallableId": meta["id"],
+                    "targetLine": meta["line"],
+                }, meta.get("paramNames"))
+        if chain[-1] in MUTATING_LIST_METHODS:
+            return with_bindings({"line": line, "target": full, "status": "external", "isMutation": True})
         return with_bindings({"line": line, "target": full, "status": "unresolved"})
 
     if root in var_types:
-        t_file, t_cls = var_types[root]
-        meta = callable_index.get((t_file, f"{t_cls}.{chain[1]}"))
-        if meta:
-            return with_bindings({
-                "line": line,
-                "target": f"{t_cls}.{chain[1]}",
-                "status": "resolved",
-                "targetFile": t_file,
-                "targetCallableId": meta["id"],
-                "targetLine": meta["line"],
-            }, meta.get("paramNames"))
+        vtok = var_types[root]
+        if isinstance(vtok, tuple):
+            walked = _walk_fields_from_token(vtok, chain[1:-1], all_files)
+            if walked and walked[0] == "ext":
+                return with_bindings({"line": line, "target": f"{walked[1]}.{chain[-1]}", "status": "external"})
+            if walked and walked[0] == "ws":
+                hit = _find_method_meta_with_bases(walked[1], walked[2], chain[-1], all_files, callable_index)
+                if hit:
+                    m_file, m_cls, meta = hit
+                    return with_bindings({
+                        "line": line,
+                        "target": f"{m_cls}.{chain[-1]}",
+                        "status": "resolved",
+                        "targetFile": m_file,
+                        "targetCallableId": meta["id"],
+                        "targetLine": meta["line"],
+                    }, meta.get("paramNames"))
+        if chain[-1] in MUTATING_LIST_METHODS:
+            return with_bindings({"line": line, "target": full, "status": "external", "isMutation": True})
+        return with_bindings({"line": line, "target": full, "status": "unresolved"})
 
     if root in local_vars:
         if chain[-1] in MUTATING_LIST_METHODS:
@@ -269,6 +482,25 @@ def _resolve_call_target(
     if root in bindings:
         b = bindings[root]
         if b["status"] == "resolved" and b.get("targetFile"):
+            if b.get("symbol") and len(chain) >= 3:
+                cls_tok = _resolve_type_chain_in_file(file_info, all_files, (root,))
+                if cls_tok and cls_tok[0] == "ws":
+                    walked = _walk_fields_from_token(cls_tok, chain[1:-1], all_files)
+                    if walked and walked[0] == "ext":
+                        return with_bindings({"line": line, "target": f"{walked[1]}.{chain[-1]}", "status": "external"})
+                    if walked and walked[0] == "ws":
+                        hit = _find_method_meta_with_bases(walked[1], walked[2], chain[-1], all_files, callable_index)
+                        if hit:
+                            m_file, m_cls, meta = hit
+                            return with_bindings({
+                                "line": line,
+                                "target": f"{m_cls}.{chain[-1]}",
+                                "status": "resolved",
+                                "targetFile": m_file,
+                                "targetCallableId": meta["id"],
+                                "targetLine": meta["line"],
+                            }, meta.get("paramNames"))
+                    return with_bindings({"line": line, "target": full, "status": "unresolved"})
             tf = b["targetFile"]
             sym = chain[1]
             mod_prefixes = file_info.get("modulePrefixes", {})
@@ -309,7 +541,7 @@ def _classify_expr(
     local_vars: set[str],
     owner_class: str,
     callable_index: dict[tuple[str, str], dict[str, Any]],
-    var_types: dict[str, tuple[str, str]],
+    var_types: dict[str, tuple[str, ...] | str],
 ) -> tuple[str, str, list[str], dict[str, Any] | None, bool]:
     """Return (op_tag, expr_text, input_names, call_info, is_await)."""
     if expr is None:
@@ -403,6 +635,8 @@ def _build_callable_index(all_files: dict[str, dict[str, Any]]) -> dict[tuple[st
             }
         for cls_name, cls_info in info.get("classes", {}).items():
             for m in cls_info.get("methods", []):
+                if m.get("isProperty"):
+                    continue
                 m_args = [a for a in (m.get("args") or []) if a not in ("self", "cls")]
                 idx[(rel, f"{cls_name}.{m['name']}")] = {
                     "id": f"method:{rel}:{cls_name}.{m['name']}",
@@ -432,23 +666,108 @@ def _extract_single_callable(
     bindings = file_info.get("bindings", {})
     constants = file_info.get("constants", {})
 
-    # Collect simple local class hints for method call resolution (e.g. `proc = Processor(...)`)
-    var_types: dict[str, tuple[str, str]] = {}
+    # Collect parameter annotations & sequentially track local receiver types
+    var_types: dict[str, tuple[str, ...] | str] = {}
     for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
-        if isinstance(arg.annotation, ast.Name):
-            ann = arg.annotation.id
-            if ann in file_info.get("classes", {}):
-                var_types[arg.arg] = (rel, ann)
-            elif ann in bindings and bindings[ann].get("status") == "resolved" and bindings[ann].get("targetFile"):
-                var_types[arg.arg] = (bindings[ann]["targetFile"], bindings[ann].get("symbol") or ann)
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
-            if isinstance(sub.value, ast.Call) and isinstance(sub.value.func, ast.Name):
-                cname = sub.value.func.id
-                if cname in file_info.get("classes", {}):
-                    var_types[sub.targets[0].id] = (rel, cname)
-                elif cname in bindings and bindings[cname].get("status") == "resolved" and bindings[cname].get("targetFile"):
-                    var_types[sub.targets[0].id] = (bindings[cname]["targetFile"], bindings[cname].get("symbol") or cname)
+        if arg.arg in ("self", "cls"):
+            continue
+        tc = extract_type_chain(arg.annotation)
+        if tc:
+            tok = _resolve_type_chain_in_file(file_info, all_files, tc)
+            if tok:
+                var_types[arg.arg] = tok
+
+    def _infer_rhs_tok(val: ast.AST | None, cur_vt: dict[str, tuple[str, ...] | str]) -> tuple[str, ...] | None:
+        if val is None:
+            return None
+        is_aw = isinstance(val, ast.Await)
+        inner = val.value if is_aw else val
+        if isinstance(inner, ast.Call):
+            ch = _attr_chain(inner.func)
+            if not ch:
+                return None
+            if ch[-1] in ("CDLL", "WinDLL", "OleDLL", "PyDLL", "LoadLibrary", "dlopen"):
+                return None
+            if len(ch) == 1:
+                if ch[0] in local_vars:
+                    return None
+                if not is_aw and ch[0] in file_info.get("classes", {}):
+                    return ("ws", rel, ch[0])
+                fn_rets = _get_fn_returns(file_info)
+                if ch[0] in fn_rets:
+                    return _resolve_type_chain_in_file(file_info, all_files, fn_rets[ch[0]])
+                if ch[0] in bindings:
+                    b = bindings[ch[0]]
+                    if b.get("status") == "external" and not is_aw:
+                        return ("ext", b.get("module") or ch[0])
+                    if b.get("status") == "resolved" and b.get("targetFile"):
+                        tf = b["targetFile"]
+                        sym = b.get("symbol") or ch[0]
+                        tf_info = all_files.get(tf)
+                        if tf_info and sym in tf_info.get("classes", {}) and not is_aw:
+                            return ("ws", tf, sym)
+                        if tf_info:
+                            t_rets = _get_fn_returns(tf_info)
+                            if sym in t_rets:
+                                return _resolve_type_chain_in_file(tf_info, all_files, t_rets[sym])
+                return None
+            if ch[0] in ("self", "cls") and owner_class:
+                walked = _walk_fields_from_token(("ws", rel, owner_class), ch[1:-1], all_files)
+                if walked and walked[0] == "ws":
+                    wf_info = all_files.get(walked[1])
+                    if wf_info:
+                        ret_ch = _get_fn_returns(wf_info).get(f"{walked[2]}.{ch[-1]}")
+                        if ret_ch:
+                            return _resolve_type_chain_in_file(wf_info, all_files, ret_ch)
+                return None
+            if ch[0] in cur_vt and isinstance(cur_vt[ch[0]], tuple):
+                walked = _walk_fields_from_token(cur_vt[ch[0]], ch[1:-1], all_files)
+                if walked and walked[0] == "ws":
+                    wf_info = all_files.get(walked[1])
+                    if wf_info:
+                        ret_ch = _get_fn_returns(wf_info).get(f"{walked[2]}.{ch[-1]}")
+                        if ret_ch:
+                            return _resolve_type_chain_in_file(wf_info, all_files, ret_ch)
+                return None
+            if ch[0] not in local_vars and ch[0] in bindings:
+                b = bindings[ch[0]]
+                if b.get("status") == "external" and not is_aw:
+                    return ("ext", f"{b.get('module') or ch[0]}.{'.'.join(ch[1:])}")
+                if b.get("status") == "resolved" and b.get("targetFile"):
+                    tf = b["targetFile"]
+                    sym = ch[1]
+                    mod_prefixes = file_info.get("modulePrefixes", {})
+                    for plen in range(len(ch) - 1, 0, -1):
+                        pfx = ".".join(ch[:plen])
+                        if pfx in mod_prefixes and plen < len(ch):
+                            tf = mod_prefixes[pfx]
+                            sym = ch[plen]
+                            break
+                    tf_info = all_files.get(tf)
+                    if tf_info and sym in tf_info.get("classes", {}) and not is_aw:
+                        return ("ws", tf, sym)
+                    if tf_info and sym in _get_fn_returns(tf_info):
+                        return _resolve_type_chain_in_file(tf_info, all_files, _get_fn_returns(tf_info)[sym])
+            return None
+        if isinstance(inner, ast.Attribute) and not is_aw:
+            ch = _attr_chain(inner)
+            if not ch or len(ch) < 2:
+                return None
+            if ch[0] in ("self", "cls") and owner_class:
+                return _walk_fields_from_token(("ws", rel, owner_class), ch[1:], all_files)
+            if ch[0] in cur_vt and isinstance(cur_vt[ch[0]], tuple):
+                return _walk_fields_from_token(cur_vt[ch[0]], ch[1:], all_files)
+        return None
+
+    def _assign_vt(cur_vt: dict[str, tuple[str, ...] | str], name: str, tok: tuple[str, ...] | None) -> None:
+        if tok is not None:
+            prev = cur_vt.get(name)
+            if prev is None:
+                cur_vt[name] = tok
+            elif prev != tok:
+                cur_vt[name] = AMBIGUOUS_TYPE
+        else:
+            cur_vt[name] = AMBIGUOUS_TYPE
 
     # Parameter metadata
     pos_all = list(node.args.posonlyargs) + list(node.args.args)
@@ -556,6 +875,8 @@ def _extract_single_callable(
                 note_call(cinfo)
                 if is_aw:
                     flags["hasAwait"] = True
+                if len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                    _assign_vt(var_types, st.targets[0].id, _infer_rhs_tok(st.value, var_types))
                 is_attr_w = bool(st.targets and isinstance(st.targets[0], ast.Attribute) and isinstance(st.targets[0].value, ast.Name) and st.targets[0].value.id == "self")
                 if is_attr_w and st.targets[0].attr not in writes_fields:
                     writes_fields.append(st.targets[0].attr)
@@ -580,6 +901,10 @@ def _extract_single_callable(
                 is_attr_w = isinstance(st.target, ast.Attribute) and isinstance(st.target.value, ast.Name) and st.target.value.id == "self"
                 if is_attr_w and st.target.attr not in writes_fields:
                     writes_fields.append(st.target.attr)
+                if isinstance(st.target, ast.Name):
+                    tc = extract_type_chain(st.annotation)
+                    tok = _resolve_type_chain_in_file(file_info, all_files, tc, local_vars=set()) if tc and tc[0] not in local_vars else None
+                    _assign_vt(var_types, st.target.id, tok)
                 if st.value is not None:
                     op, expr_t, ins, cinfo, is_aw = _classify_expr(st.value, file_info, all_files, local_vars, owner_class, callable_index, var_types)
                     note_call(cinfo)
@@ -645,8 +970,18 @@ def _extract_single_callable(
 
             if isinstance(st, ast.If):
                 flags["hasBranches"] = True
+                base_vt = dict(var_types)
+                branch_vts: list[dict[str, tuple[str, ...] | str]] = []
                 then_ops, _ = summarize_stmts(st.body, MAX_SUB_OPS, True)
+                branch_vts.append(dict(var_types))
+                var_types.clear()
+                var_types.update(base_vt)
                 else_ops, _ = summarize_stmts(st.orelse, MAX_SUB_OPS, True) if st.orelse else ([], 0)
+                if st.orelse:
+                    branch_vts.append(dict(var_types))
+                merged_vt = merge_var_type_maps(base_vt, branch_vts)
+                var_types.clear()
+                var_types.update(merged_vt)
                 step = {
                     "kind": "branch",
                     "line": s_line,
@@ -668,7 +1003,13 @@ def _extract_single_callable(
                 is_aw = isinstance(st, ast.AsyncFor)
                 if is_aw:
                     flags["hasAwait"] = True
+                if isinstance(st.target, ast.Name):
+                    var_types[st.target.id] = AMBIGUOUS_TYPE
+                base_vt = dict(var_types)
                 body_ops, _ = summarize_stmts(st.body, MAX_SUB_OPS, True)
+                merged_vt = merge_var_type_maps(base_vt, [dict(var_types)])
+                var_types.clear()
+                var_types.update(merged_vt)
                 step = {
                     "kind": "loop",
                     "loopKind": "for",
@@ -687,7 +1028,11 @@ def _extract_single_callable(
 
             if isinstance(st, ast.While):
                 flags["hasLoops"] = True
+                base_vt = dict(var_types)
                 body_ops, _ = summarize_stmts(st.body, MAX_SUB_OPS, True)
+                merged_vt = merge_var_type_maps(base_vt, [dict(var_types)])
+                var_types.clear()
+                var_types.update(merged_vt)
                 out.append(compact_step({
                     "kind": "loop",
                     "loopKind": "while",
@@ -701,6 +1046,9 @@ def _extract_single_callable(
                 is_aw = isinstance(st, ast.AsyncWith)
                 if is_aw:
                     flags["hasAwait"] = True
+                for item in st.items:
+                    if isinstance(item.optional_vars, ast.Name):
+                        var_types[item.optional_vars.id] = AMBIGUOUS_TYPE
                 body_ops, _ = summarize_stmts(st.body, MAX_SUB_OPS, in_branch)
                 ctx_str = ", ".join(_unparse(item.context_expr, 36) for item in st.items[:2])
                 as_vars = ", ".join(_unparse(item.optional_vars, 24) for item in st.items[:2] if item.optional_vars)
@@ -719,7 +1067,11 @@ def _extract_single_callable(
 
             if isinstance(st, ast.Try):
                 flags["hasTry"] = True
+                base_vt = dict(var_types)
                 body_ops, _ = summarize_stmts(st.body, MAX_SUB_OPS, True)
+                merged_vt = merge_var_type_maps(base_vt, [dict(var_types)])
+                var_types.clear()
+                var_types.update(merged_vt)
                 handlers = [_unparse(h.type, 28) or "Exception" for h in st.handlers[:4]]
                 step = {
                     "kind": "try",

@@ -656,7 +656,8 @@ test("webview exercises Simple vs Detailed source colors, problem override, tab 
 
     const appOutWires = wires.filter((w) => w.getAttribute("data-source") === "app_a.py");
     assert.ok(appOutWires.length >= 2);
-    const appSrcColor = appOutWires[0].getAttribute("data-source-color");
+    const appSrcColor = harness.document.querySelectorAll(".chip-group")
+      .find(c => c.getAttribute("data-node-id") === "app_a.py").getAttribute("data-source-color");
     assert.ok(appSrcColor && appSrcColor !== "#ef4444" && appSrcColor !== "#f59e0b");
     for (const w of appOutWires) {
       assert.equal(w.getAttribute("data-source-color"), appSrcColor);
@@ -1089,4 +1090,40 @@ test("scalable mode forced on small fixture: streaming summary, incremental reus
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("v1.7 file and function views expose distinct candidate wires and target navigation", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cl-v17-ui-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "a.py"), [
+    "def alpha(): pass", "def beta(): pass", "TABLE = [alpha, beta]",
+    "def run(key):", "    return TABLE[key]()"
+  ].join("\n"));
+  const graph = await analyzeWorkspace(dir);
+  const nav = new NavigationState(graph);
+  nav.openFile("a.py");
+  const harness = bootWebviewHarness();
+  harness.window.dispatchMessage({ type: "graphData", graph, navigation: nav.getSnapshot(),
+    wireMode: "simple", experienceLevel: "developer", walkthrough: [] });
+  const candidate = harness.document.querySelectorAll(".wire-group")
+    .filter(w => w.getAttribute("data-wire-kind") === "dynamic_call");
+  assert.equal(candidate.length, 2);
+  assert.ok(candidate.every(w => w.querySelector(".wire-path").getAttribute("marker-end").startsWith("url(#arrow-src-")));
+  candidate[0].click();
+  assert.equal(harness.document.getElementById("inspector-title").textContent, "Dynamic Call Candidate");
+  harness.document.getElementById("btn-open-source").click();
+  assert.equal(harness.postedMessages.at(-1).filePath, "a.py");
+  assert.ok([1, 2].includes(harness.postedMessages.at(-1).line));
+  harness.document.getElementById("btn-wire-mode").click();
+  assert.ok(harness.document.querySelectorAll(".wire-group").filter(w =>
+    w.getAttribute("data-wire-kind") === "dynamic_call").every(w =>
+    w.querySelector(".wire-path").getAttribute("marker-end") === "url(#arrow-dynamic)"));
+  assert.equal(harness.document.querySelectorAll(".wire-group").filter(w =>
+    w.getAttribute("data-wire-kind") === "dynamic_call").length, 2);
+  const { buildFunctionWalkthrough } = require("../src/walkthrough");
+  const file = graph.files[0], fn = file.callables.find(c => c.name === "run");
+  const tour = buildFunctionWalkthrough(file, fn.id, graph, { level: "developer" });
+  const details = tour.flatMap(s => s.details || []).filter(d => d.label.startsWith("Dynamic candidate"));
+  assert.equal(details.length, 2);
+  assert.deepEqual(details.map(d => d.line).sort(), [1, 2]);
 });

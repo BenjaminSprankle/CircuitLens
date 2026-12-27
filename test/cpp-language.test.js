@@ -106,6 +106,10 @@ function createFakeCppVscode(root, mode = "full") {
           if (rel === "math_ops.cpp" && arg2.line === 13) return [pingBItem];
         }
         if (cmd === "vscode.provideOutgoingCalls") {
+          if (mode === "multi" && arg1 === mainItem) return [
+            { to: pingAItem, fromRanges: [mkRange(4, 17, 4, 24)] },
+            { to: pingBItem, fromRanges: [mkRange(4, 17, 4, 24)] },
+          ];
           if (!arg1 || !arg1[TOKEN]) throw new Error("CallHierarchyItem lost round-trip provider identity");
           if (arg1 === mainItem) return [{ to: computeIntDecl, fromRanges: [mkRange(4, 17, 4, 24)] }, { to: computeDblDef, fromRanges: [mkRange(5, 20, 5, 27)] }, { to: externalCout, fromRanges: [mkRange(6, 4, 6, 13)] }];
           if (arg1 === computeIntDef) return [{ to: helperItem, fromRanges: [mkRange(6, 11, 6, 20)] }];
@@ -156,6 +160,19 @@ test("language router handles supported extensions, .h C++ context vs C, ignored
     fs.rmSync(tmpC, { recursive: true, force: true });
     fs.rmSync(tmpUnsup, { recursive: true, force: true });
   }
+});
+
+test("C++ provider alternatives at one exact call range remain dynamic candidates", async t => {
+  const dir = makeTempDir("cl-cpp-multi-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  writeFiles(dir, createSampleCppFiles());
+  const graph = await analyzeWorkspace(dir, { vscode: createFakeCppVscode(dir, "multi") });
+  const wires = graph.workspaceEdges.filter(e => e.source === "main.cpp" && e.kind === "dynamic_call");
+  assert.equal(wires.length, 2);
+  assert.ok(wires.every(e => e.status === "dynamic" && e.targetFile === "math_ops.cpp"));
+  assert.ok(wires.some(e => e.label.includes("ping_a")));
+  assert.ok(wires.some(e => e.label.includes("ping_b")));
+  assert.ok(!graph.workspaceEdges.some(e => e.source === "main.cpp" && e.kind === "call" && e.symbols.some(s => s.includes("ping_"))));
 });
 
 test("C++-only workspace runs without Python interpreter, preserves overloads/namespaces/header-defs, round-trips CallHierarchy, and keeps UNKNOWN stops", async () => {

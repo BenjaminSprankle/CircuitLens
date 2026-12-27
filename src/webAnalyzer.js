@@ -4,6 +4,7 @@ const { parseCssText, matchParsedSelectorToHtml } = require("./cssAnalyzer");
 const { parseHtmlText, hasTemplateSyntax } = require("./htmlAnalyzer");
 const { isSafeWorkspaceRegularFile, toPosixRel } = require("./languageRouter");
 const { ProviderRuntime, uriToFsPath } = require("./providerRuntime");
+const { discoverServedRoots, resolveWebPathWithRoots } = require("./webRootResolver");
 
 const DEFAULT_WEB_PROVIDER_BUDGET = 120;
 
@@ -51,108 +52,13 @@ function compareSpecificity(a, b) {
 }
 
 /**
- * Safely resolve a relative web reference (HTML href/src or CSS @import) inside the scanned file set.
+ * Safely resolve a relative or root-relative web reference (HTML href/src or CSS @import)
+ * inside the scanned file set using optional nested served-root context.
  * Strips ?query and #fragment for file resolution, rejects external schemes, template expressions,
- * and paths escaping workspaceRoot via `..`.
+ * ambiguous multi-root matches, and paths escaping workspace or served root via `..`.
  */
-function resolveWebReference(fromFileRel, rawTarget, targetFileSet, lowerTargetMap) {
-  const raw = String(rawTarget || "").trim();
-  if (!raw || raw.startsWith("#")) {
-    return {
-      status: "anchor",
-      targetFile: null,
-      rawTarget: raw,
-      queryOrFragment: raw.startsWith("#") ? raw : "",
-      detail: raw ? `Same-document anchor (${raw})` : "Empty target",
-    };
-  }
-  if (hasTemplateSyntax(raw)) {
-    return {
-      status: "dynamic",
-      targetFile: null,
-      rawTarget: raw,
-      queryOrFragment: "",
-      detail: `Dynamic template reference (${raw}) — target depends on runtime rendering`,
-    };
-  }
-  if (EXTERNAL_URL_RE.test(raw)) {
-    return {
-      status: "external",
-      targetFile: null,
-      rawTarget: raw,
-      queryOrFragment: "",
-      detail: `External resource (${raw}) — not fetched or scanned`,
-    };
-  }
-
-  const hashIdx = raw.indexOf("#");
-  const qIdx = raw.indexOf("?");
-  const cutIdx = hashIdx === -1 ? qIdx : qIdx === -1 ? hashIdx : Math.min(hashIdx, qIdx);
-  const pathPart = (cutIdx === -1 ? raw : raw.slice(0, cutIdx)).replace(/\\/g, "/");
-  const queryOrFragment = cutIdx === -1 ? "" : raw.slice(cutIdx);
-
-  let decoded = pathPart;
-  try {
-    decoded = decodeURIComponent(pathPart);
-  } catch (_) {}
-
-  if (!decoded) {
-    return {
-      status: "anchor",
-      targetFile: null,
-      rawTarget: raw,
-      queryOrFragment,
-      detail: `Same-document query/fragment (${raw})`,
-    };
-  }
-
-  let candidate;
-  if (decoded.startsWith("/")) {
-    candidate = path.posix.normalize(decoded.replace(/^\/+/, ""));
-  } else {
-    const dir = path.posix.dirname(fromFileRel);
-    candidate = path.posix.normalize(dir === "." ? decoded : path.posix.join(dir, decoded));
-  }
-
-  if (!candidate || candidate === "." || candidate === ".." || candidate.startsWith("../") || path.posix.isAbsolute(candidate)) {
-    return {
-      status: "unresolved",
-      targetFile: null,
-      rawTarget: raw,
-      queryOrFragment,
-      escapedWorkspace: true,
-      detail: `Path '${raw}' escapes workspace root — blocked`,
-    };
-  }
-
-  if (targetFileSet.has(candidate)) {
-    return {
-      status: "resolved",
-      targetFile: candidate,
-      rawTarget: raw,
-      queryOrFragment,
-      detail: `Links to ${candidate}${queryOrFragment ? ` (${queryOrFragment})` : ""}`,
-    };
-  }
-
-  const lowerHit = lowerTargetMap.get(candidate.toLowerCase());
-  if (lowerHit) {
-    return {
-      status: "resolved",
-      targetFile: lowerHit,
-      rawTarget: raw,
-      queryOrFragment,
-      detail: `Links to ${lowerHit}${queryOrFragment ? ` (${queryOrFragment})` : ""}`,
-    };
-  }
-
-  return {
-    status: "unresolved",
-    targetFile: null,
-    rawTarget: raw,
-    queryOrFragment,
-    detail: `Local target '${candidate}' not found in scanned workspace files`,
-  };
+function resolveWebReference(fromFileRel, rawTarget, targetFileSet, lowerTargetMap, servedRootContext = null, options = {}) {
+  return resolveWebPathWithRoots(fromFileRel, rawTarget, targetFileSet, lowerTargetMap, servedRootContext, options);
 }
 
 function readWorkspaceWebFiles(root, fileList, maxReadBytes, shouldCancel) {
@@ -381,40 +287,10 @@ function detectCssImportCycles(cssInfos) {
  * Supports HTML-only, CSS-only, and HTML+CSS mixed workspaces with cycle-safe @import & navigation mapping,
  * indexed reachable selector matching, cascade/specificity metadata, and bounded memory/DOM output.
  */
-function resolveLocalAssetFile(root, fromFileRel, rawTarget) {
-  const raw = String(rawTarget || "").trim();
-  if (!raw || raw.startsWith("#")) {
-    return { status: "anchor", targetFile: null, rawTarget: raw, detail: raw ? `Same-document anchor (${raw})` : "Empty target" };
-  }
-  if (hasTemplateSyntax(raw)) {
-    return { status: "dynamic", targetFile: null, rawTarget: raw, detail: `Dynamic template asset (${raw})` };
-  }
-  if (EXTERNAL_URL_RE.test(raw)) {
-    return { status: "external", targetFile: null, rawTarget: raw, detail: `External resource (${raw})` };
-  }
-  const hashIdx = raw.indexOf("#");
-  const qIdx = raw.indexOf("?");
-  const cutIdx = hashIdx === -1 ? qIdx : qIdx === -1 ? hashIdx : Math.min(hashIdx, qIdx);
-  const pathPart = (cutIdx === -1 ? raw : raw.slice(0, cutIdx)).replace(/\\/g, "/");
-  let decoded = pathPart;
-  try { decoded = decodeURIComponent(pathPart); } catch (_) {}
-  if (!decoded) {
-    return { status: "anchor", targetFile: null, rawTarget: raw, detail: `Same-document query/fragment (${raw})` };
-  }
-  let candidate;
-  if (decoded.startsWith("/")) {
-    candidate = path.posix.normalize(decoded.replace(/^\/+/, ""));
-  } else {
-    const dir = path.posix.dirname(fromFileRel);
-    candidate = path.posix.normalize(dir === "." ? decoded : path.posix.join(dir, decoded));
-  }
-  if (!candidate || candidate === "." || candidate === ".." || candidate.startsWith("../") || path.posix.isAbsolute(candidate)) {
-    return { status: "unresolved", targetFile: null, rawTarget: raw, escapedWorkspace: true, detail: `Path '${raw}' escapes workspace root — blocked` };
-  }
-  if (isSafeWorkspaceRegularFile(root, candidate)) {
-    return { status: "resolved", targetFile: candidate, rawTarget: raw, detail: `Local workspace resource ${candidate}` };
-  }
-  return { status: "unresolved", targetFile: null, rawTarget: raw, detail: `Local resource '${candidate}' not found in workspace` };
+function resolveLocalAssetFile(root, fromFileRel, rawTarget, servedRootContext = null) {
+  return resolveWebPathWithRoots(fromFileRel, rawTarget, null, null, servedRootContext, {
+    customMatch: (candidate) => (isSafeWorkspaceRegularFile(root, candidate) ? candidate : null),
+  });
 }
 
 function countProviderSymbols(rawSyms) {
@@ -464,9 +340,45 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
   const sortedHtml = Array.from(new Set(htmlFiles || [])).sort();
   const sortedCss = Array.from(new Set(cssFiles || [])).sort();
 
-  const htmlRead = readWorkspaceWebFiles(root, sortedHtml, maxReadBytes, shouldCancel);
-  const cssRead = readWorkspaceWebFiles(root, sortedCss, maxReadBytes, shouldCancel);
+  const incCache = options.incrementalCache || null;
+  const htmlRead = incCache
+    ? { map: new Map(), oversized: [] }
+    : readWorkspaceWebFiles(root, sortedHtml, maxReadBytes, shouldCancel);
+  const cssRead = incCache
+    ? { map: new Map(), oversized: [] }
+    : readWorkspaceWebFiles(root, sortedCss, maxReadBytes, shouldCancel);
   const oversizedFiles = [...htmlRead.oversized, ...cssRead.oversized];
+
+  if (incCache) {
+    const htmlOpt = `e=${maxHtmlElements || "def"}`;
+    const cssOpt = `r=${maxCssRules || "def"}`;
+    for (const rel of sortedHtml) {
+      if (shouldCancel()) throw new Error("Scan cancelled");
+      if (!isSafeWorkspaceRegularFile(root, rel)) continue;
+      const entry = incCache.getParsedFile("html", path.join(root, rel), htmlOpt, {
+        vscode: options.vscode || null,
+        maxReadBytes,
+        parseFn: (txt) => parseHtmlText(txt, maxHtmlElements ? { maxElements: maxHtmlElements } : {}),
+      });
+      if (entry) {
+        if (entry.oversized) oversizedFiles.push(rel);
+        htmlRead.map.set(rel, { rel, text: "", parsed: entry.parsed, lines: entry.lines, oversized: entry.oversized });
+      }
+    }
+    for (const rel of sortedCss) {
+      if (shouldCancel()) throw new Error("Scan cancelled");
+      if (!isSafeWorkspaceRegularFile(root, rel)) continue;
+      const entry = incCache.getParsedFile("css", path.join(root, rel), cssOpt, {
+        vscode: options.vscode || null,
+        maxReadBytes,
+        parseFn: (txt) => parseCssText(txt, maxCssRules ? { maxRules: maxCssRules } : {}),
+      });
+      if (entry) {
+        if (entry.oversized) oversizedFiles.push(rel);
+        cssRead.map.set(rel, { rel, text: "", parsed: entry.parsed, lines: entry.lines, oversized: entry.oversized });
+      }
+    }
+  }
 
   const htmlSet = new Set(htmlRead.map.keys());
   const cssSet = new Set(cssRead.map.keys());
@@ -474,16 +386,17 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
   const cssLower = new Map(Array.from(cssSet).map((f) => [f.toLowerCase(), f]));
   const allWebSet = new Set([...htmlSet, ...cssSet]);
   const allWebLower = new Map([...htmlLower.entries(), ...cssLower.entries()]);
+  const servedRootContext = options.servedRootContext || discoverServedRoots(root, options);
 
   // 1. Parse CSS files
   const cssInfos = new Map();
   for (const [rel, rawEntry] of cssRead.map.entries()) {
     if (shouldCancel()) throw new Error("Scan cancelled");
-    const parsed = parseCssText(rawEntry.text, maxCssRules ? { maxRules: maxCssRules } : {});
+    const parsed = rawEntry.parsed || parseCssText(rawEntry.text, maxCssRules ? { maxRules: maxCssRules } : {});
     const resolvedImports = parsed.imports.map((imp, idx) => ({
       ...imp,
       id: `imp:css:${rel}:${idx}:${imp.line}`,
-      ...resolveWebReference(rel, imp.rawTarget, cssSet, cssLower),
+      ...resolveWebReference(rel, imp.rawTarget, cssSet, cssLower, servedRootContext),
     }));
     const rulesWithState = parsed.rules.map((r, idx) => ({
       ...r,
@@ -492,12 +405,12 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
     }));
     const resolvedAssetUrls = (parsed.assetUrls || []).map((a) => ({
       ...a,
-      ...resolveLocalAssetFile(root, rel, a.rawTarget),
+      ...resolveLocalAssetFile(root, rel, a.rawTarget, servedRootContext),
       providerVerified: false,
     }));
     cssInfos.set(rel, {
       id: rel,
-      lineCount: rawEntry.text ? rawEntry.text.split(/\r?\n/).length : 0,
+      lineCount: rawEntry.lines ? rawEntry.lines.length : rawEntry.text ? rawEntry.text.split(/\r?\n/).length : 0,
       oversized: rawEntry.oversized,
       imports: resolvedImports,
       assetUrls: resolvedAssetUrls,
@@ -524,30 +437,30 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
   const htmlInfos = new Map();
   for (const [rel, rawEntry] of htmlRead.map.entries()) {
     if (shouldCancel()) throw new Error("Scan cancelled");
-    const parsed = parseHtmlText(rawEntry.text, maxHtmlElements ? { maxElements: maxHtmlElements } : {});
+    const parsed = rawEntry.parsed || parseHtmlText(rawEntry.text, maxHtmlElements ? { maxElements: maxHtmlElements } : {});
     const resolvedStylesheets = parsed.stylesheetLinks.map((lnk, idx) => ({
       ...lnk,
       id: `lnk:css:${rel}:${idx}:${lnk.line}`,
-      ...resolveWebReference(rel, lnk.rawTarget, cssSet, cssLower),
+      ...resolveWebReference(rel, lnk.rawTarget, cssSet, cssLower, servedRootContext),
       providerVerified: false,
     }));
     const resolvedNavLinks = parsed.navLinks
       .map((nav, idx) => ({
         ...nav,
         id: `nav:html:${rel}:${idx}:${nav.line}`,
-        ...resolveWebReference(rel, nav.rawTarget, allWebSet, allWebLower),
+        ...resolveWebReference(rel, nav.rawTarget, allWebSet, allWebLower, servedRootContext, { allowDirectoryIndex: true }),
         providerVerified: false,
       }))
       .filter((nav) => nav.status !== "anchor");
     const resolvedScripts = parsed.scriptRefs.map((sc, idx) => ({
       ...sc,
       id: `scr:${rel}:${idx}:${sc.line}`,
-      ...resolveLocalAssetFile(root, rel, sc.rawTarget),
+      ...resolveLocalAssetFile(root, rel, sc.rawTarget, servedRootContext),
       providerVerified: false,
     }));
     const resolvedResources = (parsed.resourceRefs || []).map((rr) => ({
       ...rr,
-      ...resolveLocalAssetFile(root, rel, rr.rawTarget),
+      ...resolveLocalAssetFile(root, rel, rr.rawTarget, servedRootContext),
       providerVerified: false,
     }));
 
@@ -556,7 +469,7 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
 
     htmlInfos.set(rel, {
       id: rel,
-      lineCount: rawEntry.text ? parsed.lineCount : 0,
+      lineCount: rawEntry.lines ? (rawEntry.lines.length ? parsed.lineCount : 0) : rawEntry.text ? parsed.lineCount : 0,
       oversized: rawEntry.oversized,
       parsed,
       stylesheetLinks: resolvedStylesheets,
@@ -1780,6 +1693,8 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
       cssProviderLinksFiles,
       resolvedLocalResources: filesOutput.reduce((s, f) => s + (f.metrics?.localResourcesResolved || 0), 0),
       missingLocalResources: filesOutput.reduce((s, f) => s + (f.metrics?.localResourcesMissing || 0), 0),
+      servedRoots: servedRootContext.roots || [],
+      rejectedServedRoots: servedRootContext.rejectedRoots || [],
     },
     providerNotices,
     workspaceRoot: root,

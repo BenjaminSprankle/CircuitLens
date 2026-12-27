@@ -13,6 +13,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from dataflow_model import DataFlowGraph
+from python_type_helpers import (
+    AMBIGUOUS_TYPE,
+    UNTYPED_FIELD,
+    collect_class_field_info,
+    collect_fn_return_chains,
+    is_property_method,
+)
 
 MUTATING_METHODS = {"append", "extend", "insert", "add", "update", "setdefault"}
 TRANSPARENT_BUILTINS = {
@@ -79,6 +86,7 @@ class ExprResult:
     node_ids: tuple[str, ...] = ()
     class_types: tuple[tuple[str, str], ...] = ()
     certainty: str = "direct"
+    is_external: bool = False
 
 
 @dataclass
@@ -103,6 +111,7 @@ class CallableSpec:
     return_node: str = ""
     return_class_types: set[tuple[str, str]] = field(default_factory=set)
     is_synthetic_init: bool = False
+    is_property: bool = False
 
 
 @dataclass
@@ -116,6 +125,9 @@ class ClassSpec:
     bases: list[tuple[str, str]] = field(default_factory=list)
     methods: dict[str, CallableSpec] = field(default_factory=dict)
     field_nodes: dict[str, str] = field(default_factory=dict)
+    field_class_types: dict[str, tuple[str, str]] = field(default_factory=dict)
+    external_fields: set[str] = field(default_factory=set)
+    property_names: set[str] = field(default_factory=set)
     dataclass_fields: list[tuple[str, ast.expr | None, ast.expr | None]] = field(default_factory=list)
     is_dataclass: bool = False
 
@@ -208,12 +220,40 @@ class PythonDataFlowAnalyzer:
                 continue
             self._register_module_symbols(rel, info, tree)
 
-        # Resolve class bases after all classes are registered
+        # Resolve class bases & provable field types after all classes are registered
+        fn_rets_by_file: dict[str, dict[str, tuple[str, ...]]] = {}
         for cls_spec in self.classes.values():
             for base_expr in cls_spec.node.bases:
                 resolved_cls = self._resolve_class_expr(cls_spec.file, base_expr)
                 if resolved_cls is not None:
                     cls_spec.bases.append(resolved_cls)
+            if cls_spec.file not in fn_rets_by_file:
+                fn_rets_by_file[cls_spec.file] = collect_fn_return_chains(self.files.get(cls_spec.file, {}).get("tree"))
+            cinfo = collect_class_field_info(cls_spec.node, fn_rets_by_file[cls_spec.file])
+            cls_spec.property_names = set(cinfo["propertyNames"])
+            f_info = self.files.get(cls_spec.file, {})
+            for fname, fval in cinfo["fields"].items():
+                if not isinstance(fval, tuple) or not fval:
+                    continue
+                if len(fval) == 1:
+                    if fval[0] in f_info.get("classes", {}):
+                        cls_spec.field_class_types[fname] = (cls_spec.file, fval[0])
+                        continue
+                    res = self._resolve_binding_target(cls_spec.file, fval[0])
+                    if res and res[1] and (res[0], res[1]) in self.classes:
+                        cls_spec.field_class_types[fname] = (res[0], res[1])
+                        continue
+                    imp_b = f_info.get("bindings", {}).get(fval[0])
+                    if imp_b and imp_b.get("status") == "external":
+                        cls_spec.external_fields.add(fname)
+                else:
+                    res = self._resolve_attr_target(cls_spec.file, list(fval), set())
+                    if res and res[0] == "class" and (res[1], res[2]) in self.classes:
+                        cls_spec.field_class_types[fname] = (res[1], res[2])
+                    else:
+                        imp_b = f_info.get("bindings", {}).get(fval[0])
+                        if imp_b and imp_b.get("status") == "external":
+                            cls_spec.external_fields.add(fname)
 
         # Phase 2: Analyze module-level flow first so module constants/vars exist, then functions & methods
         for rel in sorted(self.files.keys()):
@@ -548,6 +588,7 @@ class PythonDataFlowAnalyzer:
                     is_static=is_static,
                     is_classmethod=is_cls,
                 )
+                spec.is_property = is_property_method(item)
                 cls_spec.methods[item.name] = spec
 
         # Synthesize __init__ for @dataclass without explicit __init__
@@ -627,12 +668,93 @@ class PythonDataFlowAnalyzer:
         if not cls_spec:
             return None
         if method_name in cls_spec.methods:
-            return cls_spec.methods[method_name]
+            m = cls_spec.methods[method_name]
+            return None if m.is_property else m
         for base in cls_spec.bases:
             found = self._lookup_method(base, method_name, visited)
             if found is not None:
                 return found
         return None
+
+    def _lookup_field_kind(
+        self,
+        cls_key: tuple[str, str],
+        attr_name: str,
+        visited: set[tuple[str, str]] | None = None,
+    ) -> tuple[str, Any] | None:
+        if visited is None:
+            visited = set()
+        if cls_key in visited:
+            return None
+        visited.add(cls_key)
+        cls_spec = self.classes.get(cls_key)
+        if not cls_spec:
+            return None
+        if attr_name in cls_spec.field_class_types:
+            return ("ws", cls_spec.field_class_types[attr_name])
+        if attr_name in cls_spec.external_fields:
+            return ("ext", None)
+        for base in cls_spec.bases:
+            hit = self._lookup_field_kind(base, attr_name, visited)
+            if hit is not None:
+                return hit
+        return None
+
+    def _walk_receiver_chain(
+        self,
+        file_rel: str,
+        chain_prefix: list[str],
+        env: dict[str, VarBinding],
+        owner_class: tuple[str, str] | None,
+    ) -> tuple[str, tuple[str, str] | None, tuple[str, ...]]:
+        """
+        Walk `chain[:-1]` starting from `self` or a typed binding in `env`.
+        Returns (kind, cls_key, node_ids) where kind is 'ws' | 'ext' | 'unknown'.
+        """
+        if not chain_prefix:
+            return ("unknown", None, ())
+        root = chain_prefix[0]
+        cur_cls: tuple[str, str] | None = None
+        recv_ids: tuple[str, ...] = ()
+        is_ext = False
+
+        if root == "self" and owner_class is not None:
+            cur_cls = owner_class
+            recv_ids = env["self"].node_ids if "self" in env else ()
+        elif root in env:
+            recv_ids = env[root].node_ids
+            if len(env[root].class_types) == 1:
+                cur_cls = env[root].class_types[0]
+            else:
+                return ("unknown", None, recv_ids)
+        else:
+            return ("unknown", None, ())
+
+        for idx, seg in enumerate(chain_prefix[1:]):
+            if is_ext:
+                return ("ext", None, recv_ids)
+            if cur_cls is None:
+                return ("unknown", None, recv_ids)
+            if idx == 0 and root == "self":
+                cls_spec = self.classes.get(cur_cls)
+                if cls_spec and seg in cls_spec.field_nodes:
+                    recv_ids = tuple(dict.fromkeys([cls_spec.field_nodes[seg], *recv_ids]))
+            fhit = self._lookup_field_kind(cur_cls, seg)
+            if not fhit:
+                return ("unknown", None, recv_ids)
+            if fhit[0] == "ext":
+                is_ext = True
+                cur_cls = None
+            elif fhit[0] == "ws":
+                cur_cls = fhit[1]
+            else:
+                return ("unknown", None, recv_ids)
+
+        if is_ext:
+            return ("ext", None, recv_ids)
+        if cur_cls is not None:
+            return ("ws", cur_cls, recv_ids)
+        return ("unknown", None, recv_ids)
 
     # ------------------------------------------------------------------
     # Phase 2: Body Analysis
@@ -1640,6 +1762,20 @@ class PythonDataFlowAnalyzer:
                 return ExprResult((lit_id,), (), "direct")
             return ExprResult(tuple(dict.fromkeys(collected)), (), "inferred")
 
+        if isinstance(expr, ast.Await):
+            return self._eval_expr(
+                expr.value,
+                file_rel=file_rel,
+                scope_name=scope_name,
+                scope_id=scope_id,
+                env=env,
+                local_assigned=local_assigned,
+                globals_decl=globals_decl,
+                owner_class=owner_class,
+                preferred_target_symbol=preferred_target_symbol,
+                materialize_constants=materialize_constants,
+            )
+
         if isinstance(expr, ast.Attribute):
             # self.attr inside class method
             if isinstance(expr.value, ast.Name) and expr.value.id == "self" and owner_class is not None:
@@ -1648,7 +1784,10 @@ class PythonDataFlowAnalyzer:
                     fnode = self._get_or_create_field_node(cls_spec, expr.attr, line)
                     self_ids = env["self"].node_ids if "self" in env else ()
                     combined = tuple(dict.fromkeys([fnode, *self_ids]))
-                    return ExprResult(combined, (), "direct")
+                    fhit = self._lookup_field_kind(owner_class, expr.attr)
+                    cls_types = (fhit[1],) if fhit and fhit[0] == "ws" else ()
+                    is_ext = bool(fhit and fhit[0] == "ext")
+                    return ExprResult(combined, cls_types, "direct", is_external=is_ext)
             chain = _attr_chain(expr)
             if chain:
                 res = self._resolve_attr_target(file_rel, chain, local_assigned)
@@ -1657,6 +1796,12 @@ class PythonDataFlowAnalyzer:
                     b = self.module_envs.get(t_file, {}).get(t_sym)
                     if b:
                         return ExprResult(b.node_ids, b.class_types, "direct")
+                if len(chain) >= 2:
+                    rkind, rcls, rids = self._walk_receiver_chain(file_rel, chain, env, owner_class)
+                    if rkind == "ws" and rcls is not None:
+                        return ExprResult(rids, (rcls,), "inferred" if rids else "direct")
+                    if rkind == "ext":
+                        return ExprResult(rids, (), "inferred" if rids else "direct", is_external=True)
             base_res = self._eval_expr(
                 expr.value,
                 file_rel=file_rel,
@@ -2262,33 +2407,27 @@ class PythonDataFlowAnalyzer:
                     preferred_target_symbol=preferred_target_symbol,
                 )
 
-        # Check direct instance method call on `self.method(...)` or typed local `obj.method(...)`
+        # Check direct or nested instance method call (`self.method(...)`, `self.worker.run(...)`, `obj.worker.run(...)`)
+        walked_kind, walked_cls, walked_recv_ids = self._walk_receiver_chain(file_rel, chain[:-1], env, owner_class)
+        if walked_kind == "ws" and walked_cls is not None:
+            mspec = self._lookup_method(walked_cls, chain[-1])
+            if mspec is not None:
+                return self._invoke_callable_spec(
+                    mspec,
+                    call=call,
+                    file_rel=file_rel,
+                    scope_name=scope_name,
+                    scope_id=scope_id,
+                    env=env,
+                    local_assigned=local_assigned,
+                    globals_decl=globals_decl,
+                    owner_class=owner_class,
+                    preferred_target_symbol=preferred_target_symbol,
+                    receiver_node_ids=walked_recv_ids,
+                )
+
         if len(chain) == 2:
             recv_name, method_name = chain
-            recv_class: tuple[str, str] | None = None
-            if recv_name == "self" and owner_class is not None:
-                recv_class = owner_class
-            elif recv_name in env and len(env[recv_name].class_types) == 1:
-                recv_class = env[recv_name].class_types[0]
-
-            if recv_class is not None:
-                mspec = self._lookup_method(recv_class, method_name)
-                if mspec is not None:
-                    recv_ids = env[recv_name].node_ids if recv_name in env else ()
-                    return self._invoke_callable_spec(
-                        mspec,
-                        call=call,
-                        file_rel=file_rel,
-                        scope_name=scope_name,
-                        scope_id=scope_id,
-                        env=env,
-                        local_assigned=local_assigned,
-                        globals_decl=globals_decl,
-                        owner_class=owner_class,
-                        preferred_target_symbol=preferred_target_symbol,
-                        receiver_node_ids=recv_ids,
-                    )
-
             # Mutating container method like `readings.append(item)`
             if method_name in MUTATING_METHODS and recv_name in env:
                 arg_ids = eval_all_args()
@@ -2333,15 +2472,15 @@ class PythonDataFlowAnalyzer:
                 all_ids = tuple(dict.fromkeys(list(recv_ids) + arg_ids))
                 return ExprResult(all_ids, (), "inferred" if all_ids else "direct")
 
-        # External module call (`json.loads(...)`) vs unresolved receiver call (`adapter.transform(...)`)
+        # External module/field call (`json.loads(...)`, `self.path.read_text()`) vs unresolved receiver call
         f_info = self.files.get(file_rel, {})
         imp_rec = f_info.get("bindings", {}).get(root_name)
-        is_external = bool(imp_rec and imp_rec.get("status") == "external")
+        is_external = (walked_kind == "ext") or bool(imp_rec and imp_rec.get("status") == "external")
         if imp_rec and imp_rec.get("module") == "importlib" and len(chain) >= 2 and chain[1] == "import_module":
             is_external = False
 
-        recv_ids: tuple[str, ...] = ()
-        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in env:
+        recv_ids: tuple[str, ...] = walked_recv_ids
+        if not recv_ids and isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in env:
             recv_ids = env[func.value.id].node_ids
         arg_ids = eval_all_args()
         all_inputs = list(dict.fromkeys(list(recv_ids) + arg_ids))
@@ -2359,7 +2498,7 @@ class PythonDataFlowAnalyzer:
             certainty=cert,
             boundary_kind=boundary_kind,
             evidence=(
-                f"stdlib call {call_text}"
+                f"stdlib/external call {call_text}"
                 if is_external
                 else f"unresolved call {call_text} (receiver type not established statically)"
             ),

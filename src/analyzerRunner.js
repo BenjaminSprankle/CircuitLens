@@ -5,10 +5,13 @@ const { analyzeCppWorkspace } = require("./cppAnalyzer");
 const { analyzeJsWorkspace, analyzeTsWorkspace, analyzeJsTsWorkspace } = require("./jsAnalyzer");
 const { analyzeJavaWorkspace } = require("./javaAnalyzer");
 const { analyzeWebWorkspace, inspectSingleWebFile } = require("./webAnalyzer");
-const { linkExplicitCrossLanguageBindings, linkPythonWebResourceRefs, linkHtmlScriptRefs } = require("./crossLangBindings");
+const { discoverServedRoots } = require("./webRootResolver");
+const { linkExplicitCrossLanguageBindings, linkPythonWebResourceRefs, linkHtmlScriptRefs, linkJsWebNavRefs } = require("./crossLangBindings");
+const { linkIntegrationBindings } = require("./integrationBindings");
 const { ProviderRuntime } = require("./providerRuntime");
 const { enrichPythonGraphWithProvider } = require("./pythonProviderEnricher");
 const { formatLanguageLabel } = require("./languageAdapters");
+const { addDynamicWires } = require("./dynamicWires");
 
 const MAX_ANALYZER_STREAM_BYTES = 512 * 1024 * 1024;
 const ANALYZER_TIMEOUT_MS = 180000;
@@ -321,6 +324,12 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
   const javaGraph = graphsBySlot.java ? tagGraphLanguage(graphsBySlot.java, "java") : null;
   const webGraph = graphsBySlot.web || null;
 
+  const servedRootContext = options.servedRootContext || discoverServedRoots(workspaceRoot, options);
+  if (webGraph && webGraph.webStatus && Array.isArray(servedRootContext?.roots)) {
+    webGraph.webStatus.servedRoots = servedRootContext.roots;
+    webGraph.webStatus.rejectedServedRoots = servedRootContext.rejectedRoots || [];
+  }
+
   const extraEdges = [];
   if (pyGraph && cppGraph) {
     const linked = linkExplicitCrossLanguageBindings(pyGraph, cppGraph, workspaceRoot);
@@ -331,13 +340,34 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
     extraEdges.push(...(resLinked.extraEdges || []));
   }
   if (webGraph && jsGraph) {
-    const scriptLinked = linkHtmlScriptRefs(webGraph, jsGraph);
+    const scriptLinked = linkHtmlScriptRefs(webGraph, jsGraph, servedRootContext);
     extraEdges.push(...(scriptLinked.extraEdges || []));
   }
+  if (jsGraph && webGraph) {
+    const navLinked = linkJsWebNavRefs(jsGraph, webGraph, servedRootContext);
+    extraEdges.push(...(navLinked.extraEdges || []));
+  }
+
+  const activeGraphsPre = [pyGraph, cppGraph, jsGraph, javaGraph, webGraph].filter(Boolean);
+  const activeLangsPre = new Set(activeGraphsPre.flatMap((g) => g.languages || []));
+  const intLinked = linkIntegrationBindings(
+    { pyGraph, cppGraph, jsGraph, javaGraph, webGraph },
+    workspaceRoot,
+    activeLangsPre
+  );
+  extraEdges.push(...(intLinked.extraEdges || []));
 
   const activeGraphs = [pyGraph, cppGraph, jsGraph, javaGraph, webGraph].filter(Boolean);
   if (activeGraphs.length === 1) {
-    return applySingleDiscoveryMetadata(activeGraphs[0], discovery, maxFiles, {
+    const single = activeGraphs[0];
+    if (extraEdges.length > 0) {
+      single.workspaceEdges = [
+        ...(single.workspaceEdges || []),
+        ...extraEdges,
+      ].sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target) || a.kind.localeCompare(b.kind));
+      if (single.summary) single.summary.workspaceEdgeCount = single.workspaceEdges.length;
+    }
+    return applySingleDiscoveryMetadata(single, discovery, maxFiles, {
       partialFailure: Boolean(options.partialFailure),
     });
   }
@@ -475,6 +505,7 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
     },
     files,
     workspaceEdges,
+    dynamicWireEvidence: pyGraph?.dynamicWireEvidence || [],
     hierarchy: {
       definitions,
       entrySeeds,
@@ -485,8 +516,20 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
   };
 }
 
-async function runPythonAnalyzedAndEnriched(workspaceRoot, pyOpts, runtime) {
-  const pyGraph = tagGraphLanguage(await runPythonWorkspaceAnalyzer(workspaceRoot, pyOpts), "python");
+async function runPythonAnalyzedAndEnriched(workspaceRoot, pyOpts, runtime, pyFilesHint = null) {
+  const incCache = pyOpts.incrementalCache || null;
+  let pyGraph = null;
+  let fp = null;
+  if (incCache && Array.isArray(pyFilesHint) && pyFilesHint.length > 0 && !pyOpts.skipPythonCache) {
+    fp = incCache.buildPythonFingerprint(workspaceRoot, pyFilesHint, pyOpts);
+    pyGraph = incCache.getCachedPythonGraph(fp);
+  }
+  if (!pyGraph) {
+    pyGraph = tagGraphLanguage(await runPythonWorkspaceAnalyzer(workspaceRoot, pyOpts), "python");
+    if (incCache && fp && !pyGraph.truncated && !pyGraph.error) {
+      incCache.setCachedPythonGraph(fp, pyGraph);
+    }
+  }
   if (runtime && pyOpts.vscode?.commands?.executeCommand && !pyOpts.skipPythonProviderEnrich) {
     await enrichPythonGraphWithProvider(pyGraph, workspaceRoot, { ...pyOpts, providerRuntime: runtime });
   }
@@ -521,7 +564,18 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
   const runtime =
     options.providerRuntime ||
     (options.vscode ? new ProviderRuntime({ vscode: options.vscode }) : null);
-  const analysisOpts = runtime ? { ...options, providerRuntime: runtime } : options;
+  const incCache = options.incrementalCache || null;
+  const baseServedRootContext = incCache
+    ? incCache.getConfigCached(
+        "servedRoots",
+        workspaceRoot,
+        JSON.stringify(options.webRoots || []),
+        () => discoverServedRoots(workspaceRoot, options)
+      )
+    : discoverServedRoots(workspaceRoot, options);
+  const analysisOpts = runtime
+    ? { ...options, providerRuntime: runtime, servedRootContext: baseServedRootContext }
+    : { ...options, servedRootContext: baseServedRootContext };
 
   const discovery = discoverWorkspaceFiles(workspaceRoot, {
     maxFiles,
@@ -640,7 +694,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       };
       tasks.push({
         slot: "python",
-        promise: runPythonAnalyzedAndEnriched(workspaceRoot, pyOpts, runtime),
+        promise: runPythonAnalyzedAndEnriched(workspaceRoot, pyOpts, runtime, discovery.pythonFiles),
       });
     }
     if (needCpp) {
@@ -750,8 +804,40 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       throw firstError || new Error("All workspace analyzers failed.");
     }
 
+    const dynamicMounts = [
+      ...(Array.isArray(fulfilled.python?.servedMounts) ? fulfilled.python.servedMounts : []),
+      ...(Array.isArray(fulfilled.jsts?.servedMounts) ? fulfilled.jsts.servedMounts : []),
+    ];
+    let mergedServedContext = baseServedRootContext;
+    if (dynamicMounts.length > 0) {
+      mergedServedContext = discoverServedRoots(workspaceRoot, {
+        ...options,
+        extraServedRoots: dynamicMounts,
+      });
+      if (
+        fulfilled.web &&
+        (mergedServedContext.roots || []).length > (baseServedRootContext.roots || []).length
+      ) {
+        const webBudget = (discovery.htmlMaxFiles || 0) + (discovery.cssMaxFiles || 0) || maxFiles;
+        const webTotal = (discovery.totalHtml || 0) + (discovery.totalCss || 0);
+        const webTruncated =
+          (discovery.totalHtml || 0) > (discovery.htmlMaxFiles || maxFiles) ||
+          (discovery.totalCss || 0) > (discovery.cssMaxFiles || maxFiles);
+        fulfilled.web = await analyzeWebWorkspace(workspaceRoot, discovery.htmlFiles, discovery.cssFiles, {
+          ...analysisOpts,
+          servedRootContext: mergedServedContext,
+          maxFiles: webBudget,
+          truncated: webTruncated,
+          totalDiscoveredFiles: webTotal,
+        });
+      }
+    }
+
     const merged = mergeMultiLanguageGraphs(fulfilled, workspaceRoot, discovery, maxFiles, {
       partialFailure: failedNotices.length > 0,
+      servedRootContext: mergedServedContext,
+      webRoots: options.webRoots,
+      vscode: options.vscode,
     });
     if (failedNotices.length > 0) {
       merged.providerNotices = [...(merged.providerNotices || []), ...failedNotices];
@@ -760,7 +846,13 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
   }
 
   if (discovery.mode === "python") {
-    const pyGraph = await runPythonAnalyzedAndEnriched(workspaceRoot, analysisOpts, runtime);
+    const pyGraph = await runPythonAnalyzedAndEnriched(workspaceRoot, analysisOpts, runtime, discovery.pythonFiles);
+    const pyInt = linkIntegrationBindings({ pyGraph }, workspaceRoot, new Set(["python"]));
+    if (pyInt.extraEdges.length > 0) {
+      pyGraph.workspaceEdges = [...(pyGraph.workspaceEdges || []), ...pyInt.extraEdges]
+        .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target) || a.kind.localeCompare(b.kind));
+      if (pyGraph.summary) pyGraph.summary.workspaceEdgeCount = pyGraph.workspaceEdges.length;
+    }
     pyGraph.unsupportedFilesCount = discovery.unsupportedCount || 0;
     if (discovery.bothLanguagesPresent) {
       pyGraph.otherLanguageAvailable = "cpp";
@@ -822,6 +914,12 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       }),
       "javascript"
     );
+    const jsInt = linkIntegrationBindings({ jsGraph }, workspaceRoot, new Set(["javascript"]));
+    if (jsInt.extraEdges.length > 0) {
+      jsGraph.workspaceEdges = [...(jsGraph.workspaceEdges || []), ...jsInt.extraEdges]
+        .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target) || a.kind.localeCompare(b.kind));
+      if (jsGraph.summary) jsGraph.summary.workspaceEdgeCount = jsGraph.workspaceEdges.length;
+    }
     applySingleDiscoveryMetadata(jsGraph, discovery, maxFiles);
     if (discovery.bothLanguagesPresent) {
       const other = (discovery.presentLanguages || []).find((l) => l !== "javascript");
@@ -850,6 +948,12 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       }),
       "typescript"
     );
+    const tsInt = linkIntegrationBindings({ jsGraph: tsGraph }, workspaceRoot, new Set(["typescript"]));
+    if (tsInt.extraEdges.length > 0) {
+      tsGraph.workspaceEdges = [...(tsGraph.workspaceEdges || []), ...tsInt.extraEdges]
+        .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target) || a.kind.localeCompare(b.kind));
+      if (tsGraph.summary) tsGraph.summary.workspaceEdgeCount = tsGraph.workspaceEdges.length;
+    }
     applySingleDiscoveryMetadata(tsGraph, discovery, maxFiles);
     if (discovery.bothLanguagesPresent) {
       const other = (discovery.presentLanguages || []).find((l) => l !== "typescript");
@@ -878,6 +982,12 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       }),
       "java"
     );
+    const javaInt = linkIntegrationBindings({ javaGraph }, workspaceRoot, new Set(["java"]));
+    if (javaInt.extraEdges.length > 0) {
+      javaGraph.workspaceEdges = [...(javaGraph.workspaceEdges || []), ...javaInt.extraEdges]
+        .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target) || a.kind.localeCompare(b.kind));
+      if (javaGraph.summary) javaGraph.summary.workspaceEdgeCount = javaGraph.workspaceEdges.length;
+    }
     applySingleDiscoveryMetadata(javaGraph, discovery, maxFiles);
     if (discovery.bothLanguagesPresent) {
       const other = (discovery.presentLanguages || []).find((l) => l !== "java");
@@ -1063,8 +1173,14 @@ async function inspectWorkspaceFile(workspaceRoot, relPath, options = {}) {
   );
 }
 
+async function analyzeWorkspaceWithWires(workspaceRoot, options = {}) {
+  const graph = await analyzeWorkspace(workspaceRoot, options);
+  if (typeof options.shouldCancel === "function" && options.shouldCancel()) throw new Error("Scan cancelled");
+  return addDynamicWires(graph, workspaceRoot, options);
+}
+
 module.exports = {
-  analyzeWorkspace,
+  analyzeWorkspace: analyzeWorkspaceWithWires,
   inspectWorkspaceFile,
   getPythonCandidates,
   MAX_ANALYZER_STREAM_BYTES,

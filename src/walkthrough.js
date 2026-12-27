@@ -335,21 +335,29 @@ function describeOutgoing(outEdges, level, fileLang = null) {
       : "Does not import or call other scanned project files.";
   }
   const byTarget = new Map();
+  const integrationTags = new Map();
   for (const e of outEdges) {
     if (!byTarget.has(e.target)) {
       byTarget.set(e.target, new Set());
     }
     const syms = byTarget.get(e.target);
     for (const s of e.symbols || []) syms.add(s);
+    if (e.kind === "http_endpoint") integrationTags.set(e.target, "HTTP endpoint");
+    else if (e.kind === "sse_stream") integrationTags.set(e.target, "SSE stream");
+    else if (e.kind === "subprocess") integrationTags.set(e.target, e.launchState === "configured" ? "configured subprocess target" : "subprocess");
+    else if (e.kind === "native_lib") integrationTags.set(e.target, "native shared lib");
   }
   const pieces = [];
   for (const [target, syms] of byTarget.entries()) {
     const list = Array.from(syms).slice(0, 3);
+    const iTag = integrationTags.get(target);
     if (lvl === "beginner") {
       const targetName = formatModuleShortName(target);
-      pieces.push(list.length > 0 ? `${targetName} (for ${joinNaturalList(list.map(formatTargetWords))})` : targetName);
+      const roleNote = iTag ? ` via ${iTag}` : list.length > 0 ? ` (for ${joinNaturalList(list.map(formatTargetWords))})` : "";
+      pieces.push(`${targetName}${roleNote}`);
     } else {
-      pieces.push(list.length > 0 ? `${target} (${list.join(", ")})` : target);
+      const tagStr = iTag ? `${iTag}: ` : "";
+      pieces.push(list.length > 0 ? `${target} (${tagStr}${list.join(", ")})` : `${target}${iTag ? ` (${iTag})` : ""}`);
     }
     if (pieces.length >= 5) break;
   }
@@ -1918,7 +1926,9 @@ function buildFileWalkthrough(file, dataFlowOrIndex = null, options = {}) {
     const details = outputs.slice(0, 5).map((o) => ({
       label: level === "beginner" ? formatReadableName(o.name) : o.name,
       text:
-        o.kind === "output_resource"
+        o.kind === "output_http" || o.kind === "output_sse" || o.kind === "output_subprocess" || o.kind === "output_native"
+          ? `${o.detail || o.label || o.targetFile || ""}${o.evidence ? ` [evidence: ${o.evidence}]` : ""}`
+          : o.kind === "output_resource"
           ? o.isDefault
             ? level === "beginner"
               ? `Uses ${o.targetFile || o.name} as a default local file path (may vary at runtime).`
@@ -2389,6 +2399,18 @@ function buildFunctionWalkthrough(file, callableId, graph, options = {}) {
       text: `Showing the first ${callable.steps.length} of ${callable.limits.totalTopOps} top-level statements to stay concise.`,
       filePath: file.path,
       line: callable.line,
+    });
+  }
+  const candidateWires = [
+    ...(file.internal?.edges || []),
+    ...(graph?.workspaceEdges || []).filter(e => e.source === file.id),
+  ].filter(e => e.kind === "dynamic_call" && e.sourceDefId === callable.id);
+  for (const wire of candidateWires) {
+    stepDetails.push({
+      label: `Dynamic candidate from L${wire.line}`,
+      text: `${wire.label} at ${wire.targetFile}:L${wire.targetLine}. Runtime selection is unknown.`,
+      filePath: wire.targetFile,
+      line: wire.targetLine,
     });
   }
 

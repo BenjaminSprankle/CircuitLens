@@ -112,10 +112,21 @@ function findLineMatchedSteps(stepList, line1, targetHint, visitor) {
   }
 }
 
+const _wsEdgeIndexByGraph = new WeakMap();
+
 function addOrUpdateWsEdge(graph, source, target, kind, symbol, line, detail) {
   if (!source || !target || source === target) return;
   graph.workspaceEdges = Array.isArray(graph.workspaceEdges) ? graph.workspaceEdges : [];
-  let edge = graph.workspaceEdges.find((e) => e.source === source && e.target === target && e.kind === kind);
+  let edgeMap = _wsEdgeIndexByGraph.get(graph);
+  if (!edgeMap) {
+    edgeMap = new Map();
+    for (const existing of graph.workspaceEdges) {
+      if (existing) edgeMap.set(`${existing.source}->${existing.target}:${existing.kind}`, existing);
+    }
+    _wsEdgeIndexByGraph.set(graph, edgeMap);
+  }
+  const mapKey = `${source}->${target}:${kind}`;
+  let edge = edgeMap.get(mapKey);
   if (!edge) {
     edge = {
       id: `ws:${source}->${target}:${kind}`,
@@ -129,6 +140,7 @@ function addOrUpdateWsEdge(graph, source, target, kind, symbol, line, detail) {
       detail: detail || `${kind} relationship from ${source} to ${target}`,
     };
     graph.workspaceEdges.push(edge);
+    edgeMap.set(mapKey, edge);
   }
   if (symbol && !edge.symbols.includes(symbol)) edge.symbols.push(symbol);
   if (Number.isInteger(line) && !edge.lines.includes(line)) {

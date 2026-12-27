@@ -15,6 +15,15 @@ import builtins
 from collections import defaultdict
 from typing import Any
 
+from python_type_helpers import (
+    AMBIGUOUS_TYPE as _HELPER_AMBIGUOUS_TYPE,
+    UNTYPED_FIELD,
+    collect_class_field_info,
+    collect_fn_return_chains,
+    extract_type_chain,
+    is_property_method,
+)
+
 BUILTINS_SET = set(dir(builtins)) | {"super"}
 TRIVIAL_BUILTINS = {
     "abs", "all", "any", "ascii", "bin", "bool", "breakpoint", "bytearray", "bytes",
@@ -200,10 +209,11 @@ def _build_raw_call_record(
     owner_class: str,
     local_vars: set[str],
     nested_defs: dict[str, str],
-    var_types: dict[str, str],
+    var_types: dict[str, Any],
     top_functions: dict[str, Any],
     top_classes: dict[str, Any],
     bindings: dict[str, Any],
+    class_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     line = getattr(call, "lineno", 1)
     col = (getattr(call, "col_offset", 0) or 0) + 1
@@ -337,31 +347,43 @@ def _build_raw_call_record(
         }
 
     # Dotted attribute call: root.attr(...)
-    if root == "self" and owner_class:
+    if root in ("self", "cls") and owner_class:
+        if len(chain) == 2:
+            cinfo = (class_fields or {}).get(owner_class)
+            if cinfo and chain[1] in cinfo.get("propertyNames", ()):
+                return {
+                    "kind": "call",
+                    "line": line,
+                    "column": col,
+                    "label": f"{full}()",
+                    "resolution": "unresolved",
+                    "detail": f"'{chain[1]}' on '{owner_class}' is a @property, not a callable method",
+                }
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": full,
+                "resolution": "self_method",
+                "ownerClass": owner_class,
+                "methodName": chain[1],
+                "chain": chain,
+            }
         return {
             "kind": "call",
             "line": line,
             "column": col,
             "label": full,
-            "resolution": "self_method",
+            "resolution": "nested_field_call",
+            "rootKind": "self",
             "ownerClass": owner_class,
-            "methodName": chain[1],
-            "chain": chain,
-        }
-    if root == "cls" and owner_class:
-        return {
-            "kind": "call",
-            "line": line,
-            "column": col,
-            "label": full,
-            "resolution": "self_method",
-            "ownerClass": owner_class,
-            "methodName": chain[1],
             "chain": chain,
         }
     if root in var_types:
         vtype = var_types[root]
         if vtype == AMBIGUOUS_TYPE:
+            if chain[-1] in COMMON_VALUE_METHODS:
+                return None
             return {
                 "kind": "call",
                 "line": line,
@@ -370,14 +392,26 @@ def _build_raw_call_record(
                 "resolution": "unresolved",
                 "detail": f"Ambiguous receiver type for '{root}' across branches; target not guessed",
             }
+        if len(chain) == 2:
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": full,
+                "resolution": "typed_method",
+                "typeExpr": vtype,
+                "typeName": vtype[-1] if isinstance(vtype, (tuple, list)) and len(vtype) >= 1 else str(vtype),
+                "methodName": chain[1],
+                "chain": chain,
+            }
         return {
             "kind": "call",
             "line": line,
             "column": col,
             "label": full,
-            "resolution": "typed_method",
-            "typeName": vtype,
-            "methodName": chain[1],
+            "resolution": "nested_field_call",
+            "rootKind": "typed",
+            "typeExpr": vtype,
             "chain": chain,
         }
     if root in local_vars:
@@ -391,16 +425,27 @@ def _build_raw_call_record(
             "resolution": "unresolved",
             "detail": f"Instance/local method call '{full}()' cannot be safely typed statically",
         }
-    if root in top_classes and len(chain) == 2:
+    if root in top_classes:
+        if len(chain) == 2:
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": full,
+                "resolution": "class_method",
+                "targetFile": rel,
+                "className": root,
+                "methodName": chain[1],
+            }
         return {
             "kind": "call",
             "line": line,
             "column": col,
             "label": full,
-            "resolution": "class_method",
-            "targetFile": rel,
-            "className": root,
-            "methodName": chain[1],
+            "resolution": "nested_field_call",
+            "rootKind": "class",
+            "typeExpr": ("type", root),
+            "chain": chain,
         }
     if root in bindings:
         return {
@@ -432,17 +477,19 @@ def _extract_steps_from_stmts(
     parent_def_id: str,
     local_vars: set[str],
     outer_nested: dict[str, str],
-    initial_var_types: dict[str, str],
+    initial_var_types: dict[str, Any],
     top_functions: dict[str, Any],
     top_classes: dict[str, Any],
     bindings: dict[str, Any],
     out_defs: list[dict[str, Any]],
     used_def_ids: set[str],
+    class_fields: dict[str, Any] | None = None,
+    fn_returns: dict[str, tuple[str, ...]] | None = None,
     depth: int = 0,
 ) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     nested_defs = dict(outer_nested)
-    var_types = dict(initial_var_types)
+    var_types: dict[str, Any] = dict(initial_var_types)
 
     # Pre-register nested functions at this statement block level (preserving uniqueness)
     local_nested_nodes: dict[int, tuple[ast.FunctionDef | ast.AsyncFunctionDef, str]] = {}
@@ -493,36 +540,70 @@ def _extract_steps_from_stmts(
                 top_functions=top_functions,
                 top_classes=top_classes,
                 bindings=bindings,
+                class_fields=class_fields,
             )
             if rec is not None:
                 steps.append(rec)
 
+    def infer_rhs_type_expr(val: ast.AST | None) -> Any | None:
+        if val is None:
+            return None
+        is_await = isinstance(val, ast.Await)
+        inner = val.value if is_await else val
+        if isinstance(inner, ast.Call):
+            ch = _attr_chain(inner.func)
+            if not ch:
+                return None
+            if ch[-1] in ("CDLL", "WinDLL", "OleDLL", "PyDLL", "LoadLibrary", "dlopen"):
+                return None
+            if len(ch) == 1:
+                if ch[0] in local_vars or ch[0] in nested_defs:
+                    return None
+                if not is_await and ch[0] in top_classes:
+                    return ("type", ch[0])
+                if fn_returns and ch[0] in fn_returns:
+                    return ("type",) + fn_returns[ch[0]]
+                if ch[0] in bindings:
+                    return ("ret_call" if is_await else "call_or_ctor", ch[0])
+                return None
+            if ch[0] in ("self", "cls") and owner_class:
+                return ("ret_self", owner_class, *ch[1:])
+            if ch[0] in var_types and var_types[ch[0]] != AMBIGUOUS_TYPE:
+                return ("ret_var", var_types[ch[0]], *ch[1:])
+            if ch[0] not in local_vars and ch[0] in bindings:
+                return ("ret_bind" if is_await else "bind_call_or_ctor", *ch)
+            return None
+        if isinstance(inner, ast.Attribute) and not is_await:
+            ch = _attr_chain(inner)
+            if not ch or len(ch) < 2:
+                return None
+            if ch[0] in ("self", "cls") and owner_class:
+                return ("field_self", owner_class, *ch[1:])
+            if ch[0] in var_types and var_types[ch[0]] != AMBIGUOUS_TYPE:
+                return ("field_var", var_types[ch[0]], *ch[1:])
+        return None
+
+    def assign_var_type(target_map: dict[str, Any], var_name: str, new_type: Any | None) -> None:
+        if new_type is not None:
+            prev = target_map.get(var_name)
+            if prev is None:
+                target_map[var_name] = new_type
+            elif prev != new_type:
+                target_map[var_name] = AMBIGUOUS_TYPE
+        else:
+            target_map[var_name] = AMBIGUOUS_TYPE
+
     def update_var_types_from_assign(stmt: ast.stmt) -> None:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
             var_name = stmt.targets[0].id
-            new_type: str | None = None
-            if isinstance(stmt.value, ast.Call):
-                ch = _attr_chain(stmt.value.func)
-                if ch and len(ch) == 1 and (ch[0] in top_classes or ch[0] in bindings):
-                    new_type = ch[0]
-            if new_type:
-                prev = var_types.get(var_name)
-                if prev is None:
-                    var_types[var_name] = new_type
-                elif prev != new_type:
-                    var_types[var_name] = AMBIGUOUS_TYPE
-            else:
-                if var_name in var_types:
-                    var_types[var_name] = AMBIGUOUS_TYPE
+            assign_var_type(var_types, var_name, infer_rhs_type_expr(stmt.value))
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             var_name = stmt.target.id
-            ch = _attr_chain(stmt.annotation)
-            if ch and len(ch) == 1 and (ch[0] in top_classes or ch[0] in bindings):
-                prev = var_types.get(var_name)
-                if prev is None:
-                    var_types[var_name] = ch[0]
-                elif prev != ch[0]:
-                    var_types[var_name] = AMBIGUOUS_TYPE
+            tc = extract_type_chain(stmt.annotation)
+            if tc and tc[0] not in local_vars and (tc[0] in top_classes or tc[0] in bindings):
+                assign_var_type(var_types, var_name, ("type",) + tc)
+            else:
+                var_types[var_name] = AMBIGUOUS_TYPE
 
     for idx, st in enumerate(stmts):
         if (
@@ -575,6 +656,8 @@ def _extract_steps_from_stmts(
                     bindings=bindings,
                     out_defs=out_defs,
                     used_def_ids=used_def_ids,
+                    class_fields=class_fields,
+                    fn_returns=fn_returns,
                     depth=depth + 1,
                 )
             continue
@@ -587,7 +670,7 @@ def _extract_steps_from_stmts(
                 continue
             # Unroll if / elif / else chain
             branches: list[dict[str, Any]] = []
-            branch_vtypes: list[dict[str, str]] = []
+            branch_vtypes: list[dict[str, Any]] = []
             cur_if: ast.If | None = st
             is_first = True
             while cur_if is not None:
@@ -609,6 +692,8 @@ def _extract_steps_from_stmts(
                     bindings=bindings,
                     out_defs=out_defs,
                     used_def_ids=used_def_ids,
+                    class_fields=class_fields,
+                    fn_returns=fn_returns,
                     depth=depth,
                 )
                 branches.append({
@@ -620,15 +705,10 @@ def _extract_steps_from_stmts(
                 bm = dict(var_types)
                 for b_st in cur_if.body:
                     if isinstance(b_st, ast.Assign) and len(b_st.targets) == 1 and isinstance(b_st.targets[0], ast.Name):
-                        vname = b_st.targets[0].id
-                        if isinstance(b_st.value, ast.Call):
-                            ch = _attr_chain(b_st.value.func)
-                            if ch and len(ch) == 1 and (ch[0] in top_classes or ch[0] in bindings):
-                                bm[vname] = ch[0]
-                            else:
-                                bm[vname] = AMBIGUOUS_TYPE
-                        else:
-                            bm[vname] = AMBIGUOUS_TYPE
+                        assign_var_type(bm, b_st.targets[0].id, infer_rhs_type_expr(b_st.value))
+                    elif isinstance(b_st, ast.AnnAssign) and isinstance(b_st.target, ast.Name):
+                        tc = extract_type_chain(b_st.annotation)
+                        assign_var_type(bm, b_st.target.id, ("type",) + tc if tc and tc[0] not in local_vars and (tc[0] in top_classes or tc[0] in bindings) else None)
                 branch_vtypes.append(bm)
 
                 if len(cur_if.orelse) == 1 and isinstance(cur_if.orelse[0], ast.If):
@@ -650,6 +730,8 @@ def _extract_steps_from_stmts(
                             bindings=bindings,
                             out_defs=out_defs,
                             used_def_ids=used_def_ids,
+                            class_fields=class_fields,
+                            fn_returns=fn_returns,
                             depth=depth,
                         )
                         branches.append({
@@ -660,15 +742,10 @@ def _extract_steps_from_stmts(
                         em = dict(var_types)
                         for b_st in cur_if.orelse:
                             if isinstance(b_st, ast.Assign) and len(b_st.targets) == 1 and isinstance(b_st.targets[0], ast.Name):
-                                vname = b_st.targets[0].id
-                                if isinstance(b_st.value, ast.Call):
-                                    ch = _attr_chain(b_st.value.func)
-                                    if ch and len(ch) == 1 and (ch[0] in top_classes or ch[0] in bindings):
-                                        em[vname] = ch[0]
-                                    else:
-                                        em[vname] = AMBIGUOUS_TYPE
-                                else:
-                                    em[vname] = AMBIGUOUS_TYPE
+                                assign_var_type(em, b_st.targets[0].id, infer_rhs_type_expr(b_st.value))
+                            elif isinstance(b_st, ast.AnnAssign) and isinstance(b_st.target, ast.Name):
+                                tc = extract_type_chain(b_st.annotation)
+                                assign_var_type(em, b_st.target.id, ("type",) + tc if tc and tc[0] not in local_vars and (tc[0] in top_classes or tc[0] in bindings) else None)
                         branch_vtypes.append(em)
                     cur_if = None
 
@@ -686,6 +763,7 @@ def _extract_steps_from_stmts(
 
         if isinstance(st, ast.Try) or (hasattr(ast, "TryStar") and isinstance(st, ast.TryStar)):
             t_branches: list[dict[str, Any]] = []
+            branch_vts: list[dict[str, Any]] = []
             body_steps = _extract_steps_from_stmts(
                 st.body,
                 rel=rel,
@@ -700,6 +778,8 @@ def _extract_steps_from_stmts(
                 bindings=bindings,
                 out_defs=out_defs,
                 used_def_ids=used_def_ids,
+                class_fields=class_fields,
+                fn_returns=fn_returns,
                 depth=depth,
             )
             t_branches.append({"label": "try", "line": st.lineno, "steps": body_steps})
@@ -720,6 +800,8 @@ def _extract_steps_from_stmts(
                     bindings=bindings,
                     out_defs=out_defs,
                     used_def_ids=used_def_ids,
+                    class_fields=class_fields,
+                    fn_returns=fn_returns,
                     depth=depth,
                 )
                 t_branches.append({"label": hlbl, "line": h.lineno, "steps": h_steps})
@@ -738,6 +820,8 @@ def _extract_steps_from_stmts(
                     bindings=bindings,
                     out_defs=out_defs,
                     used_def_ids=used_def_ids,
+                    class_fields=class_fields,
+                    fn_returns=fn_returns,
                     depth=depth,
                 )
                 t_branches.append({"label": "else", "line": st.orelse[0].lineno, "steps": o_steps})
@@ -756,9 +840,17 @@ def _extract_steps_from_stmts(
                     bindings=bindings,
                     out_defs=out_defs,
                     used_def_ids=used_def_ids,
+                    class_fields=class_fields,
+                    fn_returns=fn_returns,
                     depth=depth,
                 )
                 t_branches.append({"label": "finally", "line": st.finalbody[0].lineno, "steps": f_steps})
+            # Mark any variables assigned inside try/except as ambiguous if reassigned across arms
+            for sub in ast.walk(st):
+                if isinstance(sub, ast.Assign):
+                    for t in sub.targets:
+                        if isinstance(t, ast.Name) and t.id in var_types:
+                            var_types[t.id] = AMBIGUOUS_TYPE
             if any(b["steps"] for b in t_branches) and len(steps) < MAX_STEPS_PER_DEF:
                 steps.append({
                     "kind": "branch",
@@ -788,10 +880,17 @@ def _extract_steps_from_stmts(
                     bindings=bindings,
                     out_defs=out_defs,
                     used_def_ids=used_def_ids,
+                    class_fields=class_fields,
+                    fn_returns=fn_returns,
                     depth=depth,
                 )
                 c_line = mc.body[0].lineno if mc.body else st.lineno
                 m_branches.append({"label": f"case {pat}", "line": c_line, "steps": c_steps})
+            for sub in ast.walk(st):
+                if isinstance(sub, ast.Assign):
+                    for t in sub.targets:
+                        if isinstance(t, ast.Name) and t.id in var_types:
+                            var_types[t.id] = AMBIGUOUS_TYPE
             if any(b["steps"] for b in m_branches) and len(steps) < MAX_STEPS_PER_DEF:
                 steps.append({
                     "kind": "branch",
@@ -804,6 +903,8 @@ def _extract_steps_from_stmts(
 
         if isinstance(st, (ast.For, ast.AsyncFor)):
             add_calls_from_node(st.iter)
+            if isinstance(st.target, ast.Name):
+                var_types[st.target.id] = AMBIGUOUS_TYPE
             sub_steps = _extract_steps_from_stmts(
                 st.body + st.orelse,
                 rel=rel,
@@ -818,6 +919,8 @@ def _extract_steps_from_stmts(
                 bindings=bindings,
                 out_defs=out_defs,
                 used_def_ids=used_def_ids,
+                class_fields=class_fields,
+                fn_returns=fn_returns,
                 depth=depth,
             )
             steps.extend(sub_steps[: max(0, MAX_STEPS_PER_DEF - len(steps))])
@@ -839,6 +942,8 @@ def _extract_steps_from_stmts(
                 bindings=bindings,
                 out_defs=out_defs,
                 used_def_ids=used_def_ids,
+                class_fields=class_fields,
+                fn_returns=fn_returns,
                 depth=depth,
             )
             steps.extend(sub_steps[: max(0, MAX_STEPS_PER_DEF - len(steps))])
@@ -847,6 +952,8 @@ def _extract_steps_from_stmts(
         if isinstance(st, (ast.With, ast.AsyncWith)):
             for item in st.items:
                 add_calls_from_node(item.context_expr)
+                if isinstance(item.optional_vars, ast.Name):
+                    var_types[item.optional_vars.id] = AMBIGUOUS_TYPE
             sub_steps = _extract_steps_from_stmts(
                 st.body,
                 rel=rel,
@@ -861,6 +968,8 @@ def _extract_steps_from_stmts(
                 bindings=bindings,
                 out_defs=out_defs,
                 used_def_ids=used_def_ids,
+                class_fields=class_fields,
+                fn_returns=fn_returns,
                 depth=depth,
             )
             steps.extend(sub_steps[: max(0, MAX_STEPS_PER_DEF - len(steps))])
@@ -882,20 +991,22 @@ def _extract_callable_def(
     parent_id: str,
     rel: str,
     outer_nested: dict[str, str],
-    outer_var_types: dict[str, str],
+    outer_var_types: dict[str, Any],
     top_functions: dict[str, Any],
     top_classes: dict[str, Any],
     bindings: dict[str, Any],
     out_defs: list[dict[str, Any]],
     used_def_ids: set[str],
+    class_fields: dict[str, Any] | None = None,
+    fn_returns: dict[str, tuple[str, ...]] | None = None,
     depth: int = 0,
 ) -> None:
     local_vars = _collect_local_vars(fn_node)
     var_types = dict(outer_var_types)
     for arg in fn_node.args.posonlyargs + fn_node.args.args + fn_node.args.kwonlyargs:
-        ch = _attr_chain(arg.annotation) if arg.annotation else None
-        if ch and len(ch) == 1 and (ch[0] in top_classes or ch[0] in bindings):
-            var_types[arg.arg] = ch[0]
+        tc = extract_type_chain(arg.annotation) if arg.annotation else None
+        if tc and tc[0] not in local_vars and (tc[0] in top_classes or tc[0] in bindings):
+            var_types[arg.arg] = ("type",) + tc
 
     steps = _extract_steps_from_stmts(
         fn_node.body,
@@ -911,6 +1022,8 @@ def _extract_callable_def(
         bindings=dict(bindings),
         out_defs=out_defs,
         used_def_ids=used_def_ids,
+        class_fields=class_fields,
+        fn_returns=fn_returns,
         depth=depth,
     )
 
@@ -956,8 +1069,24 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
     entry_seeds: list[dict[str, Any]] = []
     used_def_ids: set[str] = set()
 
+    fn_returns = collect_fn_return_chains(tree)
+    class_fields: dict[str, Any] = {}
+    class_fields_json: dict[str, Any] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef):
+            cinfo = collect_class_field_info(stmt, fn_returns)
+            class_fields[stmt.name] = cinfo
+            class_fields_json[stmt.name] = {
+                "fields": {
+                    k: (list(v) if isinstance(v, tuple) else v)
+                    for k, v in cinfo["fields"].items()
+                },
+                "propertyNames": sorted(cinfo["propertyNames"]),
+                "methodNames": sorted(cinfo["methodNames"]),
+            }
+
     # Track top-level module var types (for calls inside if __name__ == '__main__' or __main__.py)
-    mod_var_types: dict[str, str] = {}
+    mod_var_types: dict[str, Any] = {}
     mod_locals = _collect_local_vars(tree)
 
     for stmt in tree.body:
@@ -981,6 +1110,8 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
                 bindings=bindings,
                 out_defs=out_defs,
                 used_def_ids=used_def_ids,
+                class_fields=class_fields,
+                fn_returns=fn_returns,
             )
         elif isinstance(stmt, ast.ClassDef):
             cls_id = f"cls:{rel}:{stmt.name}"
@@ -1024,7 +1155,11 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
                         bindings=bindings,
                         out_defs=out_defs,
                         used_def_ids=used_def_ids,
+                        class_fields=class_fields,
+                        fn_returns=fn_returns,
                     )
+                    if is_property_method(item):
+                        out_defs[-1]["isProperty"] = True
 
     # Extract guarded __main__ blocks (multiple per file supported!)
     main_guard_idx = 0
@@ -1051,6 +1186,8 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
                 bindings=bindings,
                 out_defs=out_defs,
                 used_def_ids=used_def_ids,
+                class_fields=class_fields,
+                fn_returns=fn_returns,
             )
             entry_rec = {
                 "id": entry_id,
@@ -1078,7 +1215,11 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(stmt.value, ast.Call):
                     ch = _attr_chain(stmt.value.func)
                     if ch and len(ch) == 1 and (ch[0] in top_classes or ch[0] in bindings):
-                        mod_var_types[stmt.targets[0].id] = ch[0]
+                        mod_var_types[stmt.targets[0].id] = ("type", ch[0]) if ch[0] in top_classes else ("call_or_ctor", ch[0])
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                tc = extract_type_chain(stmt.annotation)
+                if tc and (tc[0] in top_classes or tc[0] in bindings):
+                    mod_var_types[stmt.target.id] = ("type",) + tc
 
     # __main__.py package entry module (if it has top-level calls outside a guard)
     is_main_module = rel == "__main__.py" or rel.endswith("/__main__.py")
@@ -1097,6 +1238,8 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
             bindings=bindings,
             out_defs=out_defs,
             used_def_ids=used_def_ids,
+            class_fields=class_fields,
+            fn_returns=fn_returns,
         )
         if m_steps or main_guard_idx == 0:
             mod_entry_id = f"entry:{rel}:__module__"
@@ -1125,6 +1268,8 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
     return {
         "definitions": out_defs,
         "entrySeeds": entry_seeds,
+        "classFields": class_fields_json,
+        "fnReturns": {k: list(v) for k, v in fn_returns.items()},
     }
 
 
@@ -1146,6 +1291,8 @@ def link_hierarchy_definitions(
     bindings_by_file: dict[str, dict[str, dict[str, Any]]] = {}
     bindings_by_id: dict[str, dict[str, dict[str, Any]]] = {}
     prefixes_by_file: dict[str, dict[str, str]] = {}
+    class_fields_by_cls: dict[tuple[str, str], dict[str, Any]] = {}
+    fn_returns_by_file: dict[str, dict[str, list[str]]] = {}
     entry_seeds: list[dict[str, Any]] = []
     truncated_defs = False
     defs_truncated_files: set[str] = set()
@@ -1205,6 +1352,10 @@ def link_hierarchy_definitions(
         prefixes_by_file[rel] = mod_prefixes
 
         hraw = fsum.get("hierarchyRaw") or {}
+        for cname, cdata in (hraw.get("classFields") or {}).items():
+            class_fields_by_cls[(rel, cname)] = cdata
+        if hraw.get("fnReturns"):
+            fn_returns_by_file[rel] = hraw["fnReturns"]
         for d in hraw.get("definitions", []):
             if len(def_by_id) >= max_defs:
                 truncated_defs = True
@@ -1260,7 +1411,7 @@ def link_hierarchy_definitions(
             return None
         seen.add((cls_file, cls_name))
         m = top_def_by_file_name.get((cls_file, f"{cls_name}.{method_name}"))
-        if m:
+        if m and not m.get("isProperty"):
             return m
         cls_def = classes_by_file_name.get((cls_file, cls_name))
         if not cls_def:
@@ -1274,6 +1425,178 @@ def link_hierarchy_definitions(
                     if found:
                         return found
         return None
+
+    def resolve_type_expr(src_file: str, expr: Any, depth: int = 0) -> tuple[str, Any] | None:
+        if depth > 6 or not expr or expr in (AMBIGUOUS_TYPE, UNTYPED_FIELD):
+            return None
+        if isinstance(expr, str):
+            ct = resolve_class_target(src_file, expr)
+            if ct:
+                return ("workspace_cls", ct)
+            b = bindings_by_file.get(src_file, {}).get(expr)
+            if b and b.get("status") == "external":
+                return ("external", b.get("module") or expr)
+            return None
+        if not isinstance(expr, (tuple, list)) or len(expr) == 0:
+            return None
+        tag = expr[0]
+        if tag == "type":
+            chain = list(expr[1:])
+            if len(chain) == 1:
+                ct = resolve_class_target(src_file, chain[0])
+                if ct:
+                    return ("workspace_cls", ct)
+                b = bindings_by_file.get(src_file, {}).get(chain[0])
+                if b and b.get("status") == "external":
+                    return ("external", b.get("module") or chain[0])
+                return None
+            # mod.Class
+            b = bindings_by_file.get(src_file, {}).get(chain[0])
+            if not b:
+                return None
+            if b.get("status") == "external":
+                return ("external", f"{b.get('module') or chain[0]}.{'.'.join(chain[1:])}")
+            if b.get("status") == "resolved" and b.get("targetFile") and not b.get("symbol"):
+                tf = b["targetFile"]
+                sym = chain[1]
+                mod_prefixes = prefixes_by_file.get(src_file, {})
+                for plen in range(len(chain) - 1, 0, -1):
+                    pfx = ".".join(chain[:plen])
+                    if pfx in mod_prefixes and plen < len(chain):
+                        tf = mod_prefixes[pfx]
+                        sym = chain[plen]
+                        break
+                rtf, rsym = resolve_reexport(tf, sym)
+                if rsym and (rtf, rsym) in classes_by_file_name:
+                    return ("workspace_cls", (rtf, rsym))
+            return None
+        if tag == "call_or_ctor" and len(expr) >= 2:
+            name = expr[1]
+            b = bindings_by_file.get(src_file, {}).get(name)
+            if b:
+                if b.get("status") == "external":
+                    return ("external", b.get("module") or name)
+                if b.get("status") == "resolved" and b.get("targetFile"):
+                    sym = b.get("symbol") or name
+                    tf, rsym = resolve_reexport(b["targetFile"], sym)
+                    if rsym and (tf, rsym) in classes_by_file_name:
+                        return ("workspace_cls", (tf, rsym))
+                    if rsym:
+                        ret = (fn_returns_by_file.get(tf) or {}).get(rsym)
+                        if ret:
+                            return resolve_type_expr(tf, ["type", *ret], depth + 1)
+            return None
+        if tag == "ret_call" and len(expr) >= 2:
+            name = expr[1]
+            b = bindings_by_file.get(src_file, {}).get(name)
+            if b and b.get("status") == "resolved" and b.get("targetFile"):
+                sym = b.get("symbol") or name
+                tf, rsym = resolve_reexport(b["targetFile"], sym)
+                if rsym:
+                    ret = (fn_returns_by_file.get(tf) or {}).get(rsym)
+                    if ret:
+                        return resolve_type_expr(tf, ["type", *ret], depth + 1)
+            return None
+        if tag == "ret_self" and len(expr) >= 3:
+            owner_cls = expr[1]
+            mname = expr[2]
+            mdef = find_method_on_class(src_file, owner_cls, mname)
+            if mdef:
+                ret = (fn_returns_by_file.get(mdef["file"]) or {}).get(mdef["qualname"])
+                if ret:
+                    return resolve_type_expr(mdef["file"], ["type", *ret], depth + 1)
+            return None
+        if tag == "ret_var" and len(expr) >= 3:
+            base_res = resolve_type_expr(src_file, expr[1], depth + 1)
+            if not base_res or base_res[0] != "workspace_cls":
+                return None
+            walked = walk_class_fields(base_res, list(expr[2:-1]), depth + 1)
+            if walked and walked[0] == "workspace_cls":
+                tf, tc = walked[1]
+                mdef = find_method_on_class(tf, tc, expr[-1])
+                if mdef:
+                    ret = (fn_returns_by_file.get(mdef["file"]) or {}).get(mdef["qualname"])
+                    if ret:
+                        return resolve_type_expr(mdef["file"], ["type", *ret], depth + 1)
+            return None
+        if tag in ("ret_bind", "bind_call_or_ctor") and len(expr) >= 3:
+            chain = list(expr[1:])
+            b = bindings_by_file.get(src_file, {}).get(chain[0])
+            if not b:
+                return None
+            if b.get("status") == "external" and tag == "bind_call_or_ctor":
+                return ("external", f"{b.get('module') or chain[0]}.{'.'.join(chain[1:])}")
+            if b.get("status") == "resolved" and b.get("targetFile"):
+                tf = b["targetFile"]
+                sym = chain[1]
+                mod_prefixes = prefixes_by_file.get(src_file, {})
+                for plen in range(len(chain) - 1, 0, -1):
+                    pfx = ".".join(chain[:plen])
+                    if pfx in mod_prefixes and plen < len(chain):
+                        tf = mod_prefixes[pfx]
+                        sym = chain[plen]
+                        break
+                rtf, rsym = resolve_reexport(tf, sym)
+                if rsym:
+                    if tag == "bind_call_or_ctor" and (rtf, rsym) in classes_by_file_name:
+                        return ("workspace_cls", (rtf, rsym))
+                    ret = (fn_returns_by_file.get(rtf) or {}).get(rsym)
+                    if ret:
+                        return resolve_type_expr(rtf, ["type", *ret], depth + 1)
+            return None
+        if tag == "field_self" and len(expr) >= 3:
+            return walk_class_fields(("workspace_cls", (src_file, expr[1])), list(expr[2:]), depth + 1)
+        if tag == "field_var" and len(expr) >= 3:
+            base_res = resolve_type_expr(src_file, expr[1], depth + 1)
+            if not base_res:
+                return None
+            return walk_class_fields(base_res, list(expr[2:]), depth + 1)
+        return None
+
+    def find_field_on_class(cls_file: str, cls_name: str, attr_name: str, seen: set[tuple[str, str]] | None = None) -> tuple[str, Any] | None:
+        if seen is None:
+            seen = set()
+        if (cls_file, cls_name) in seen:
+            return None
+        seen.add((cls_file, cls_name))
+        cdata = class_fields_by_cls.get((cls_file, cls_name))
+        if cdata:
+            fields_map = cdata.get("fields") or {}
+            if attr_name in fields_map:
+                return (cls_file, fields_map[attr_name])
+            if attr_name in (cdata.get("methodNames") or ()):
+                return (cls_file, "__NON_FIELD_METHOD__")
+        cls_def = classes_by_file_name.get((cls_file, cls_name))
+        if cls_def:
+            for base_raw in cls_def.get("basesRaw", []):
+                parts = base_raw.split(".")
+                if len(parts) == 1:
+                    bc = resolve_class_target(cls_file, parts[0])
+                    if bc:
+                        hit = find_field_on_class(bc[0], bc[1], attr_name, seen)
+                        if hit is not None:
+                            return hit
+        return None
+
+    def walk_class_fields(start_res: tuple[str, Any], segs: list[str], depth: int = 0) -> tuple[str, Any] | None:
+        cur = start_res
+        for seg in segs:
+            if cur[0] == "external":
+                return cur
+            if cur[0] != "workspace_cls":
+                return None
+            cls_file, cls_name = cur[1]
+            fhit = find_field_on_class(cls_file, cls_name, seg)
+            if not fhit:
+                return None
+            owner_file, fval = fhit
+            if fval in (AMBIGUOUS_TYPE, UNTYPED_FIELD, "__NON_FIELD_METHOD__"):
+                return None
+            nxt = resolve_type_expr(owner_file, ["type", *fval], depth + 1)
+            if not nxt:
+                return None
+            cur = nxt
+        return cur
 
     cross_file_calls: list[tuple[str, str, str, int]] = []  # (src_file, target_file, symbol, line)
 
@@ -1412,9 +1735,20 @@ def link_hierarchy_definitions(
                 }
 
         elif res_type == "typed_method":
+            texpr = step.get("typeExpr")
             tname = step.get("typeName", "")
             mname = step.get("methodName", "")
-            ct = resolve_class_target(src_file, tname)
+            resolved_recv = resolve_type_expr(src_file, texpr) if texpr else None
+            if resolved_recv and resolved_recv[0] == "external":
+                return {
+                    "kind": "call",
+                    "line": line,
+                    "column": col,
+                    "label": label,
+                    "status": "external",
+                    "detail": f"External/stdlib method call on {resolved_recv[1]}",
+                }
+            ct = resolved_recv[1] if resolved_recv and resolved_recv[0] == "workspace_cls" else resolve_class_target(src_file, tname)
             if ct:
                 mdef = find_method_on_class(ct[0], ct[1], mname)
                 if mdef:
@@ -1438,6 +1772,51 @@ def link_hierarchy_definitions(
                 "label": label,
                 "status": "unresolved",
                 "detail": f"Method '.{mname}()' on '{tname}' could not be statically resolved",
+            }
+
+        elif res_type == "nested_field_call":
+            chain = step.get("chain", [])
+            root_kind = step.get("rootKind", "")
+            start_res: tuple[str, Any] | None = None
+            if root_kind == "self":
+                start_res = ("workspace_cls", (src_file, step.get("ownerClass", "")))
+            else:
+                start_res = resolve_type_expr(src_file, step.get("typeExpr"))
+            walked = walk_class_fields(start_res, chain[1:-1]) if start_res and len(chain) >= 3 else start_res
+            if walked and walked[0] == "external":
+                return {
+                    "kind": "call",
+                    "line": line,
+                    "column": col,
+                    "label": label,
+                    "status": "external",
+                    "detail": f"External/stdlib method call on {walked[1]}",
+                }
+            if walked and walked[0] == "workspace_cls":
+                ct = walked[1]
+                mname = chain[-1]
+                mdef = find_method_on_class(ct[0], ct[1], mname)
+                if mdef:
+                    if mdef["file"] != src_file:
+                        cross_file_calls.append((src_file, mdef["file"], mdef["qualname"], line))
+                    return {
+                        "kind": "call",
+                        "line": line,
+                        "column": col,
+                        "label": f"{ct[1]}.{mname}()",
+                        "status": "resolved",
+                        "targetDefId": mdef["id"],
+                        "targetFile": mdef["file"],
+                        "targetLine": mdef["line"],
+                        "targetName": mdef["qualname"],
+                    }
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": label if label.endswith(")") else f"{label}()",
+                "status": "unresolved",
+                "detail": f"Nested field call '{label}' could not be statically resolved",
             }
 
         elif res_type == "binding_call":
@@ -1518,6 +1897,42 @@ def link_hierarchy_definitions(
                     if b.get("symbol"):
                         cls_t = resolve_class_target(b["targetFile"], b["symbol"])
                         if cls_t:
+                            if len(chain) >= 3:
+                                walked = walk_class_fields(("workspace_cls", cls_t), chain[1:-1])
+                                if walked and walked[0] == "external":
+                                    return {
+                                        "kind": "call",
+                                        "line": line,
+                                        "column": col,
+                                        "label": label,
+                                        "status": "external",
+                                        "detail": f"External/stdlib method call on {walked[1]}",
+                                    }
+                                if walked and walked[0] == "workspace_cls":
+                                    wt = walked[1]
+                                    mdef = find_method_on_class(wt[0], wt[1], chain[-1])
+                                    if mdef:
+                                        if mdef["file"] != src_file:
+                                            cross_file_calls.append((src_file, mdef["file"], mdef["qualname"], line))
+                                        return {
+                                            "kind": "call",
+                                            "line": line,
+                                            "column": col,
+                                            "label": f"{wt[1]}.{chain[-1]}()",
+                                            "status": "resolved",
+                                            "targetDefId": mdef["id"],
+                                            "targetFile": mdef["file"],
+                                            "targetLine": mdef["line"],
+                                            "targetName": mdef["qualname"],
+                                        }
+                                return {
+                                    "kind": "call",
+                                    "line": line,
+                                    "column": col,
+                                    "label": label,
+                                    "status": "unresolved",
+                                    "detail": f"Field call '{label}' could not be statically resolved",
+                                }
                             mdef = find_method_on_class(cls_t[0], cls_t[1], chain[1])
                             if mdef:
                                 if mdef["file"] != src_file:

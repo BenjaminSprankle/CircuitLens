@@ -23,9 +23,13 @@
   --wire-style-match: #c084fc;
   --wire-script-ref: #facc15;
   --wire-resource: #a3e635;
+  --wire-http: #fb923c;
+  --wire-sse: #06b6d4;
+  --wire-subprocess: #a78bfa;
+  --wire-native: #e879f9;
   --wire-external: #64748b;
   --wire-unresolved: #d97706;
-  --wire-dynamic: #fb7185;
+  --wire-dynamic: #ff4df0;
   --font-ui: "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "Cascadia Code", "Consolas", "Courier New", monospace;
 }
@@ -746,6 +750,10 @@ body {
 .wire-mode-detailed .wire-pulse.kind-style_match { stroke: var(--wire-style-match); }
 .wire-mode-detailed .wire-pulse.kind-script_ref { stroke: var(--wire-script-ref); }
 .wire-mode-detailed .wire-pulse.kind-resource { stroke: var(--wire-resource); }
+.wire-mode-detailed .wire-pulse.kind-http_endpoint { stroke: var(--wire-http); }
+.wire-mode-detailed .wire-pulse.kind-sse_stream { stroke: var(--wire-sse); }
+.wire-mode-detailed .wire-pulse.kind-subprocess { stroke: var(--wire-subprocess); }
+.wire-mode-detailed .wire-pulse.kind-native_lib { stroke: var(--wire-native); }
 
 .flow-disabled .wire-pulse {
   display: none;
@@ -806,7 +814,7 @@ body {
 }
 
 .chip-body.kind-dynamic_sink {
-  stroke: rgba(251, 113, 133, 0.65);
+  stroke: rgba(255, 77, 240, 0.65);
   stroke-dasharray: 3 3;
 }
 
@@ -927,6 +935,11 @@ body {
 .wire-mode-detailed .wire-path.kind-style_match { stroke: var(--wire-style-match); }
 .wire-mode-detailed .wire-path.kind-script_ref { stroke: var(--wire-script-ref); }
 .wire-mode-detailed .wire-path.kind-resource { stroke: var(--wire-resource); stroke-dasharray: 7 3; }
+.wire-mode-detailed .wire-path.kind-http_endpoint { stroke: var(--wire-http); stroke-dasharray: 8 3 2 3; stroke-width: 2; }
+.wire-mode-detailed .wire-path.kind-sse_stream { stroke: var(--wire-sse); stroke-dasharray: 3 3; stroke-width: 2; }
+.wire-mode-detailed .wire-path.kind-subprocess { stroke: var(--wire-subprocess); stroke-dasharray: 10 4; stroke-width: 2; }
+.wire-mode-detailed .wire-path.kind-native_lib { stroke: var(--wire-native); stroke-dasharray: 12 3 3 3; stroke-width: 2; }
+.wire-group.is-integration .wire-path { stroke-width: 2; }
 .wire-mode-detailed .wire-path.status-external { stroke: var(--wire-external); opacity: 0.65; }
 .wire-mode-detailed .wire-path.status-unresolved {
   stroke: var(--wire-unresolved);
@@ -1038,6 +1051,10 @@ body {
 .wire-swatch.navigation { border-color: var(--wire-navigation); }
 .wire-swatch.style-match { border-color: var(--wire-style-match); }
 .wire-swatch.resource { border-color: var(--wire-resource); border-top-style: dashed; }
+.wire-swatch.http-endpoint { border-color: var(--wire-http); border-top-style: dashed; }
+.wire-swatch.sse-stream { border-color: var(--wire-sse); border-top-style: dotted; }
+.wire-swatch.subprocess { border-color: var(--wire-subprocess); border-top-style: dashed; }
+.wire-swatch.native-lib { border-color: var(--wire-native); border-top-style: dashed; }
 .wire-swatch.unresolved { border-color: var(--wire-unresolved); border-top-style: dashed; }
 .wire-swatch.dynamic { border-color: var(--wire-dynamic); border-top-style: dotted; }
 .board-viewport.no-web-files .legend-web { display: none !important; }
@@ -1180,7 +1197,7 @@ body {
 .pill.resolved { background: var(--mint-dim); color: var(--mint); }
 .pill.external { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
 .pill.unresolved { background: rgba(217, 119, 6, 0.18); color: #fbbf24; }
-.pill.dynamic { background: rgba(251, 113, 133, 0.18); color: var(--wire-dynamic); }
+.pill.dynamic { background: rgba(255, 77, 240, 0.18); color: var(--wire-dynamic); }
 
 .muted {
   color: var(--text-muted);
@@ -1482,7 +1499,7 @@ body {
 }
 
 .trace-step-card.boundary-dynamic {
-  border-color: rgba(251, 113, 133, 0.55);
+  border-color: rgba(255, 77, 240, 0.55);
 }
 
 .trace-step-top {
@@ -2480,7 +2497,7 @@ body {
 }
 
 .hier-card.hier-parse-error .chip-body {
-  stroke: #fb7185;
+  stroke: #ef4444;
   stroke-dasharray: 5 3;
 }
 
@@ -2930,3 +2947,9 @@ body {
   padding: 0 4px;
   white-space: nowrap;
 }
+
+/* Detailed mode distinguishes relationship types. Simple mode uses source colors. */
+.wire-mode-detailed .wire-path.kind-call.status-resolved { stroke: var(--wire-call); stroke-dasharray: none; }
+.wire-mode-detailed .wire-path.kind-data.status-resolved { stroke: var(--wire-data); stroke-dasharray: none; }
+.wire-mode-detailed .wire-path.kind-dynamic_call { stroke: var(--wire-dynamic); stroke-dasharray: none; stroke-width: 2.2; }
+.wire-swatch.dynamic-candidate { border-color: var(--wire-dynamic); }

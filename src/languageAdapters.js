@@ -317,6 +317,7 @@ function listLanguageAdapters() {
 
 function isRelevantConfigChange(ev) {
   if (!ev || typeof ev.affectsConfiguration !== "function") return true;
+  if (ev.affectsConfiguration("circuitlens")) return true;
   for (const adapter of listLanguageAdapters()) {
     for (const prefix of adapter.configPrefixes || []) {
       const section = prefix.replace(/\.$/, "");

@@ -222,15 +222,19 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
         <div class="board-hud-bottom">
           <div class="legend" aria-label="Wire legend">
             <span class="legend-item"><i class="wire-swatch import"></i>Import</span>
-            <span class="legend-item"><i class="wire-swatch call"></i>Call</span>
-            <span class="legend-item"><i class="wire-swatch data"></i>Data</span>
+            <span class="legend-item"><i class="wire-swatch call"></i>Direct call</span>
+            <span class="legend-item"><i class="wire-swatch data"></i>Data transfer</span>
             <span class="legend-item legend-web"><i class="wire-swatch stylesheet"></i>Stylesheet</span>
             <span class="legend-item legend-web"><i class="wire-swatch navigation"></i>Nav</span>
             <span class="legend-item legend-web"><i class="wire-swatch style-match"></i>Style Match</span>
             <span class="legend-item legend-web"><i class="wire-swatch script-ref"></i>Script</span>
             <span class="legend-item legend-web"><i class="wire-swatch resource"></i>Resource</span>
+            <span class="legend-item legend-integration"><i class="wire-swatch http-endpoint"></i>HTTP</span>
+            <span class="legend-item legend-integration"><i class="wire-swatch sse-stream"></i>SSE</span>
+            <span class="legend-item legend-integration"><i class="wire-swatch subprocess"></i>Subprocess</span>
+            <span class="legend-item legend-integration"><i class="wire-swatch native-lib"></i>Native Lib</span>
             <span class="legend-item"><i class="wire-swatch unresolved"></i>Unresolved</span>
-            <span class="legend-item"><i class="wire-swatch dynamic"></i>Dynamic</span>
+            <span class="legend-item"><i class="wire-swatch dynamic-candidate"></i>Dynamic candidate</span>
             <span class="legend-item legend-unknown-call"><i class="wire-swatch unknown-call">?</i>Unknown Call</span>
             <span class="legend-item"><i class="wire-swatch broken"></i>Error</span>
             <span class="legend-item"><i class="wire-swatch warning"></i>Warning</span>

@@ -77,10 +77,14 @@ class ProviderRuntime {
         : DEFAULT_CALL_TIMEOUT_MS;
     this.cache = new Map();
     this.cacheKeysByUri = new Map();
+    this.cacheDepsByUri = new Map();
+    this.inFlight = new Map();
     this.readinessCache = new Map();
     this.stats = {
       calls: 0,
       cacheHits: 0,
+      readinessHits: 0,
+      dedupHits: 0,
       timeouts: 0,
       errors: 0,
       invalidations: 0,
@@ -134,25 +138,60 @@ class ProviderRuntime {
       : { line: line0, character: char0 };
   }
 
-  _setCacheEntry(cacheKey, uriKey, value) {
-    if (this.cache.has(cacheKey)) {
-      this.cache.delete(cacheKey);
-    } else if (this.cache.size >= this.maxCacheEntries) {
-      const oldest = this.cache.keys().next().value;
-      if (oldest !== undefined) {
-        const oldEntry = this.cache.get(oldest);
-        this.cache.delete(oldest);
-        if (oldEntry?.uriKey && this.cacheKeysByUri.has(oldEntry.uriKey)) {
-          const set = this.cacheKeysByUri.get(oldEntry.uriKey);
-          set.delete(oldest);
-          if (set.size === 0) this.cacheKeysByUri.delete(oldEntry.uriKey);
+  _extractDepUris(value, sourceUriKey) {
+    const deps = new Set();
+    if (!Array.isArray(value)) return deps;
+    for (const item of value) {
+      if (!item || typeof item !== "object") continue;
+      const candUris = [item.uri, item.targetUri, item.to?.uri, item.from?.uri];
+      for (const u of candUris) {
+        const fsPath = uriToFsPath(u);
+        if (!fsPath) continue;
+        const k = normalizeFsKey(fsPath);
+        if (k && k !== sourceUriKey) deps.add(k);
+      }
+    }
+    return deps;
+  }
+
+  _deleteCacheKey(cacheKey) {
+    const entry = this.cache.get(cacheKey);
+    if (!entry) return;
+    this.cache.delete(cacheKey);
+    if (entry.uriKey && this.cacheKeysByUri.has(entry.uriKey)) {
+      const s = this.cacheKeysByUri.get(entry.uriKey);
+      s.delete(cacheKey);
+      if (s.size === 0) this.cacheKeysByUri.delete(entry.uriKey);
+    }
+    if (entry.depUris) {
+      for (const depKey of entry.depUris) {
+        const ds = this.cacheDepsByUri.get(depKey);
+        if (ds) {
+          ds.delete(cacheKey);
+          if (ds.size === 0) this.cacheDepsByUri.delete(depKey);
         }
       }
     }
-    this.cache.set(cacheKey, { value, uriKey });
+  }
+
+  _setCacheEntry(cacheKey, uriKey, value) {
+    if (this.cache.has(cacheKey)) {
+      this._deleteCacheKey(cacheKey);
+    } else if (this.cache.size >= this.maxCacheEntries) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) {
+        this._deleteCacheKey(oldest);
+      }
+    }
+    const depUris = this._extractDepUris(value, uriKey);
+    this.cache.set(cacheKey, { value, uriKey, depUris });
     if (uriKey) {
       if (!this.cacheKeysByUri.has(uriKey)) this.cacheKeysByUri.set(uriKey, new Set());
       this.cacheKeysByUri.get(uriKey).add(cacheKey);
+    }
+    for (const depKey of depUris) {
+      if (!this.cacheDepsByUri.has(depKey)) this.cacheDepsByUri.set(depKey, new Set());
+      this.cacheDepsByUri.get(depKey).add(cacheKey);
     }
   }
 
@@ -163,22 +202,31 @@ class ProviderRuntime {
     this.stats.invalidations += 1;
     const keys = this.cacheKeysByUri.get(uriKey);
     if (keys) {
-      for (const k of keys) this.cache.delete(k);
-      this.cacheKeysByUri.delete(uriKey);
+      for (const k of Array.from(keys)) this._deleteCacheKey(k);
+    }
+    const revKeys = this.cacheDepsByUri.get(uriKey);
+    if (revKeys) {
+      for (const k of Array.from(revKeys)) this._deleteCacheKey(k);
     }
     this.readinessCache.clear();
   }
 
   invalidateReadiness(lang = null) {
     this.stats.invalidations += 1;
-    if (lang) this.readinessCache.delete(lang);
-    else this.readinessCache.clear();
+    if (lang) {
+      for (const k of Array.from(this.readinessCache.keys())) {
+        if (k === lang || k.startsWith(`${lang}:`)) this.readinessCache.delete(k);
+      }
+    } else {
+      this.readinessCache.clear();
+    }
   }
 
   invalidateAll() {
     this.stats.invalidations += 1;
     this.cache.clear();
     this.cacheKeysByUri.clear();
+    this.cacheDepsByUri.clear();
     this.readinessCache.clear();
   }
 
@@ -235,40 +283,52 @@ class ProviderRuntime {
       return { ok: true, fromCache: true, result: hit.value };
     }
 
-    this.stats.calls += 1;
-    let timer = null;
-    try {
-      const execPromise = Promise.resolve(this.vscode.commands.executeCommand(command, ...args));
-      const res = await (timeoutMs > 0
-        ? Promise.race([
-            execPromise,
-            new Promise((_, reject) => {
-              timer = setTimeout(() => {
-                const err = new Error(`Provider call ${command} timed out after ${timeoutMs}ms`);
-                err.isTimeout = true;
-                reject(err);
-              }, timeoutMs);
-            }),
-          ])
-        : execPromise);
-      if (timer) clearTimeout(timer);
-
-      if (cacheKey && res !== undefined && (!Array.isArray(res) || res.length > 0 || options.cacheEmpty !== false)) {
-        // Cache defined non-empty results (and empty arrays only when cacheEmpty !== false)
-        this._setCacheEntry(cacheKey, uriKey, res);
-      }
-      return { ok: true, fromCache: false, result: res };
-    } catch (err) {
-      if (timer) clearTimeout(timer);
-      if (err && err.isTimeout) this.stats.timeouts += 1;
-      else this.stats.errors += 1;
-      return {
-        ok: false,
-        timedOut: Boolean(err && err.isTimeout),
-        result: null,
-        error: err instanceof Error ? err.message : String(err),
-      };
+    if (cacheKey && this.inFlight.has(cacheKey)) {
+      this.stats.dedupHits += 1;
+      return this.inFlight.get(cacheKey);
     }
+
+    const run = (async () => {
+      this.stats.calls += 1;
+      let timer = null;
+      try {
+        const execPromise = Promise.resolve(this.vscode.commands.executeCommand(command, ...args));
+        const res = await (timeoutMs > 0
+          ? Promise.race([
+              execPromise,
+              new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                  const err = new Error(`Provider call ${command} timed out after ${timeoutMs}ms`);
+                  err.isTimeout = true;
+                  reject(err);
+                }, timeoutMs);
+              }),
+            ])
+          : execPromise);
+        if (timer) clearTimeout(timer);
+
+        if (cacheKey && res !== undefined && (!Array.isArray(res) || res.length > 0 || options.cacheEmpty !== false)) {
+          // Cache defined non-empty results (and empty arrays only when cacheEmpty !== false)
+          this._setCacheEntry(cacheKey, uriKey, res);
+        }
+        return { ok: true, fromCache: false, result: res };
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        if (err && err.isTimeout) this.stats.timeouts += 1;
+        else this.stats.errors += 1;
+        return {
+          ok: false,
+          timedOut: Boolean(err && err.isTimeout),
+          result: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        if (cacheKey) this.inFlight.delete(cacheKey);
+      }
+    })();
+
+    if (cacheKey) this.inFlight.set(cacheKey, run);
+    return run;
   }
 
   async getDocumentSymbols(absPath, options = {}) {
@@ -279,6 +339,7 @@ class ProviderRuntime {
       ...options,
       fsPath: absPath,
       cacheKey,
+      cacheEmpty: options.cacheEmpty ?? false,
       cacheable: !options.skipCache,
     });
   }
@@ -355,17 +416,32 @@ class ProviderRuntime {
   async prepareCallHierarchy(absPath, line0, char0, options = {}) {
     const uri = options.uri || this.makeUri(absPath);
     const pos = this.makePosition(line0, char0);
+    const ver = this.getDocVersionKey(absPath);
+    const cacheKey = options.skipCache ? null : `ch_prep:${normalizeFsKey(absPath)}:${ver}:${line0}:${char0}`;
     return this.execCommand("vscode.prepareCallHierarchy", [uri, pos], {
       ...options,
       fsPath: absPath,
-      cacheable: false,
+      cacheKey,
+      cacheEmpty: options.cacheEmpty ?? false,
+      cacheable: !options.skipCache,
     });
   }
 
   async provideOutgoingCalls(item, options = {}) {
+    const itemPath = uriToFsPath(item?.uri);
+    const sLine = item?.selectionRange?.start?.line ?? item?.range?.start?.line ?? 0;
+    const sChar = item?.selectionRange?.start?.character ?? item?.range?.start?.character ?? 0;
+    const ver = itemPath ? this.getDocVersionKey(itemPath) : null;
+    const cacheKey =
+      !options.skipCache && itemPath && ver
+        ? `ch_out:${normalizeFsKey(itemPath)}:${ver}:${String(item?.name || "")}:${sLine}:${sChar}`
+        : null;
     return this.execCommand("vscode.provideOutgoingCalls", [item], {
       ...options,
-      cacheable: false,
+      fsPath: itemPath || undefined,
+      cacheKey,
+      cacheEmpty: options.cacheEmpty ?? false,
+      cacheable: Boolean(cacheKey),
     });
   }
 
@@ -452,6 +528,17 @@ class ProviderRuntime {
     }
     sampleCandidates.sort((a, b) => (a.structural === b.structural ? (a.nonEmpty === b.nonEmpty ? 0 : a.nonEmpty ? -1 : 1) : a.structural ? -1 : 1));
     const probeTargets = sampleCandidates.slice(0, 3);
+
+    const extSig = semantic.map((e) => `${e?.id || ""}:${Boolean(e?.isActive)}`).join(",");
+    const probeSig = probeTargets.map((t) => `${t.rel}=${this.getDocVersionKey(t.abs)}`).join("|");
+    const readinessKey = `${lang}:${normalizeFsKey(workspaceRoot)}:${isTrusted}:${extSig}:${probeSig}`;
+    if (!options.skipReadinessCache && !options.skipCache && this.readinessCache.has(readinessKey)) {
+      const cachedReady = this.readinessCache.get(readinessKey);
+      if (cachedReady && cachedReady.ready) {
+        this.stats.readinessHits += 1;
+        return { ...cachedReady, fileCount: relFiles.length, fromCache: true };
+      }
+    }
 
     if (probeTargets.length === 0) {
       return {
@@ -541,7 +628,7 @@ class ProviderRuntime {
     }
 
     if (anySymbols || anyLinks) {
-      return {
+      const readyStatus = {
         language: lang,
         label: adapter.label,
         ready: true,
@@ -554,6 +641,8 @@ class ProviderRuntime {
         fileCount: relFiles.length,
         capabilities: { symbols: anySymbols, links: anyLinks },
       };
+      this.readinessCache.set(readinessKey, readyStatus);
+      return readyStatus;
     }
 
     // Empty valid result: no structural declarations/rules/tags in workspace files, AND a real provider is active
@@ -566,7 +655,7 @@ class ProviderRuntime {
       !sawTimeout &&
       ((sawArray && (!hasExtensionRegistry || hasActiveSemanticExt)) || (sawUndefined && hasActiveSemanticExt))
     ) {
-      return {
+      const emptyStatus = {
         language: lang,
         label: adapter.label,
         ready: true,
@@ -579,9 +668,11 @@ class ProviderRuntime {
         fileCount: relFiles.length,
         capabilities: { symbols: true, links: lang === "html" || lang === "css" },
       };
+      this.readinessCache.set(readinessKey, emptyStatus);
+      return emptyStatus;
     }
 
-    if (sawTimeout || (anyStructuralTarget && !onlySyntaxPresent && ((sawArray && semantic.length > 0) || (sawUndefined && !sawArray && !sawError && hasActiveSemanticExt)))) {
+    if (sawTimeout || (anyStructuralTarget && !onlySyntaxPresent && ((sawArray && semantic.length > 0) || (sawUndefined && !sawArray && !sawError && (hasActiveSemanticExt || (semantic.length > 0 && isTrusted)))))) {
       return {
         language: lang,
         label: adapter.label,

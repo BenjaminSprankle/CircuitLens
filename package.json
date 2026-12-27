@@ -1,8 +1,8 @@
 {
   "name": "circuitlens",
   "displayName": "CircuitLens",
-  "description": "CircuitLens v1.5 — Provider-ready circuitry-style code map for Python, C++, JavaScript (incl. JSX), TypeScript, Java, HTML, and CSS workspaces together with animated drill-down into file internals.",
-  "version": "1.5.0",
+  "description": "CircuitLens v1.7 — Provider-ready circuitry-style code map for Python, C++, JavaScript (incl. JSX), TypeScript, Java, HTML, and CSS workspaces together with animated drill-down into file internals.",
+  "version": "1.7.0",
   "publisher": "circuitlens-local",
   "license": "MIT",
   "engines": {
@@ -90,6 +90,11 @@
           "type": "number",
           "default": 250,
           "description": "Maximum number of supported source files to scan in a workspace."
+        },
+        "circuitlens.webRoots": {
+          "type": "array",
+          "default": [],
+          "description": "Optional workspace-relative served web roots for monorepos (e.g. [\"apps/web/public\", {\"path\": \"apps/admin/public\", \"urlPrefix\": \"/admin\"}])."
         }
       }
     }

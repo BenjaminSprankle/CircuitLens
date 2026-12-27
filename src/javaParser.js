@@ -502,6 +502,7 @@ function skipBalancedAngles(tokens, idx) {
 
 function readAnnotationsAndModifiers(tokens, startIdx) {
   const annotations = [];
+  const annotationDetails = [];
   const modifiers = [];
   let i = startIdx;
   const modSet = new Set([
@@ -521,10 +522,17 @@ function readAnnotationsAndModifiers(tokens, startIdx) {
         if (tokens[j].type === "IDENT") parts.push(tokens[j].value);
         j += 1;
       }
+      let argTokens = [];
       if (tokens[j]?.value === "(") {
-        j = skipBalancedParens(tokens, j);
+        const afterP = skipBalancedParens(tokens, j);
+        argTokens = tokens.slice(j + 1, afterP - 1);
+        j = afterP;
       }
-      if (parts.length > 0) annotations.push(parts.join("."));
+      if (parts.length > 0) {
+        const fullAnno = parts.join(".");
+        annotations.push(fullAnno);
+        annotationDetails.push({ name: fullAnno, shortName: parts[parts.length - 1], argTokens });
+      }
       i = j;
       continue;
     }
@@ -535,7 +543,7 @@ function readAnnotationsAndModifiers(tokens, startIdx) {
     }
     break;
   }
-  return { annotations, modifiers, nextIdx: i };
+  return { annotations, annotationDetails, modifiers, nextIdx: i };
 }
 
 function readQualifiedIdent(tokens, idx) {
@@ -1345,7 +1353,7 @@ function parseJavaFile(relPath, source, options = {}) {
         continue;
       }
 
-      const { annotations, modifiers, nextIdx } = readAnnotationsAndModifiers(tokens, k);
+      const { annotations, annotationDetails, modifiers, nextIdx } = readAnnotationsAndModifiers(tokens, k);
       k = nextIdx;
       if (k >= bodyEnd) break;
 
@@ -1364,7 +1372,7 @@ function parseJavaFile(relPath, source, options = {}) {
       const isAnnoType = tokens[k]?.value === "@" && tokens[k + 1]?.value === "interface";
       const curVal = tokens[k]?.value;
       if (isAnnoType || curVal === "class" || curVal === "interface" || curVal === "enum" || curVal === "record") {
-        k = parseTypeDeclaration(k, bodyEnd, annotations, modifiers, outerClassChain, ownerDef.id);
+        k = parseTypeDeclaration(k, bodyEnd, annotations, modifiers, outerClassChain, ownerDef.id, annotationDetails);
         continue;
       }
 
@@ -1423,6 +1431,7 @@ function parseJavaFile(relPath, source, options = {}) {
           selectionColumn: ctorTok.column,
           modifiers,
           annotations,
+          annotationDetails,
           typeParams: methodTypeParams,
           params,
           paramTypes,
@@ -1505,6 +1514,7 @@ function parseJavaFile(relPath, source, options = {}) {
           selectionColumn: memberTok.column,
           modifiers,
           annotations,
+          annotationDetails,
           typeParams: methodTypeParams,
           params,
           paramTypes,
@@ -1550,6 +1560,101 @@ function parseJavaFile(relPath, source, options = {}) {
         fk += 1;
       }
       k = fk;
+    }
+
+    // Record Phase 3 Java routes (Spring/JAX-RS), native methods, and class metadata
+    const extractAnnoPath = (argToks) => {
+      if (!Array.isArray(argToks) || argToks.length === 0) return null;
+      if (argToks[0]?.type === "STRING" && (argToks.length === 1 || argToks[1]?.value === ",")) {
+        return argToks[0].value;
+      }
+      for (let ai = 0; ai < argToks.length - 2; ai += 1) {
+        if ((argToks[ai].value === "value" || argToks[ai].value === "path") && argToks[ai + 1].value === "=" && argToks[ai + 2]?.type === "STRING") {
+          return argToks[ai + 2].value;
+        }
+      }
+      return null;
+    };
+    const joinJavaRoute = (pfx, sub) => {
+      const p = String(pfx || "").trim().replace(/\/+$/, "");
+      let s = String(sub || "").trim();
+      if (!s) return p || "/";
+      if (!s.startsWith("/")) s = `/${s}`;
+      return !p || p === "/" ? s : s === "/" ? p : `${p}${s}`;
+    };
+    let classRoutePrefix = "";
+    for (const ad of ownerDef.annotationDetails || []) {
+      if (ad.shortName === "RequestMapping" || ad.shortName === "Path") {
+        const pStr = extractAnnoPath(ad.argTokens);
+        if (pStr) classRoutePrefix = pStr;
+      }
+    }
+    for (const m of rawMembers) {
+      const qualBase = `${outerClassChain.join(".")}.${m.name}`;
+      const defId = `java:${relPath}:${qualBase}(${m.paramTypes.join(",")})@L${m.line}`;
+
+      if (m.modifiers.includes("native")) {
+        javaIntegrationRefs.nativeMethods.push({
+          className: outerClassChain.join("."),
+          fullClass: packageName ? `${packageName}.${outerClassChain.join(".")}` : outerClassChain.join("."),
+          methodName: m.name,
+          line: m.line,
+          col: m.selectionColumn || 1,
+          ownerId: defId,
+        });
+      }
+
+      const mAnnos = m.annotationDetails || [];
+      let subPath = null;
+      const mHttpMethods = [];
+      let producesSse = /SseEmitter|ServerSentEvent/.test(String(m.returnType || ""));
+      for (const ad of mAnnos) {
+        if (ad.shortName === "GetMapping" || ad.shortName === "GET") {
+          mHttpMethods.push("GET");
+          subPath = extractAnnoPath(ad.argTokens) || subPath || "";
+        } else if (ad.shortName === "PostMapping" || ad.shortName === "POST") {
+          mHttpMethods.push("POST");
+          subPath = extractAnnoPath(ad.argTokens) || subPath || "";
+        } else if (ad.shortName === "PutMapping" || ad.shortName === "PUT") {
+          mHttpMethods.push("PUT");
+          subPath = extractAnnoPath(ad.argTokens) || subPath || "";
+        } else if (ad.shortName === "DeleteMapping" || ad.shortName === "DELETE") {
+          mHttpMethods.push("DELETE");
+          subPath = extractAnnoPath(ad.argTokens) || subPath || "";
+        } else if (ad.shortName === "PatchMapping" || ad.shortName === "PATCH") {
+          mHttpMethods.push("PATCH");
+          subPath = extractAnnoPath(ad.argTokens) || subPath || "";
+        } else if (ad.shortName === "Path") {
+          subPath = extractAnnoPath(ad.argTokens) || subPath || "";
+        } else if (ad.shortName === "RequestMapping") {
+          subPath = extractAnnoPath(ad.argTokens) || subPath || "";
+          const joinedArgs = ad.argTokens.map((x) => x.value).join(" ");
+          for (const hm of ["GET", "POST", "PUT", "DELETE", "PATCH"]) {
+            if (joinedArgs.includes(`RequestMethod.${hm}`)) mHttpMethods.push(hm);
+          }
+          if (joinedArgs.includes("text/event-stream") || joinedArgs.includes("TEXT_EVENT_STREAM")) producesSse = true;
+        } else if (ad.shortName === "Produces") {
+          const joinedArgs = ad.argTokens.map((x) => x.value).join(" ");
+          if (joinedArgs.includes("text/event-stream") || joinedArgs.includes("TEXT_EVENT_STREAM")) producesSse = true;
+        }
+        const joinedArgsAll = ad.argTokens.map((x) => x.value).join(" ");
+        if (joinedArgsAll.includes("text/event-stream") || joinedArgsAll.includes("TEXT_EVENT_STREAM")) producesSse = true;
+      }
+      if (mHttpMethods.length > 0 && (subPath !== null || classRoutePrefix)) {
+        const fullRoute = joinJavaRoute(classRoutePrefix, subPath || "");
+        for (const hm of mHttpMethods) {
+          javaIntegrationRefs.routes.push({
+            method: hm,
+            path: fullRoute,
+            line: m.line,
+            col: m.selectionColumn || 1,
+            ownerId: defId,
+            ownerName: qualBase,
+            sse: producesSse,
+            framework: "spring/jaxrs",
+          });
+        }
+      }
     }
 
     // Materialize method/constructor definitions with overload-safe IDs
@@ -1602,7 +1707,7 @@ function parseJavaFile(relPath, source, options = {}) {
     }
   };
 
-  const parseTypeDeclaration = (kwIdx, limitIdx, annotations, modifiers, outerClassChain, parentId) => {
+  const parseTypeDeclaration = (kwIdx, limitIdx, annotations, modifiers, outerClassChain, parentId, annotationDetails = []) => {
     let k = kwIdx;
     let typeKind = "class";
     if (tokens[k]?.value === "@" && tokens[k + 1]?.value === "interface") {
@@ -1697,6 +1802,7 @@ function parseJavaFile(relPath, source, options = {}) {
       parentId: parentId || null,
       modifiers,
       annotations,
+      annotationDetails,
       typeParams,
       bases,
       extendsTypes,
@@ -1716,6 +1822,15 @@ function parseJavaFile(relPath, source, options = {}) {
     return k;
   };
 
+  const javaIntegrationRefs = {
+    routes: [],
+    serverListens: [],
+    httpRequests: [],
+    subprocesses: [],
+    nativeLoads: [],
+    nativeMethods: [],
+  };
+
   // Parse top-level type declarations
   while (i < tokens.length) {
     const tok = tokens[i];
@@ -1723,16 +1838,166 @@ function parseJavaFile(relPath, source, options = {}) {
       i += 1;
       continue;
     }
-    const { annotations, modifiers, nextIdx } = readAnnotationsAndModifiers(tokens, i);
+    const { annotations, annotationDetails, modifiers, nextIdx } = readAnnotationsAndModifiers(tokens, i);
     i = nextIdx;
     if (i >= tokens.length) break;
 
     const isAnnoType = tokens[i]?.value === "@" && tokens[i + 1]?.value === "interface";
     const curVal = tokens[i]?.value;
     if (isAnnoType || curVal === "class" || curVal === "interface" || curVal === "enum" || curVal === "record") {
-      i = parseTypeDeclaration(i, tokens.length, annotations, modifiers, [], null);
+      i = parseTypeDeclaration(i, tokens.length, annotations, modifiers, [], null, annotationDetails);
     } else {
       i += 1;
+    }
+  }
+
+  // Bounded linear scan of parsed Java tokens (comments already stripped) for System.loadLibrary, ProcessBuilder, HttpServer, HttpRequest
+  const javaMethodsByLine = defs
+    .filter((d) => d.kind === "method" || d.kind === "entrypoint" || d.kind === "constructor")
+    .sort((a, b) => (a.line || 0) - (b.line || 0));
+  const findOwnerAtLine = (line) => {
+    for (let mi = javaMethodsByLine.length - 1; mi >= 0; mi -= 1) {
+      const d = javaMethodsByLine[mi];
+      if ((d.line || 0) <= line && (d.endLine || d.line || 0) >= line) return d;
+    }
+    return null;
+  };
+  for (let ti = 0; ti < tokens.length; ti += 1) {
+    const tk = tokens[ti];
+    if (
+      tk.value === "System" &&
+      tokens[ti + 1]?.value === "." &&
+      (tokens[ti + 2]?.value === "loadLibrary" || tokens[ti + 2]?.value === "load") &&
+      tokens[ti + 3]?.value === "(" &&
+      tokens[ti + 4]?.type === "STRING" &&
+      tokens[ti + 5]?.value === ")"
+    ) {
+      const rawT = tokens[ti + 4].value.trim();
+      if (rawT && javaIntegrationRefs.nativeLoads.length < 64) {
+        const ow = findOwnerAtLine(tk.line);
+        javaIntegrationRefs.nativeLoads.push({
+          kind: "jni",
+          rawTarget: rawT,
+          libName: tokens[ti + 2].value === "loadLibrary" ? rawT : path.posix.basename(rawT.replace(/\\/g, "/")),
+          symbols: [],
+          line: tk.line,
+          col: tk.column,
+          ownerId: ow ? ow.id : `java:${relPath}`,
+          ownerName: ow ? ow.qualname : relPath,
+        });
+      }
+    } else if (
+      tk.value === "HttpServer" &&
+      tokens[ti + 1]?.value === "." &&
+      tokens[ti + 2]?.value === "create" &&
+      tokens[ti + 3]?.value === "("
+    ) {
+      const pClose = skipBalancedParens(tokens, ti + 3);
+      for (let pk = ti + 4; pk < pClose; pk += 1) {
+        if (tokens[pk].value === "InetSocketAddress" && tokens[pk + 1]?.value === "(") {
+          const isaClose = skipBalancedParens(tokens, pk + 1);
+          for (let ik = pk + 2; ik < isaClose; ik += 1) {
+            if (tokens[ik].type === "NUMBER") {
+              const pn = Number(tokens[ik].value);
+              if (Number.isInteger(pn) && pn >= 1 && pn <= 65535) {
+                javaIntegrationRefs.serverListens.push({ port: pn, host: "localhost", line: tk.line, framework: "com.sun.net.httpserver" });
+              }
+            }
+          }
+        }
+      }
+    } else if (tk.value === "new" && tokens[ti + 1]?.value === "ProcessBuilder" && tokens[ti + 2]?.value === "(") {
+      const pClose = skipBalancedParens(tokens, ti + 2);
+      const strArgs = [];
+      for (let pk = ti + 3; pk < pClose; pk += 1) {
+        if (tokens[pk].type === "STRING") strArgs.push(tokens[pk].value);
+      }
+      if (strArgs.length >= 2) {
+        const exe = path.posix.basename(strArgs[0].replace(/\\/g, "/")).toLowerCase();
+        const rt = exe === "python" || exe === "python3" || exe === "py" ? "python" : exe === "node" || exe === "nodejs" ? "node" : null;
+        const scriptArg = strArgs[1].replace(/\\/g, "/").trim();
+        if (rt && scriptArg && !scriptArg.startsWith("/") && !/^[a-zA-Z]:/.test(scriptArg) && !scriptArg.includes("..")) {
+          const ow = findOwnerAtLine(tk.line);
+          // Distinguish configured launch target from execution: require chained .start() or var.start() in owning scope
+          let isStarted = false;
+          let chainIdx = pClose;
+          while (
+            chainIdx < tokens.length &&
+            tokens[chainIdx]?.value === "." &&
+            tokens[chainIdx + 1]?.type === "IDENT" &&
+            tokens[chainIdx + 2]?.value === "("
+          ) {
+            if (tokens[chainIdx + 1].value === "start") {
+              isStarted = true;
+              break;
+            }
+            chainIdx = skipBalancedParens(tokens, chainIdx + 2);
+          }
+          if (!isStarted && tokens[ti - 1]?.value === "=" && tokens[ti - 2]?.type === "IDENT") {
+            const pbVar = tokens[ti - 2].value;
+            const endLimit = ow ? (ow.endLine || ow.line || tk.line) : tk.line + 60;
+            for (let k = pClose; k < tokens.length && tokens[k].line <= endLimit; k += 1) {
+              if (tokens[k].value === pbVar && tokens[k + 1]?.value === "=") break;
+              if (
+                tokens[k].value === pbVar &&
+                tokens[k + 1]?.value === "." &&
+                tokens[k + 2]?.value === "start" &&
+                tokens[k + 3]?.value === "("
+              ) {
+                isStarted = true;
+                break;
+              }
+            }
+          }
+          javaIntegrationRefs.subprocesses.push({
+            runtime: rt,
+            relTarget: scriptArg,
+            pathMode: "ws_rel",
+            configuredOnly: !isStarted,
+            launchState: isStarted ? "executed" : "configured",
+            line: tk.line,
+            col: tk.column,
+            ownerId: ow ? ow.id : `java:${relPath}`,
+            ownerName: ow ? ow.qualname : relPath,
+          });
+        }
+      }
+    } else if (
+      tk.value === "HttpRequest" &&
+      tokens[ti + 1]?.value === "." &&
+      tokens[ti + 2]?.value === "newBuilder" &&
+      tokens[ti + 3]?.value === "("
+    ) {
+      let urlVal = null;
+      let methodVal = "GET";
+      let scanEnd = ti + 3;
+      let depth = 0;
+      while (scanEnd < tokens.length && scanEnd < ti + 60) {
+        const v = tokens[scanEnd].value;
+        if (v === "(") depth += 1;
+        else if (v === ")" && depth > 0) depth -= 1;
+        else if (v === ";" && depth === 0) break;
+        if (tokens[scanEnd].value === "URI" && tokens[scanEnd + 1]?.value === "." && tokens[scanEnd + 2]?.value === "create" && tokens[scanEnd + 3]?.value === "(" && tokens[scanEnd + 4]?.type === "STRING") {
+          urlVal = tokens[scanEnd + 4].value;
+        } else if (tokens[scanEnd].value === "." && ["GET", "POST", "PUT", "DELETE"].includes(tokens[scanEnd + 1]?.value) && tokens[scanEnd + 2]?.value === "(") {
+          methodVal = tokens[scanEnd + 1].value;
+        }
+        scanEnd += 1;
+      }
+      if (urlVal && javaIntegrationRefs.httpRequests.length < 128) {
+        const ow = findOwnerAtLine(tk.line);
+        javaIntegrationRefs.httpRequests.push({
+          kind: "http",
+          method: methodVal,
+          rawUrl: urlVal,
+          line: tk.line,
+          col: tk.column,
+          ownerId: ow ? ow.id : `java:${relPath}`,
+          ownerName: ow ? ow.qualname : relPath,
+          sse: false,
+          framework: "java.net.http",
+        });
+      }
     }
   }
 
@@ -1746,6 +2011,7 @@ function parseJavaFile(relPath, source, options = {}) {
     defsById,
     tokensCapped,
     defsTruncated,
+    integrationRefs: javaIntegrationRefs,
   };
 }
 

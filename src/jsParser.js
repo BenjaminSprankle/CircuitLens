@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const { isTypeDeclarationFile } = require("./languageRouter");
 const { loadTypeScriptCompiler, parseWithTypeScriptAst } = require("./tsAstHelper");
+const { resolveWebPathWithRoots } = require("./webRootResolver");
 
 const MAX_JS_READ_BYTES = 2 * 1024 * 1024;
 const MAX_JS_TOKENS = 200000;
@@ -572,8 +573,9 @@ function readTsConfigMerged(absPath, root, visited = new Set(), depth = 0) {
  * - jsconfig.json / tsconfig.json `extends`, `compilerOptions.baseUrl`, `compilerOptions.paths`, `references`, and `outDir`->`rootDir` mapping
  * - Honest external classification for Node builtins & unconfigured third-party packages
  */
-function buildJsModuleResolver(workspaceRoot, jsFiles) {
+function buildJsModuleResolver(workspaceRoot, jsFiles, options = {}) {
   const root = path.resolve(workspaceRoot);
+  const servedRootContext = options.servedRootContext || null;
   const fileSet = new Set(jsFiles);
   const lowerMap = new Map();
   for (const rel of jsFiles) lowerMap.set(rel.toLowerCase(), rel);
@@ -782,7 +784,40 @@ function buildJsModuleResolver(workspaceRoot, jsFiles) {
       const baseDir = fromDir === "." ? "" : fromDir;
 
       // 1. Relative or root-relative local specifier
-      if (spec.startsWith("./") || spec.startsWith("../") || spec === "." || spec === ".." || spec.startsWith("/")) {
+      if (spec.startsWith("/")) {
+        if (servedRootContext && Array.isArray(servedRootContext.roots) && servedRootContext.roots.length > 0) {
+          const wr = resolveWebPathWithRoots(fromFileRel, spec, fileSet, lowerMap, servedRootContext, {
+            customMatch: (cand) => matchScannedFile(cand, "").hit,
+          });
+          if (wr.status === "resolved" && wr.targetFile) {
+            return {
+              status: "resolved",
+              targetFile: wr.targetFile,
+              servedRoot: wr.servedRoot || null,
+              urlPrefix: wr.urlPrefix || null,
+              reason: wr.detail || `Resolved via served root to ${wr.targetFile}`,
+            };
+          }
+          return {
+            status: "unresolved",
+            targetFile: null,
+            ambiguous: Boolean(wr.ambiguous),
+            candidates: wr.candidates || undefined,
+            escapedWorkspace: Boolean(wr.escapedWorkspace),
+            escapedServedRoot: Boolean(wr.escapedServedRoot),
+            reason: wr.detail || `Root-relative module '${spec}' not found under served roots`,
+          };
+        }
+        const res = resolveFromBaseDir(baseDir, spec);
+        if (res.escaped) {
+          return { status: "unresolved", targetFile: null, escapedWorkspace: true, reason: `Path '${spec}' escapes workspace root` };
+        }
+        if (res.hit) {
+          return { status: "resolved", targetFile: res.hit, reason: `Resolved to ${res.hit}` };
+        }
+        return { status: "unresolved", targetFile: null, reason: `Local module '${spec}' not found in scanned workspace files` };
+      }
+      if (spec.startsWith("./") || spec.startsWith("../") || spec === "." || spec === "..") {
         const res = resolveFromBaseDir(baseDir, spec);
         if (res.escaped) {
           return { status: "unresolved", targetFile: null, escapedWorkspace: true, reason: `Path '${spec}' escapes workspace root` };
@@ -3264,6 +3299,464 @@ function parseJsFile(fileRel, text, options = {}) {
     }
   }
 
+  // Fallback extraction of static navigation assignments/calls/JSX href and express.static mounts
+  const fallbackWebNavRefs = [];
+  const fallbackServedMounts = [];
+  const fileDirFallback = path.posix.dirname(String(fileRel || "").replace(/\\/g, "/")) === "."
+    ? ""
+    : path.posix.dirname(String(fileRel || "").replace(/\\/g, "/"));
+  const fallbackIsJsx = /\.[jt]sx$/i.test(String(fileRel || ""));
+  const scopeStack = [new Set()];
+  const isShadowedFallback = (nm) => {
+    for (let si = scopeStack.length - 1; si >= 0; si -= 1) {
+      if (scopeStack[si].has(nm)) return true;
+    }
+    return false;
+  };
+  const extractFallbackStaticDir = (argStart, argEnd) => {
+    if (argStart > argEnd) return null;
+    if (argStart === argEnd && tokens[argStart]?.type === "string") {
+      const dirLit = tokens[argStart].value.replace(/\\/g, "/").trim();
+      if (!dirLit || dirLit.startsWith("/") || /^[a-zA-Z]:/.test(dirLit)) return null;
+      const normDir = fileDirFallback ? path.posix.normalize(path.posix.join(fileDirFallback, dirLit)) : path.posix.normalize(dirLit);
+      if (normDir === ".." || normDir.startsWith("../")) return null;
+      return normDir === "." ? "" : normDir.replace(/\/+$/, "");
+    }
+    // path.join(__dirname, "seg1", ...) or path.resolve(__dirname, ...)
+    const isJoinCall =
+      tokAt(argStart)?.type === "ident" &&
+      tokAt(argStart + 1)?.value === "." &&
+      (tokAt(argStart + 2)?.value === "join" || tokAt(argStart + 2)?.value === "resolve") &&
+      tokAt(argStart + 3)?.value === "(";
+    const isBareJoin =
+      (tokAt(argStart)?.value === "join" || tokAt(argStart)?.value === "resolve") &&
+      tokAt(argStart + 1)?.value === "(";
+    if (isJoinCall || isBareJoin) {
+      const pOpen = isJoinCall ? argStart + 3 : argStart + 1;
+      const pClose = findMatchingClose(pOpen, "(", ")");
+      if (pClose === argEnd && tokAt(pOpen + 1)?.value === "__dirname" && !isShadowedFallback("__dirname")) {
+        const segs = fileDirFallback ? [fileDirFallback] : [];
+        let pk = pOpen + 2;
+        let ok = true;
+        while (pk < pClose) {
+          if (tokens[pk].value === ",") {
+            pk += 1;
+            continue;
+          }
+          if (tokens[pk].type === "string") {
+            const sv = tokens[pk].value.replace(/\\/g, "/");
+            if (sv.startsWith("/") || /^[a-zA-Z]:/.test(sv) || sv.includes("\0")) {
+              ok = false;
+              break;
+            }
+            segs.push(sv);
+            pk += 1;
+          } else {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          const normDir = path.posix.normalize(segs.join("/") || ".");
+          if (normDir !== ".." && !normDir.startsWith("../")) {
+            return normDir === "." ? "" : normDir.replace(/\/+$/, "");
+          }
+        }
+      }
+    }
+    return null;
+  };
+  const fallbackHandledStaticIdx = new Set();
+  for (let i = 0; i < n; i += 1) {
+    const t = tokens[i];
+    if (t.value === "{") {
+      scopeStack.push(new Set());
+      continue;
+    }
+    if (t.value === "}") {
+      if (scopeStack.length > 1) scopeStack.pop();
+      continue;
+    }
+    if (t.type !== "ident") continue;
+    if ((t.value === "const" || t.value === "let" || t.value === "var") && tokAt(i + 1)?.type === "ident") {
+      scopeStack[scopeStack.length - 1].add(tokAt(i + 1).value);
+      continue;
+    }
+    // JSX <a href="..."> or <area href="...">
+    if (fallbackIsJsx && (t.value === "a" || t.value === "area") && tokAt(i - 1)?.value === "<") {
+      let jp = i + 1;
+      while (jp < n && tokens[jp].value !== ">" && !(tokens[jp].value === "/" && tokAt(jp + 1)?.value === ">")) {
+        if (tokens[jp].type === "ident" && tokens[jp].value === "href" && tokAt(jp + 1)?.value === "=") {
+          let hrefStr = null;
+          if (tokAt(jp + 2)?.type === "string") {
+            hrefStr = tokAt(jp + 2).value;
+          } else if (tokAt(jp + 2)?.value === "{" && tokAt(jp + 3)?.type === "string" && tokAt(jp + 4)?.value === "}") {
+            hrefStr = tokAt(jp + 3).value;
+          }
+          if (hrefStr && hrefStr.trim() && fallbackWebNavRefs.length < 200) {
+            fallbackWebNavRefs.push({
+              kind: "jsx_href",
+              rawTarget: hrefStr.trim(),
+              line: tokens[jp].line,
+              column: tokens[jp].column,
+              ownerDefId: null,
+              ownerQualname: "__module__",
+              expr: `<${t.value} href="${hrefStr.trim()}">`,
+            });
+          }
+        }
+        jp += 1;
+      }
+      continue;
+    }
+    // navigation assignments / calls (skip chained property identifier like `window.location`)
+    if (
+      tokAt(i - 1)?.value !== "." &&
+      (t.value === "window" || t.value === "document" || t.value === "location" || t.value === "history" || t.value === "globalThis") &&
+      !isShadowedFallback(t.value)
+    ) {
+      let ptr = i + 1;
+      const chain = [t.value];
+      while (tokAt(ptr)?.value === "." && tokAt(ptr + 1)?.type === "ident") {
+        chain.push(tokAt(ptr + 1).value);
+        ptr += 2;
+      }
+      const joined = chain.join(".");
+      if (
+        (joined === "location" || joined === "location.href" || joined === "window.location" || joined === "window.location.href" || joined === "document.location" || joined === "document.location.href") &&
+        tokAt(ptr)?.value === "=" &&
+        tokAt(ptr + 1)?.type === "string" &&
+        tokAt(ptr + 2)?.value !== "+" // ignore concatenation like x = "/a" + y
+      ) {
+        const val = tokAt(ptr + 1).value;
+        if (val && val.trim() && fallbackWebNavRefs.length < 200) {
+          fallbackWebNavRefs.push({ kind: "location_assign", rawTarget: val.trim(), line: t.line, column: t.column, ownerDefId: null, ownerQualname: "__module__", expr: `${joined} = "${val}"` });
+        }
+      } else if (tokAt(ptr)?.value === "(") {
+        const pClose = findMatchingClose(ptr, "(", ")");
+        if (
+          joined === "location.assign" ||
+          joined === "location.replace" ||
+          joined === "window.location.assign" ||
+          joined === "window.location.replace" ||
+          joined === "document.location.assign" ||
+          joined === "document.location.replace" ||
+          joined === "window.open" ||
+          joined === "globalThis.open"
+        ) {
+          if (tokAt(ptr + 1)?.type === "string" && (tokAt(ptr + 2)?.value === ")" || tokAt(ptr + 2)?.value === ",")) {
+            const val = tokAt(ptr + 1).value;
+            if (val && val.trim() && fallbackWebNavRefs.length < 200) {
+              fallbackWebNavRefs.push({ kind: joined.endsWith("open") ? "window_open" : "location_assign", rawTarget: val.trim(), line: t.line, column: t.column, ownerDefId: null, ownerQualname: "__module__", expr: `${joined}("${val}")` });
+            }
+          }
+        } else if (
+          joined === "history.pushState" ||
+          joined === "history.replaceState" ||
+          joined === "window.history.pushState" ||
+          joined === "window.history.replaceState"
+        ) {
+          // 3rd argument (2 top-level commas inside parens)
+          let commaCount = 0;
+          let depth = 0;
+          for (let pk = ptr + 1; pk < pClose; pk += 1) {
+            const pv = tokens[pk].value;
+            if (pv === "(" || pv === "{" || pv === "[") depth += 1;
+            else if (pv === ")" || pv === "}" || pv === "]") depth -= 1;
+            else if (pv === "," && depth === 0) {
+              commaCount += 1;
+              if (commaCount === 2 && tokAt(pk + 1)?.type === "string" && tokAt(pk + 2)?.value === ")" && fallbackWebNavRefs.length < 200) {
+                const val = tokAt(pk + 1).value;
+                if (val && val.trim()) {
+                  fallbackWebNavRefs.push({ kind: "history_state", rawTarget: val.trim(), line: t.line, column: t.column, ownerDefId: null, ownerQualname: "__module__", expr: `${joined}(..., "${val}")` });
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+    // app.use([prefix,] express.static(...))
+    if (t.value === "use" && tokAt(i - 1)?.value === "." && tokAt(i + 1)?.value === "(") {
+      const appObjName = tokAt(i - 2)?.type === "ident" ? tokens[i - 2].value : "";
+      const hasPfx = tokAt(i + 2)?.type === "string" && tokAt(i + 3)?.value === ",";
+      const pfx = hasPfx ? tokAt(i + 2).value : "/";
+      const useClose = findMatchingClose(i + 1, "(", ")");
+      if (pfx && pfx.startsWith("/")) {
+        for (let sk = hasPfx ? i + 4 : i + 2; sk < useClose; sk += 1) {
+          if (tokens[sk].value === "express" && tokAt(sk + 1)?.value === "." && tokAt(sk + 2)?.value === "static" && tokAt(sk + 3)?.value === "(") {
+            const stClose = findMatchingClose(sk + 3, "(", ")");
+            const fsDir = extractFallbackStaticDir(sk + 4, stClose - 1);
+            if (fsDir !== null && fallbackServedMounts.length < 64) {
+              fallbackHandledStaticIdx.add(sk);
+              fallbackServedMounts.push({ fsDir, urlPrefix: pfx, line: t.line, column: t.column, source: "express.static", ...(appObjName ? { appVar: appObjName } : {}) });
+            }
+          }
+        }
+      }
+      continue;
+    }
+    // standalone express.static(...)
+    if (t.value === "express" && !fallbackHandledStaticIdx.has(i) && tokAt(i + 1)?.value === "." && tokAt(i + 2)?.value === "static" && tokAt(i + 3)?.value === "(") {
+      const stClose = findMatchingClose(i + 3, "(", ")");
+      const fsDir = extractFallbackStaticDir(i + 4, stClose - 1);
+      if (fsDir !== null && fallbackServedMounts.length < 64) {
+        fallbackServedMounts.push({ fsDir, urlPrefix: "/", line: t.line, column: t.column, source: "express.static" });
+      }
+    }
+  }
+
+  // Fallback Phase 3 integration refs extraction (routes, listens, HTTP/SSE clients, subprocesses, native addons/FFI)
+  const fbInt = { routes: [], routerMounts: [], serverListens: [], httpRequests: [], subprocesses: [], nativeLoads: [] };
+  const fbRouterPrefixes = new Map();
+  const fbRouterAmbiguous = new Set();
+  const fbCreateServerTargets = new Map();
+  const fbHttpMethods = new Set(["get", "post", "put", "delete", "patch", "head", "options"]);
+  const fbImportedMods = new Map();
+  const fbImportedDetails = new Map();
+  for (const imp of imports) {
+    for (const b of imp.bindings || []) {
+      fbImportedMods.set(b.local, imp.rawSpec);
+      fbImportedDetails.set(b.local, { rawSpec: imp.rawSpec, importSymbol: b.imported || "default", importLine: b.line || imp.line });
+    }
+  }
+  const fbScopeStack = [new Set()];
+  const isFbShadowed = (nm) => {
+    for (let si = fbScopeStack.length - 1; si >= 0; si -= 1) {
+      if (fbScopeStack[si].has(nm)) return true;
+    }
+    return false;
+  };
+  const handleFbChildProcessCall = (mName, modSpec, line, col, pOpen, pClose) => {
+    if ((modSpec !== "child_process" && modSpec !== "node:child_process") || fbInt.subprocesses.length >= 64) return;
+    if (mName === "fork") {
+      const targetPath = extractFallbackStaticDir(pOpen + 1, pClose - 1);
+      if (targetPath) {
+        fbInt.subprocesses.push({ runtime: "node", relTarget: targetPath, pathMode: "file_rel", line, col, ownerId: `entry:${fileRel}:__module__`, ownerName: "__module__" });
+      }
+      return;
+    }
+    let cmdEnd = pOpen + 1;
+    while (cmdEnd < pClose && tokens[cmdEnd].value !== ",") cmdEnd += 1;
+    const cmdSlice = tokens.slice(pOpen + 1, cmdEnd).map((x) => x.value).join("");
+    let rt = null;
+    if (cmdSlice === "process.execPath" || cmdSlice === "node" || cmdSlice === "nodejs") rt = "node";
+    else if (cmdSlice === "python" || cmdSlice === "python3" || cmdSlice === "py") rt = "python";
+    if (rt && tokAt(cmdEnd)?.value === "," && tokAt(cmdEnd + 1)?.value === "[") {
+      const arrClose = findMatchingClose(cmdEnd + 1, "[", "]");
+      let elemEnd = cmdEnd + 2;
+      let d = 0;
+      while (elemEnd < arrClose) {
+        if (tokens[elemEnd].value === "(") d += 1;
+        else if (tokens[elemEnd].value === ")" && d > 0) d -= 1;
+        else if (tokens[elemEnd].value === "," && d === 0) break;
+        elemEnd += 1;
+      }
+      const targetPath = extractFallbackStaticDir(cmdEnd + 2, elemEnd - 1);
+      if (targetPath) {
+        let shellTrue = false;
+        for (let sk = arrClose + 1; sk < pClose; sk += 1) {
+          if (tokens[sk].value === "shell" && tokAt(sk + 1)?.value === ":" && tokAt(sk + 2)?.value === "true") shellTrue = true;
+        }
+        if (!shellTrue) {
+          fbInt.subprocesses.push({ runtime: rt, relTarget: targetPath, pathMode: "file_rel", line, col, ownerId: `entry:${fileRel}:__module__`, ownerName: "__module__" });
+        }
+      }
+    }
+  };
+
+  for (let i = 0; i < n; i += 1) {
+    const t = tokens[i];
+    if (t.value === "{") {
+      fbScopeStack.push(new Set());
+      continue;
+    }
+    if (t.value === "}") {
+      if (fbScopeStack.length > 1) fbScopeStack.pop();
+      continue;
+    }
+    if (t.type !== "ident") continue;
+      if ((t.value === "const" || t.value === "let" || t.value === "var") && tokAt(i + 1)?.type === "ident" && tokAt(i + 2)?.value === "=") {
+      fbScopeStack[fbScopeStack.length - 1].add(tokAt(i + 1).value);
+      // Track `const server = http.createServer(app)`
+      let csIdx = i + 3;
+      if (tokAt(csIdx)?.value === "createServer" && tokAt(csIdx + 1)?.value === "(" && tokAt(csIdx + 2)?.type === "ident") {
+        fbCreateServerTargets.set(tokAt(i + 1).value, tokAt(csIdx + 2).value);
+      } else if (tokAt(csIdx)?.type === "ident" && tokAt(csIdx + 1)?.value === "." && tokAt(csIdx + 2)?.value === "createServer" && tokAt(csIdx + 3)?.value === "(" && tokAt(csIdx + 4)?.type === "ident") {
+        fbCreateServerTargets.set(tokAt(i + 1).value, tokAt(csIdx + 4).value);
+      }
+      continue;
+    }
+    // require(".../foo.node")
+    if (t.value === "require" && tokAt(i + 1)?.value === "(" && tokAt(i + 2)?.type === "string" && tokAt(i + 3)?.value === ")") {
+      const spec = tokAt(i + 2).value.replace(/\\/g, "/");
+      if (spec.endsWith(".node") && fbInt.nativeLoads.length < 64) {
+        const joined = spec.startsWith("./") || spec.startsWith("../")
+          ? path.posix.normalize(fileDirFallback ? path.posix.join(fileDirFallback, spec) : spec)
+          : spec;
+        if (!joined.startsWith("..")) {
+          fbInt.nativeLoads.push({ kind: "napi", rawTarget: joined, libName: path.posix.basename(joined), symbols: [], line: t.line, col: t.column, ownerId: `entry:${fileRel}:__module__`, ownerName: "__module__" });
+        }
+      }
+      continue;
+    }
+    // bindings("addon")
+    if (t.value === "bindings" && tokAt(i + 1)?.value === "(" && tokAt(i + 2)?.type === "string" && tokAt(i + 3)?.value === ")" && fbInt.nativeLoads.length < 64) {
+      const nm = tokAt(i + 2).value.trim();
+      if (nm) fbInt.nativeLoads.push({ kind: "napi", rawTarget: nm, libName: nm, symbols: [], line: t.line, col: t.column, ownerId: `entry:${fileRel}:__module__`, ownerName: "__module__" });
+      continue;
+    }
+    // ffi.Library("lib", { sym: ... }) or koffi.load("lib")
+    if (
+      ((t.value === "ffi" && tokAt(i + 1)?.value === "." && tokAt(i + 2)?.value === "Library") ||
+        (t.value === "koffi" && tokAt(i + 1)?.value === "." && tokAt(i + 2)?.value === "load")) &&
+      tokAt(i + 3)?.value === "(" &&
+      tokAt(i + 4)?.type === "string" &&
+      fbInt.nativeLoads.length < 64
+    ) {
+      const rawT = tokAt(i + 4).value.trim();
+      const syms = [];
+      if (t.value === "ffi" && tokAt(i + 5)?.value === "," && tokAt(i + 6)?.value === "{") {
+        const objClose = findMatchingClose(i + 6, "{", "}");
+        for (let ok = i + 7; ok < objClose; ok += 1) {
+          if (tokens[ok].type === "ident" && tokAt(ok + 1)?.value === ":") syms.push(tokens[ok].value);
+        }
+      }
+      if (rawT) fbInt.nativeLoads.push({ kind: "ffi", rawTarget: rawT, libName: path.posix.basename(rawT.replace(/\\/g, "/")), symbols: syms, line: t.line, col: t.column, ownerId: `entry:${fileRel}:__module__`, ownerName: "__module__" });
+      continue;
+    }
+    // new EventSource("url")
+    if (t.value === "new" && tokAt(i + 1)?.value === "EventSource" && !isFbShadowed("EventSource") && tokAt(i + 2)?.value === "(" && tokAt(i + 3)?.type === "string" && fbInt.httpRequests.length < 128) {
+      const urlVal = tokAt(i + 3).value.trim();
+      if (urlVal && tokAt(i + 4)?.value === ")") {
+        fbInt.httpRequests.push({ kind: "sse", method: "GET", rawUrl: urlVal, line: t.line, col: t.column, ownerId: `entry:${fileRel}:__module__`, ownerName: "__module__", sse: true, framework: "EventSource" });
+      }
+      continue;
+    }
+    // fetch("url", opts?)
+    if (t.value === "fetch" && tokAt(i - 1)?.value !== "." && !isFbShadowed("fetch") && tokAt(i + 1)?.value === "(" && tokAt(i + 2)?.type === "string" && fbInt.httpRequests.length < 128) {
+      const pClose = findMatchingClose(i + 1, "(", ")");
+      const urlVal = tokAt(i + 2).value.trim();
+      if (urlVal && (tokAt(i + 3)?.value === ")" || tokAt(i + 3)?.value === ",")) {
+        let method = "GET";
+        let methodValid = true;
+        let isSse = false;
+        for (let fk = i + 4; fk < pClose; fk += 1) {
+          if (tokens[fk].type === "ident" && tokens[fk].value === "method" && tokAt(fk + 1)?.value === ":") {
+            if (tokAt(fk + 2)?.type === "string" && fbHttpMethods.has(tokAt(fk + 2).value.toLowerCase())) {
+              method = tokAt(fk + 2).value.toUpperCase();
+            } else {
+              methodValid = false;
+            }
+          } else if (tokens[fk].type === "string" && tokens[fk].value === "text/event-stream") {
+            isSse = true;
+          }
+        }
+        if (methodValid) {
+          fbInt.httpRequests.push({ kind: isSse ? "sse" : "http", method, rawUrl: urlVal, line: t.line, col: t.column, ownerId: `entry:${fileRel}:__module__`, ownerName: "__module__", sse: isSse, framework: "fetch" });
+        }
+      }
+      continue;
+    }
+    // Bare spawn/fork/execFile imported from child_process
+    if ((t.value === "fork" || t.value === "spawn" || t.value === "execFile") && tokAt(i - 1)?.value !== "." && tokAt(i + 1)?.value === "(" && !isFbShadowed(t.value)) {
+      const pOpen = i + 1;
+      const pClose = findMatchingClose(pOpen, "(", ")");
+      handleFbChildProcessCall(t.value, fbImportedMods.get(t.value), t.line, t.column, pOpen, pClose);
+      continue;
+    }
+    // Member calls: app.use/get/post/listen, axios.get, fork/spawn/execFile
+    if (tokAt(i + 1)?.value === "." && tokAt(i + 2)?.type === "ident" && tokAt(i + 3)?.value === "(") {
+      const mName = tokAt(i + 2).value;
+      const pOpen = i + 3;
+      const pClose = findMatchingClose(pOpen, "(", ")");
+      if (mName === "use") {
+        const hasPfx = tokAt(pOpen + 1)?.type === "string" && tokAt(pOpen + 1).value.startsWith("/") && tokAt(pOpen + 2)?.value === ",";
+        const pfxVal = hasPfx ? tokAt(pOpen + 1).value : "";
+        const scanStart = hasPfx ? pOpen + 3 : pOpen + 1;
+        for (let uk = scanStart; uk < pClose; uk += 1) {
+          if (tokens[uk].type === "ident" && (tokens[uk + 1]?.value === "," || tokens[uk + 1]?.value === ")")) {
+            const rv = tokens[uk].value;
+            const det = fbImportedDetails.get(rv);
+            if (fbInt.routerMounts.length < 64) {
+              fbInt.routerMounts.push({
+                appVar: t.value,
+                routerVar: rv,
+                prefix: pfxVal,
+                line: t.line,
+                ...(det ? det : {}),
+              });
+            }
+            if (fbRouterPrefixes.has(rv) && fbRouterPrefixes.get(rv) !== pfxVal) fbRouterAmbiguous.add(rv);
+            else if (!fbRouterAmbiguous.has(rv)) fbRouterPrefixes.set(rv, pfxVal);
+          }
+        }
+      } else if (mName === "listen" && fbInt.serverListens.length < 16) {
+        let portNum = null;
+        if (tokAt(pOpen + 1)?.type === "number") portNum = Number(tokAt(pOpen + 1).value);
+        else {
+          for (let lk = pOpen + 1; lk < pClose; lk += 1) {
+            if (tokens[lk].value === "port" && tokAt(lk + 1)?.value === ":" && tokAt(lk + 2)?.type === "number") {
+              portNum = Number(tokAt(lk + 2).value);
+              break;
+            }
+          }
+        }
+        if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535) {
+          let listenApp = fbCreateServerTargets.get(t.value) || t.value;
+          // Direct chained `http.createServer(app).listen(port)`
+          if (t.value === "createServer" && tokAt(i - 1)?.value === ")" && tokAt(i - 2)?.type === "ident" && tokAt(i - 3)?.value === "(") {
+            listenApp = tokens[i - 2].value;
+          }
+          fbInt.serverListens.push({ port: portNum, host: "localhost", line: t.line, appVar: listenApp, framework: "node.listen" });
+        }
+      } else if (fbHttpMethods.has(mName.toLowerCase()) && tokAt(pOpen + 1)?.type === "string") {
+        const arg0 = tokAt(pOpen + 1).value.trim();
+        const isAxios = t.value === "axios" || fbImportedMods.get(t.value) === "axios";
+        if (isAxios && (tokAt(pOpen + 2)?.value === ")" || tokAt(pOpen + 2)?.value === ",") && fbInt.httpRequests.length < 128) {
+          fbInt.httpRequests.push({ kind: "http", method: mName.toUpperCase(), rawUrl: arg0, line: t.line, col: t.column, ownerId: `entry:${fileRel}:__module__`, ownerName: "__module__", sse: false, framework: "axios" });
+        } else if (!isAxios && arg0.startsWith("/") && tokAt(pOpen + 2)?.value === "," && fbInt.routes.length < 128) {
+          const pfx = fbRouterAmbiguous.has(t.value) ? "" : (fbRouterPrefixes.get(t.value) || "").replace(/\/+$/, "");
+          const fullRoute = !pfx || pfx === "/" ? arg0 : arg0 === "/" ? pfx : `${pfx}${arg0}`;
+          let isSse = false;
+          for (let rk = pOpen + 3; rk < pClose; rk += 1) {
+            if (tokens[rk].type === "string" && tokens[rk].value.toLowerCase().includes("text/event-stream")) {
+              isSse = true;
+              break;
+            }
+          }
+          fbInt.routes.push({ method: mName.toUpperCase(), path: fullRoute, line: t.line, col: t.column, ownerId: `entry:${fileRel}:__module__`, ownerName: "__module__", sse: isSse, appVar: t.value, framework: "express/fastify" });
+        }
+      } else if ((mName === "fork" || mName === "spawn" || mName === "execFile") && fbInt.subprocesses.length < 64) {
+        handleFbChildProcessCall(mName, fbImportedMods.get(t.value), t.line, t.column, pOpen, pClose);
+      }
+    }
+  }
+
+  const callableDefsSorted = defs
+    .filter((d) => (d.kind === "function" || d.kind === "method" || d.kind === "nested_function") && !d.isDeclaration)
+    .sort((a, b) => (a.line || 0) - (b.line || 0));
+  const assignFallbackOwner = (item) => {
+    const ln = item.line || 1;
+    let best = null;
+    for (const d of callableDefsSorted) {
+      if ((d.line || 0) <= ln && (d.endLine || d.line || 0) >= ln) {
+        if (!best || ((d.endLine || d.line) - (d.line || 0)) <= ((best.endLine || best.line) - (best.line || 0))) {
+          best = d;
+        }
+      }
+    }
+    if (best) {
+      item.ownerId = best.id;
+      item.ownerName = best.qualname;
+    }
+  };
+  for (const list of [fbInt.routes, fbInt.httpRequests, fbInt.subprocesses, fbInt.nativeLoads]) {
+    for (const item of list) assignFallbackOwner(item);
+  }
+
   return {
     file: fileRel,
     lineCount,
@@ -3281,6 +3774,9 @@ function parseJsFile(fileRel, text, options = {}) {
     hasRequireMainGuard,
     mainGuardLine,
     hasDynamicExports,
+    webNavRefs: fallbackWebNavRefs,
+    servedMounts: fallbackServedMounts,
+    integrationRefs: fbInt,
   };
 }
 

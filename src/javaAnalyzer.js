@@ -1,6 +1,7 @@
 const fs = require("fs");
+const { groupProviderCallRanges } = require("./providerCallRanges");
 const path = require("path");
-const { toPosixRel, uriToFsPath } = require("./languageRouter");
+const { toPosixRel, uriToFsPath, isSafeWorkspaceRegularFile } = require("./languageRouter");
 const {
   MAX_JAVA_READ_BYTES,
   MAX_JAVA_TOKENS,
@@ -153,26 +154,45 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
   const oversizedFiles = [];
   const tokensCappedFiles = [];
   const defsTruncatedFiles = [];
+  const incCache = options.incrementalCache || null;
+  const javaParseOptKey = `t=${maxTokens}:d=${maxDefs}`;
 
   for (const rel of activeJavaFiles) {
     if (shouldCancel()) throw new Error("Scan cancelled");
+    if (!isSafeWorkspaceRegularFile(root, rel)) continue;
     const abs = path.join(root, rel);
-    let rawText = "";
+    let parsed = null;
+    let textLines = [];
     let oversized = false;
-    try {
-      const st = fs.lstatSync(abs);
-      if (st.isSymbolicLink() || !st.isFile()) continue;
-      if (st.size <= maxReadBytes) {
-        rawText = fs.readFileSync(abs, "utf8");
-      } else {
-        oversized = true;
-        oversizedFiles.push(rel);
-      }
-    } catch (_) {
-      continue;
-    }
 
-    const parsed = parseJavaFile(rel, rawText, { maxTokens, maxDefs });
+    if (incCache) {
+      const entry = incCache.getParsedFile("java", abs, javaParseOptKey, {
+        vscode,
+        maxReadBytes,
+        parseFn: (srcText) => parseJavaFile(rel, srcText, { maxTokens, maxDefs }),
+      });
+      if (!entry) continue;
+      parsed = entry.parsed;
+      textLines = entry.lines;
+      oversized = entry.oversized;
+      if (oversized) oversizedFiles.push(rel);
+    } else {
+      let rawText = "";
+      try {
+        const st = fs.lstatSync(abs);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        if (st.size <= maxReadBytes) {
+          rawText = fs.readFileSync(abs, "utf8");
+        } else {
+          oversized = true;
+          oversizedFiles.push(rel);
+        }
+      } catch (_) {
+        continue;
+      }
+      parsed = parseJavaFile(rel, rawText, { maxTokens, maxDefs });
+      textLines = rawText ? rawText.split(/\r?\n/) : [];
+    }
     if (parsed.tokensCapped) tokensCappedFiles.push(rel);
     if (parsed.defsTruncated) defsTruncatedFiles.push(rel);
 
@@ -189,7 +209,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
       path: rel,
       name: path.posix.basename(rel),
       uri: makeUri(vscode, abs),
-      lines: rawText ? rawText.split(/\r?\n/) : [],
+      lines: textLines,
       oversized,
       boundary,
       parsed,
@@ -815,6 +835,47 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
     return { status: "none" };
   };
 
+  // Build helper maps for subclass/override awareness across workspace types
+  const memberById = new Map();
+  for (const members of membersByTypeId.values()) {
+    for (const m of members) memberById.set(m.id, m);
+  }
+  const isAncestorType = (ancestorTypeId, subTypeId) => {
+    if (!ancestorTypeId || !subTypeId || ancestorTypeId === subTypeId) return false;
+    let cur = superClassByTypeId.get(subTypeId) || null;
+    const seen = new Set();
+    while (cur && !seen.has(cur.id)) {
+      if (cur.id === ancestorTypeId) return true;
+      seen.add(cur.id);
+      cur = superClassByTypeId.get(cur.id) || null;
+    }
+    return false;
+  };
+  const overriddenMethodIds = new Set();
+  for (const [typeId, members] of membersByTypeId.entries()) {
+    for (const m of members) {
+      if (m.isConstructor || m.isStatic || m.modifiers?.includes("private")) continue;
+      let curSuper = superClassByTypeId.get(typeId) || null;
+      const seen = new Set();
+      while (curSuper && !seen.has(curSuper.id)) {
+        seen.add(curSuper.id);
+        for (const sm of membersByTypeId.get(curSuper.id) || []) {
+          if (
+            !sm.isConstructor &&
+            !sm.isStatic &&
+            !sm.modifiers?.includes("private") &&
+            !sm.modifiers?.includes("final") &&
+            sm.name === m.name &&
+            sm.arity === m.arity
+          ) {
+            overriddenMethodIds.add(sm.id);
+          }
+        }
+        curSuper = superClassByTypeId.get(curSuper.id) || null;
+      }
+    }
+  }
+
   if (hasVscodeCommands && isTrusted && activeJavaFiles.length > 0) {
     // 1. DocumentSymbolProvider
     let checkedWait = false;
@@ -822,7 +883,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
       if (shouldCancel()) throw new Error("Scan cancelled");
       const info = fileInfos.get(rel);
       let symRes = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime });
-      if (!checkedWait && symRes.ok && (!Array.isArray(symRes.result) || symRes.result.length === 0) && providerWaitMs > 0 && info.parsed.lineCount > 0) {
+      if (!checkedWait && symRes.ok && (!Array.isArray(symRes.result) || symRes.result.length === 0) && providerWaitMs > 0 && info.parsed.defs.length > 0) {
         const deadline = Date.now() + providerWaitMs;
         while (Date.now() < deadline && !shouldCancel()) {
           await new Promise((r) => setTimeout(r, 250));
@@ -846,7 +907,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
       }
     }
 
-    // 2. DefinitionProvider + ImplementationProvider for unresolved / polymorphic / overloaded calls
+    // 2. DefinitionProvider + ImplementationProvider for unresolved / polymorphic / overloaded / overridden calls
     const enrichCandidates = [];
     const collectEnrich = (list, ownerDef, rel) => {
       for (const s of list || []) {
@@ -856,7 +917,16 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
           collectEnrich(s.steps, ownerDef, rel);
         } else if (s.kind === "call" && s.status === "unresolved") {
           const pri = (activeFileRel && rel === activeFileRel ? 0 : 10) + (s.isPolymorphic ? 0 : s.ambiguous ? 1 : 2);
-          enrichCandidates.push({ step: s, ownerDef, rel, pri });
+          enrichCandidates.push({ step: s, ownerDef, rel, pri, checkOverrideOnly: false });
+        } else if (
+          s.kind === "call" &&
+          s.status === "resolved" &&
+          s.targetDefId &&
+          overriddenMethodIds.has(s.targetDefId) &&
+          !s._rawCall?.isSuper
+        ) {
+          const pri = (activeFileRel && rel === activeFileRel ? 0 : 10) + 3;
+          enrichCandidates.push({ step: s, ownerDef, rel, pri, checkOverrideOnly: true });
         }
       }
     };
@@ -869,7 +939,10 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
     enrichCandidates.sort((a, b) => a.pri - b.pri);
 
     const resolveLocs = (locs) => {
-      let target = null;
+      const concreteTargets = [];
+      const exactTargets = [];
+      const seenConcrete = new Set();
+      let abstractTarget = null;
       let sawExternal = false;
       let sawInterfaceOrAbstract = false;
       let ambiguous = false;
@@ -888,25 +961,31 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
         const found = findUniqueDefAtLocation(tRel, tLine, true);
         if (found.status === "ambiguous") {
           ambiguous = true;
-          target = null;
           break;
         }
         if (found.status === "unique") {
           const d = found.def;
+          if (tLine === d.line && !d.isAbstract && !d.isDeclaration &&
+              ["function", "method", "constructor"].includes(d.kind)) exactTargets.push(d.id);
           const lbl = `${d.qualname} (${tRel}:L${d.line})`;
           if (!candidateNames.includes(lbl)) candidateNames.push(lbl);
           if (d.isAbstract || d.isDeclaration) {
             sawInterfaceOrAbstract = true;
+            if (!abstractTarget) abstractTarget = d;
+          } else if (!seenConcrete.has(d.id)) {
+            seenConcrete.add(d.id);
+            concreteTargets.push(d);
           }
-          if (target && target.id !== d.id) {
-            ambiguous = true;
-            target = null;
-            break;
-          }
-          target = d;
         }
       }
-      return { target, ambiguous, sawExternal, sawInterfaceOrAbstract, candidateNames };
+      if (concreteTargets.length > 1) ambiguous = true;
+      const target = ambiguous
+        ? null
+        : concreteTargets.length === 1
+        ? concreteTargets[0]
+        : abstractTarget;
+      return { target, ambiguous, sawExternal, sawInterfaceOrAbstract, candidateNames,
+        exactTargets: [...new Set(exactTargets)], concreteCount: concreteTargets.length };
     };
 
     const syncCallableCalls = (conv) => {
@@ -936,18 +1015,57 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
         providerDefBudgetHit = true;
         break;
       }
-      const { step: st, rel } = cand;
+      const { step: st, rel, checkOverrideOnly } = cand;
       const info = fileInfos.get(rel);
       const posLine0 = Math.max(0, st.line - 1);
       const posCol0 = Math.max(0, (st.column || 1) - 1);
+
+      if (checkOverrideOnly) {
+        defQueries += 1;
+        const implRes = await safeExec(vscode, "vscode.executeImplementationProvider", info.uri, makePos(vscode, posLine0, posCol0), { __providerRuntime: runtime });
+        if (!implRes.ok || !implRes.result) continue;
+        const implLocs = Array.isArray(implRes.result) ? implRes.result : [implRes.result];
+        const implResolved = resolveLocs(implLocs);
+        if (implResolved.ambiguous) {
+          st.ambiguous = true;
+          st.status = "unresolved";
+          st.targetDefId = null;
+          st.targetFile = null;
+          st.targetLine = null;
+          st.targetColumn = null;
+          st.detail = `Polymorphic overridden target (${implResolved.candidateNames.slice(0, 3).join(", ")}) — preserved without guessing`;
+        } else if (
+          implResolved.target &&
+          !implResolved.target.isAbstract &&
+          !implResolved.target.isDeclaration &&
+          implResolved.target.id !== st.targetDefId
+        ) {
+          st.status = "resolved";
+          st.targetDefId = implResolved.target.id;
+          st.targetFile = implResolved.target.file;
+          st.targetLine = implResolved.target.line;
+          st.targetColumn = implResolved.target.selectionColumn || 1;
+          st.targetName = implResolved.target.qualname;
+          st.label = implResolved.target.qualname;
+          st.detail = `VS Code Java override target -> ${implResolved.target.file}:L${implResolved.target.line}`;
+          providerImplUpgrades += 1;
+        }
+        continue;
+      }
+
       defQueries += 1;
       const res = await safeExec(vscode, "vscode.executeDefinitionProvider", info.uri, makePos(vscode, posLine0, posCol0), { __providerRuntime: runtime });
       if (!res.ok || !res.result) continue;
       const locs = Array.isArray(res.result) ? res.result : [res.result];
       let resolved = resolveLocs(locs);
+      const directDefinitionTargets = resolved.exactTargets;
 
-      // If definition is an interface/abstract method, query ImplementationProvider once (strict unique only!)
-      if (!resolved.ambiguous && resolved.sawInterfaceOrAbstract && defQueries < defBudget) {
+      // If definition is an interface/abstract method or overridden base method, query ImplementationProvider once
+      const shouldCheckImpl = !resolved.ambiguous && (
+        resolved.sawInterfaceOrAbstract ||
+        (resolved.target && overriddenMethodIds.has(resolved.target.id) && !st._rawCall?.isSuper)
+      );
+      if (shouldCheckImpl && defQueries < defBudget) {
         defQueries += 1;
         const implRes = await safeExec(vscode, "vscode.executeImplementationProvider", info.uri, makePos(vscode, posLine0, posCol0), { __providerRuntime: runtime });
         if (implRes.ok && implRes.result) {
@@ -964,7 +1082,11 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
 
       if (resolved.ambiguous) {
         st.ambiguous = true;
-        st.status = "unresolved";
+        st.status = directDefinitionTargets.length > 1 ? "dynamic" : "unresolved";
+        if (directDefinitionTargets.length > 1) {
+          st.candidateDefIds = directDefinitionTargets;
+          st.candidatePartial = resolved.sawExternal || resolved.sawInterfaceOrAbstract;
+        }
         st.detail = `Ambiguous / polymorphic target (${resolved.candidateNames.slice(0, 3).join(", ")}) — preserved without guessing`;
       } else if (resolved.target && !resolved.target.isAbstract && !resolved.target.isDeclaration) {
         st.status = "resolved";
@@ -1000,6 +1122,9 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
       const conv = resolvedStepsByDefId.get(def.id);
       if (!conv) continue;
 
+      let chMutated = false;
+      const { groups, keyFor } = groupProviderCallRanges(outRes.result, uriToFsPath);
+      const handledRanges = new Set();
       for (const oc of outRes.result) {
         if (!oc?.to) continue;
         const toFs = uriToFsPath(oc.to.uri);
@@ -1012,10 +1137,69 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
         const ranges = Array.isArray(oc.fromRanges) && oc.fromRanges.length > 0 ? oc.fromRanges : [null];
         for (const r of ranges) {
           const callLine = r?.start ? r.start.line + 1 : def.line;
+          const key = keyFor(r), group = groups.get(key);
+          if (group?.size > 1) {
+            if (handledRanges.has(key)) continue;
+            handledRanges.add(key);
+            const ids = new Set();
+            let partial = false;
+            for (const item of group.values()) {
+              const fsPath = uriToFsPath(item.uri);
+              const rel = fsPath ? toPosixRel(root, fsPath) : null;
+              const found = rel && fileInfos.has(rel)
+                ? findUniqueDefAtLocation(rel, (item.selectionRange?.start?.line ?? -1) + 1) : null;
+              if (found?.status === "unique" && !found.def.isAbstract && !found.def.isDeclaration &&
+                  ["function","method","constructor"].includes(found.def.kind)) ids.add(found.def.id);
+              else partial = true;
+            }
+            const matches = conv.hierSteps.filter(s => s.kind === "call" && s.line === callLine &&
+              s.column === r.start.character + 1);
+            const step = matches.length === 1 ? matches[0] : matches.length === 0
+              ? { kind: "call", line: callLine, column: r.start.character + 1, label: "Dynamic call" } : null;
+            if (step) {
+              if (!matches.length) conv.hierSteps.push(step);
+              step.status = "dynamic"; step.targetDefId = null; step.targetFile = null;
+              step.targetLine = null; step.candidateDefIds = [...ids]; step.candidatePartial = partial;
+              step.detail = "Multiple provider targets at this call site. Runtime selection is unknown.";
+              if (!matches.length) conv.callableSteps.push({ kind: "call", line: callLine, endLine: callLine,
+                expr: "dynamic call", _hStepRef: step, call: { status: "dynamic", target: "Dynamic call" } });
+              chMutated = true;
+            }
+            continue;
+          }
+          const hasAmbiguousAtLine = conv.hierSteps.some(
+            (s) => s.kind === "call" && s.ambiguous && (s.line || 0) === callLine
+          );
+          if (hasAmbiguousAtLine) continue;
           const already = conv.hierSteps.some(
             (s) => s.kind === "call" && s.status === "resolved" && s.targetDefId === targetDef.id && (s.line || 0) === callLine
           );
           if (!already) {
+            // Upgrade superclass target to concrete subclass override on same line if Call Hierarchy proves the override
+            const baseStepMatch = conv.hierSteps.find((s) => {
+              if (s.kind !== "call" || s.status !== "resolved" || (s.line || 0) !== callLine || !s.targetDefId) return false;
+              const prevMember = memberById.get(s.targetDefId);
+              return Boolean(
+                prevMember &&
+                targetDef.parentId &&
+                prevMember.parentId &&
+                prevMember.name === targetDef.name &&
+                isAncestorType(prevMember.parentId, targetDef.parentId) &&
+                !s._rawCall?.isSuper
+              );
+            });
+            if (baseStepMatch) {
+              baseStepMatch.targetDefId = targetDef.id;
+              baseStepMatch.targetFile = targetDef.file;
+              baseStepMatch.targetLine = targetDef.line;
+              baseStepMatch.targetColumn = targetDef.selectionColumn || 1;
+              baseStepMatch.targetName = targetDef.qualname;
+              baseStepMatch.label = targetDef.qualname;
+              baseStepMatch.detail = `VS Code Java Call Hierarchy override -> ${targetDef.file}:L${targetDef.line}`;
+              providerChUpgrades += 1;
+              chMutated = true;
+              continue;
+            }
             const unresMatch = conv.hierSteps.find(
               (s) => s.kind === "call" && s.status === "unresolved" && !s.ambiguous && (s.line || 0) === callLine
             );
@@ -1029,6 +1213,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
               unresMatch.label = targetDef.qualname;
               unresMatch.detail = `VS Code Java Call Hierarchy -> ${targetDef.file}:L${targetDef.line}`;
               providerChUpgrades += 1;
+              chMutated = true;
             } else if (conv.hierSteps.length < MAX_JAVA_STEPS_PER_DEF) {
               const addedH = {
                 kind: "call",
@@ -1062,9 +1247,18 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
                 },
               });
               providerChUpgrades += 1;
+              chMutated = true;
             }
           }
         }
+      }
+      if (chMutated) {
+        conv.hierSteps.sort(
+          (a, b) =>
+            (a.line || 0) - (b.line || 0) ||
+            (a.column || 0) - (b.column || 0) ||
+            String(a.targetName || a.label || "").localeCompare(String(b.targetName || b.label || ""))
+        );
       }
     }
 
@@ -1100,6 +1294,11 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
           if (!rRel || !fileInfos.has(rRel)) continue;
           const rLine = range.start.line + 1;
           const rInfo = fileInfos.get(rRel);
+          if (!range.end || range.end.line !== range.start.line) continue;
+          const lineText = rInfo.lines?.[rLine - 1] || "";
+          const refStart = range.start.character, refEnd = range.end.character;
+          if (lineText.slice(refStart, refEnd) !== targetDef.name ||
+              !/^\s*\(/.test(lineText.slice(refEnd))) continue;
           for (const d of rInfo.parsed.defs) {
             const conv = resolvedStepsByDefId.get(d.id);
             if (!conv) continue;
@@ -1109,7 +1308,8 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
                 s.status === "unresolved" &&
                 !s.ambiguous &&
                 s.line === rLine &&
-                (s.label === targetDef.name || (s.expression && s.expression.includes(targetDef.name)))
+                (s.column || 1) <= refStart + 1 &&
+                (s.column || 1) + String(s.expression || s.label || "").length > refStart
             );
             if (matchCall) {
               matchCall.status = "resolved";
@@ -1462,6 +1662,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
       },
       diagnostics: [],
       unknownCalls,
+      integrationRefs: info.parsed.integrationRefs || null,
       incomingFiles: Array.from(incomingByFile.get(rel) || []).sort(),
       entryInfo: mainDef
         ? { kind: "java_main", entryLine: mainDef.line, mainGuardLine: mainDef.line, mainGuardCalls: mainCalls }
@@ -1508,7 +1709,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
   entrySeeds.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.defId.localeCompare(b.defId));
 
   const providerNotices = [];
-  const nonEmptyCount = activeJavaFiles.filter((rel) => (fileInfos.get(rel)?.parsed.lineCount || 0) > 0).length;
+  const structuralCount = activeJavaFiles.filter((rel) => (fileInfos.get(rel)?.parsed.defs?.length || 0) > 0).length;
   let javaStatus = {
     state: hasVscodeCommands ? "ready" : "static-only",
     message: hasVscodeCommands ? "Java static + VS Code provider analysis active." : "Local bounded static Java analysis active.",
@@ -1527,7 +1728,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
       isTrusted: false,
     };
     providerNotices.push({ level: "info", language: "java", ...javaStatus });
-  } else if (hasVscodeCommands && nonEmptyCount > 0 && providerSymbolsFiles === 0) {
+  } else if (hasVscodeCommands && structuralCount > 0 && providerSymbolsFiles === 0) {
     javaStatus = {
       state: "partial",
       message: "VS Code Java provider returned no symbols yet (still indexing or unavailable). Showing bounded static Java analysis — click Retry / Rescan once ready.",

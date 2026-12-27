@@ -79,7 +79,9 @@ test(
             report.mapChipCount = chips.length;
             report.mapWireCount = wires.length;
             report.firstChipWidth = firstChipRect ? Math.round(firstChipRect.width) : 0;
-            report.simpleSourceColors = Array.from(wires).filter(function(w) { return !!w.getAttribute("data-source-color"); }).length;
+            report.simpleSourceColors = Array.from(wires).filter(function(w) {
+              return !!w.getAttribute("data-source-color") || ["call","data","dynamic_call"].includes(w.getAttribute("data-wire-kind"));
+            }).length;
 
             // Enable Flow motion and verify computed colors of wire-path, wire-pulse, marker, and hidden legend in Simple
             clickEl(document.getElementById("btn-flow"));
@@ -89,6 +91,7 @@ test(
             var firstWirePulse = firstWire.querySelector(".wire-pulse");
             var srcChip = Array.from(chips).find(function(c) { return c.getAttribute("data-node-id") === firstWire.getAttribute("data-source"); });
             var srcBarColor = srcChip ? getComputedStyle(srcChip.querySelector(".chip-accent-bar")).fill : "";
+            var kind = firstWire.getAttribute("data-wire-kind");
             var markerId = (firstWirePath.getAttribute("marker-end") || "").replace(/^url\\(#|\\)$/g, "");
             var markerPath = markerId ? svg.querySelector("#" + markerId + " path") : null;
             report.simpleComputed = {
