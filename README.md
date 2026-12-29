@@ -2,7 +2,7 @@
 
 **Explore an unfamiliar codebase in VS Code.** See which files depend on each other, follow a function through its calls, and jump straight to the source.
 
-**[Download CircuitLens for VS Code (.vsix)](https://github.com/BenjaminSprankle/CircuitLens/releases/download/v2.0.0-beta.1/circuitlens-2.0.0.vsix)** &nbsp; · &nbsp; [Install](#install) &nbsp; · &nbsp; [Release notes](https://github.com/BenjaminSprankle/CircuitLens/releases/tag/v2.0.0-beta.1) &nbsp; · &nbsp; [Report a bug](https://github.com/BenjaminSprankle/CircuitLens/issues/new?template=bug_report.yml)
+**[Download CircuitLens for VS Code (.vsix)](https://github.com/BenjaminSprankle/CircuitLens/releases/download/v2.0.0-beta.1/circuitlens-2.0.0.vsix?build=2)** &nbsp; · &nbsp; [Install](#install) &nbsp; · &nbsp; [Release notes](https://github.com/BenjaminSprankle/CircuitLens/releases/tag/v2.0.0-beta.1) &nbsp; · &nbsp; [Report a bug](https://github.com/BenjaminSprankle/CircuitLens/issues/new?template=bug_report.yml)
 
 ![Circuit Map of the sample project showing how main.py connects to ingestion, transformation, reporting and shared models](docs/map-simple-preview.png)
 
@@ -10,7 +10,7 @@ CircuitLens supports **Python, C++, JavaScript, TypeScript, Java, HTML and CSS**
 
 ## Install
 
-1. [Download the VSIX](https://github.com/BenjaminSprankle/CircuitLens/releases/download/v2.0.0-beta.1/circuitlens-2.0.0.vsix). Keep the file as downloaded. No clone, build or extraction needed.
+1. [Download the VSIX](https://github.com/BenjaminSprankle/CircuitLens/releases/download/v2.0.0-beta.1/circuitlens-2.0.0.vsix?build=2). Keep the file as downloaded. No clone, build or extraction needed.
 2. In desktop VS Code 1.85 or newer, open **Extensions**. Select **… → Install from VSIX…** and choose `circuitlens-2.0.0.vsix`. Reload if prompted.
 3. Open a project folder. Click **CircuitLens** in the status bar or run **CircuitLens: Open Workspace Circuit Map** from the Command Palette.
 
@@ -64,7 +64,7 @@ CircuitLens looks for evidence across language boundaries, including HTTP and ev
 
 ## Beta limits and feedback
 
-The default scan limit is **250 files** (`circuitlens.maxFiles`). Provider lookups are also limited, so even smaller projects can produce a partial map. Check the scan notices and **Inspect Limits**. Filters and zoom affect how many wires are drawn.
+The default scan limit is **250 files** (`circuitlens.maxFiles`). Check the scan notices and **Inspect Limits** for omitted files or details. Filters and zoom affect how many wires are drawn.
 
 Known rough edges include crowded labels on large maps, broad Python value traces and web resources that can appear unresolved alongside a possible match.
 

@@ -18,10 +18,10 @@ const {
   isJavaStdlibType,
 } = require("./javaParser");
 
-const DEFAULT_JAVA_PROVIDER_FILES_BUDGET = 150;
-const DEFAULT_JAVA_DEF_BUDGET = 120;
-const DEFAULT_JAVA_CH_BUDGET = 80;
-const DEFAULT_JAVA_REF_BUDGET = 40;
+const DEFAULT_JAVA_PROVIDER_FILES_BUDGET = Number.POSITIVE_INFINITY;
+const DEFAULT_JAVA_DEF_BUDGET = Number.POSITIVE_INFINITY;
+const DEFAULT_JAVA_CH_BUDGET = Number.POSITIVE_INFINITY;
+const DEFAULT_JAVA_REF_BUDGET = Number.POSITIVE_INFINITY;
 
 function collectCallsFromSteps(stepList, out = []) {
   for (const s of stepList || []) {

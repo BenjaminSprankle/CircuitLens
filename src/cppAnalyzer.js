@@ -9,10 +9,10 @@ const { stripCppLex, isAnonymousNsSegment, stripAnonNsSegments } = require("./cr
 
 const HEADER_EXTS = new Set([".hpp", ".hh", ".hxx", ".h"]);
 const MAX_READ_BYTES = 2 * 1024 * 1024;
-const DEFAULT_CALL_HIERARCHY_BUDGET = 120;
-const DEFAULT_DEFINITION_BUDGET = 150;
-const DEFAULT_FALLBACK_DEF_BUDGET = 32;
-const DEFAULT_FALLBACK_PER_FILE_CAP = 12;
+const DEFAULT_CALL_HIERARCHY_BUDGET = Number.POSITIVE_INFINITY;
+const DEFAULT_DEFINITION_BUDGET = Number.POSITIVE_INFINITY;
+const DEFAULT_FALLBACK_DEF_BUDGET = Number.POSITIVE_INFINITY;
+const DEFAULT_FALLBACK_PER_FILE_CAP = Number.POSITIVE_INFINITY;
 
 function isHeaderFile(relPath) {
   return HEADER_EXTS.has(path.extname(relPath || "").toLowerCase());
@@ -639,7 +639,6 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
     const line = fileInfos.get(d.file)?.lines?.[(d.selectionLine || d.line) - 1] || "";
     return d.isDeclaration && /\bvirtual\b/.test(line) && /=\s*0\s*;/.test(line);
   }).map(d => d.shortName));
-  let virtualQueries = 0;
   // Files that need the definition fallback below finish there instead.
   const fileQueue = trackFileQueue(
     options.onFilesDone && ((files) => options.onFilesDone(files.filter((rel) => !fallbackDefsByFile.has(rel)))),
@@ -762,20 +761,18 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
         if (pureVirtualNames.has(toBaseName)) {
           const targets = new Map();
           let uncertain = true;
-          if (virtualQueries++ < 32) {
-            const result = await safeExec(vscode, "vscode.executeDefinitionProvider", info.uri,
-              makePos(vscode, callLine - 1, callCol - 1), { __providerRuntime: runtime });
-            if (result.ok && result.result) {
-              const locations = Array.isArray(result.result) ? result.result : [result.result];
-              uncertain = locations.length === 0;
-              for (const loc of locations) {
-                const fsPath = uriToFsPath(loc?.targetUri || loc?.uri);
-                const rel = fsPath ? toPosixRel(root, fsPath) : null;
-                const range = loc?.targetSelectionRange || loc?.targetRange || loc?.range;
-                const m = rel && matchProviderSymbol(defsByFile.get(rel), range);
-                if (!m || m.status !== "unique" || m.def.isDeclaration) { uncertain = true; continue; }
-                targets.set(m.def.id, m.def);
-              }
+          const result = await safeExec(vscode, "vscode.executeDefinitionProvider", info.uri,
+            makePos(vscode, callLine - 1, callCol - 1), { __providerRuntime: runtime });
+          if (result.ok && result.result) {
+            const locations = Array.isArray(result.result) ? result.result : [result.result];
+            uncertain = locations.length === 0;
+            for (const loc of locations) {
+              const fsPath = uriToFsPath(loc?.targetUri || loc?.uri);
+              const rel = fsPath ? toPosixRel(root, fsPath) : null;
+              const range = loc?.targetSelectionRange || loc?.targetRange || loc?.range;
+              const m = rel && matchProviderSymbol(defsByFile.get(rel), range);
+              if (!m || m.status !== "unique" || m.def.isDeclaration) { uncertain = true; continue; }
+              targets.set(m.def.id, m.def);
             }
           }
           if (uncertain || targets.size !== 1 || !targets.has(

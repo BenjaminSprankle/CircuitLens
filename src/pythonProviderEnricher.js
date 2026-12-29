@@ -5,9 +5,9 @@ const { toPosixRel } = require("./languageRouter");
 const { uriToFsPath } = require("./providerRuntime");
 const { trackFileQueue } = require("./scanProgress");
 
-const DEFAULT_PY_SYMBOL_FILE_BUDGET = 100;
-const DEFAULT_PY_IMPORT_DEF_BUDGET = 60;
-const DEFAULT_PY_CALL_DEF_BUDGET = 80;
+const DEFAULT_PY_SYMBOL_FILE_BUDGET = Number.POSITIVE_INFINITY;
+const DEFAULT_PY_IMPORT_DEF_BUDGET = Number.POSITIVE_INFINITY;
+const DEFAULT_PY_CALL_DEF_BUDGET = Number.POSITIVE_INFINITY;
 
 function readLinesCached(absPath, cache, vscode) {
   if (cache.has(absPath)) return cache.get(absPath);

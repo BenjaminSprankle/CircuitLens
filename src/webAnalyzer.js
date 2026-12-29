@@ -6,7 +6,7 @@ const { isSafeWorkspaceRegularFile, toPosixRel, collectImportCycles, createWsBuc
 const { ProviderRuntime, uriToFsPath } = require("./providerRuntime");
 const { discoverServedRoots, resolveWebPathWithRoots } = require("./webRootResolver");
 
-const DEFAULT_WEB_PROVIDER_BUDGET = 120;
+const DEFAULT_WEB_PROVIDER_BUDGET = Number.POSITIVE_INFINITY;
 
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 const HTML_PAGE_SIZE = 36;
