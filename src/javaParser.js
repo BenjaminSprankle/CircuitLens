@@ -1829,6 +1829,8 @@ function parseJavaFile(relPath, source, options = {}) {
     subprocesses: [],
     nativeLoads: [],
     nativeMethods: [],
+    routerMounts: [],
+    configBindings: [],
   };
 
   // Parse top-level type declarations
@@ -1851,6 +1853,71 @@ function parseJavaFile(relPath, source, options = {}) {
     }
   }
 
+  // Pre-index token bounds per line for O(method_lines) scoped lookups (zero full-file rescans per token)
+  const lineFirstTok = new Map();
+  const lineLastTok = new Map();
+  for (let k = 0; k < tokens.length; k += 1) {
+    const ln = tokens[k].line;
+    if (!lineFirstTok.has(ln)) lineFirstTok.set(ln, k);
+    lineLastTok.set(ln, k);
+  }
+  const getDefTokRange = (d) => {
+    if (!d) return [0, 0];
+    const sLn = d.line || 1;
+    const eLn = d.endLine || sLn;
+    let startIdx = -1;
+    let endIdx = -1;
+    for (let ln = sLn; ln <= eLn; ln += 1) {
+      if (lineFirstTok.has(ln)) {
+        if (startIdx === -1) startIdx = lineFirstTok.get(ln);
+        endIdx = lineLastTok.get(ln) + 1;
+      }
+    }
+    return startIdx !== -1 ? [startIdx, endIdx] : [0, 0];
+  };
+  const splitTopLevelArgs = (openParenIdx, closeAfterIdx) => {
+    const args = [];
+    if (openParenIdx < 0 || closeAfterIdx <= openParenIdx + 1) return args;
+    const limit = tokens[closeAfterIdx - 1]?.value === ")" ? closeAfterIdx - 1 : closeAfterIdx;
+    let argStart = openParenIdx + 1;
+    let depth = 0;
+    for (let k = openParenIdx + 1; k < limit; k += 1) {
+      const v = tokens[k].value;
+      if (v === "(" || v === "[" || v === "{") depth += 1;
+      else if ((v === ")" || v === "]" || v === "}") && depth > 0) depth -= 1;
+      else if (v === "," && depth === 0) {
+        if (k > argStart) args.push([argStart, k]);
+        argStart = k + 1;
+      }
+    }
+    if (limit > argStart) args.push([argStart, limit]);
+    return args;
+  };
+  const collectPathVarLiterals = (startIdx, endIdx) => {
+    const out = new Set();
+    let sawCall = false;
+    for (let k = startIdx; k < endIdx; k += 1) {
+      const matchPathOf = tokens[k].value === "Path" && tokens[k + 1]?.value === "." && tokens[k + 2]?.value === "of" && tokens[k + 3]?.value === "(";
+      const matchPathsGet = tokens[k].value === "Paths" && tokens[k + 1]?.value === "." && tokens[k + 2]?.value === "get" && tokens[k + 3]?.value === "(";
+      const matchNewFile = tokens[k].value === "new" && tokens[k + 1]?.value === "File" && tokens[k + 2]?.value === "(";
+      if (!matchPathOf && !matchPathsGet && !matchNewFile) continue;
+      sawCall = true;
+      const callOpen = matchNewFile ? k + 2 : k + 3;
+      const callAfter = skipBalancedParens(tokens, callOpen);
+      const callArgs = splitTopLevelArgs(callOpen, callAfter);
+      if (callArgs.length >= 1 && callArgs[0][1] - callArgs[0][0] === 1 && tokens[callArgs[0][0]].type === "STRING") {
+        const segs = [];
+        let allStr = true;
+        for (const [as, ae] of callArgs) {
+          if (ae - as === 1 && tokens[as].type === "STRING") segs.push(tokens[as].value);
+          else { allStr = false; break; }
+        }
+        if (allStr && segs.length > 0) out.add(segs.join("/").replace(/\\/g, "/"));
+      }
+    }
+    return { sawCall, paths: out };
+  };
+
   // Bounded linear scan of parsed Java tokens (comments already stripped) for System.loadLibrary, ProcessBuilder, HttpServer, HttpRequest
   const javaMethodsByLine = defs
     .filter((d) => d.kind === "method" || d.kind === "entrypoint" || d.kind === "constructor")
@@ -1862,6 +1929,216 @@ function parseJavaFile(relPath, source, options = {}) {
     }
     return null;
   };
+  const methodBodies = new Map();
+  const methodBody = (def) => {
+    if (!methodBodies.has(def.id)) {
+      const [lo, hi] = getDefTokRange(def);
+      let idx = lo;
+      while (idx < hi && !(tokens[idx].line === def.line && tokens[idx].column === def.selectionColumn &&
+             tokens[idx].value === def.name && tokens[idx + 1]?.value === "(")) idx += 1;
+      if (idx < hi) idx = skipBalancedParens(tokens, idx + 1);
+      while (idx < hi && !["{", ";"].includes(tokens[idx].value)) idx += 1;
+      methodBodies.set(def.id, tokens[idx]?.value === "{" ? [idx + 1, skipBalancedBraces(tokens, idx) - 1] : [0, 0]);
+    }
+    return methodBodies.get(def.id);
+  };
+  const isWrite = (k) => /^(?:=|[+*/%&|^<>-]+=|\+\+|--)$/.test(tokens[k]?.value || "");
+  const scalarTypes = new Set(["int", "long", "byte", "short", "char", "Integer", "String", "var"]);
+  const literalAt = (k) => tokens[k]?.type === "STRING" ? tokens[k].value :
+    tokens[k]?.type === "NUMBER" && /^\d+$/.test(tokens[k].value) ? Number(tokens[k].value) : null;
+  const methodsFor = (owner, name) => javaMethodsByLine.filter((d) => d.ownerClass === owner && (!name || d.name === name));
+
+  // Follow a unique straight-line initializer, parameter, or single-return helper.
+  // An argv reassignment can establish a launch default, never an active port.
+  const scalar = (lo, hi, def, bindings = new Map(), depth = 0) => {
+    if (depth > 6 || hi <= lo) return null;
+    const lit = hi - lo === 1 ? literalAt(lo) : null;
+    if (lit !== null) return { value: lit };
+    if (!def) return null;
+    const [start, end] = methodBody(def);
+    if (hi - lo === 1) {
+      const name = tokens[lo].value;
+      if (tokens[lo].type !== "IDENT") return null;
+      let initial = null;
+      let conditional = false;
+      let braces = 0;
+      let parens = 0;
+      for (let k = start; k < lo && k < end; k += 1) {
+        const tok = tokens[k].value;
+        if (tok === "{") braces += 1;
+        if (tok === "}") braces -= 1;
+        if (tok === "(") parens += 1;
+        if (tok === ")") parens -= 1;
+        if (tok !== name || tokens[k - 1]?.value === ".") continue;
+        if (["++", "--"].includes(tokens[k - 1]?.value)) return null;
+        if (!isWrite(k + 1)) continue;
+        let stop = k + 2;
+        while (stop < lo && tokens[stop].value !== ";") stop += 1;
+        if (stop >= lo || tokens[k + 1].value !== "=") return null;
+        const isLocalDecl = scalarTypes.has(tokens[k - 1]?.value);
+        if (!initial && isLocalDecl && braces === 0 && parens === 0 &&
+            [";", "{", "}"].includes(tokens[k - (tokens[k - 2]?.value === "final" ? 3 : 2)]?.value)) {
+          initial = scalar(k + 2, stop, def, bindings, depth + 1);
+          if (!initial) return null;
+        } else if (initial && !isLocalDecl && braces > 0 && def.kind === "entrypoint" && def.params?.length === 1 &&
+            tokens[k + 2].value === "Integer" && tokens[k + 3]?.value === "." && tokens[k + 4]?.value === "parseInt" &&
+            tokens[k + 5]?.value === "(" && tokens[k + 6]?.value === def.params[0].name && tokens[k + 7]?.value === "[" &&
+            tokens[stop - 2]?.value === "]" && tokens[stop - 1]?.value === ")") {
+          conditional = true;
+        } else return null;
+      }
+      return initial ? { ...initial, conditional: Boolean(initial.conditional || conditional) } : bindings.get(name) || null;
+    }
+    if (tokens[lo]?.type === "IDENT" && tokens[lo + 1]?.value === "(" && skipBalancedParens(tokens, lo + 1) === hi) {
+      const helpers = methodsFor(def.ownerClass, tokens[lo].value);
+      if (helpers.length !== 1) return null;
+      const [helper] = helpers;
+      const args = splitTopLevelArgs(lo + 1, hi);
+      const [bodyStart, bodyEnd] = methodBody(helper);
+      if (args.length !== helper.params?.length || tokens[bodyStart]?.value !== "return" ||
+          tokens[bodyEnd - 1]?.value !== ";") return null;
+      const values = new Map(helper.params.map((p, i) => [p.name, scalar(...args[i], def, bindings, depth + 1)]));
+      return scalar(bodyStart + 1, bodyEnd - 1, helper, values, depth + 1);
+    }
+    return null;
+  };
+
+  const constructorScalar = (lo, hi, listener, serverVar) => {
+    const explicit = tokens[lo]?.value === "this" && tokens[lo + 1]?.value === ".";
+    const field = tokens[lo + (explicit ? 2 : 0)];
+    if (!listener || hi - lo !== (explicit ? 3 : 1) || field?.type !== "IDENT" || !serverVar) return null;
+    const own = methodsFor(listener.ownerClass);
+    const constructors = own.filter((d) => d.isConstructor);
+    if (constructors.length !== 1 || (!explicit && listener.params?.some((p) => p.name === field.value))) return null;
+    const [ctor] = constructors;
+    let assignment = null;
+    let started = false;
+    for (const d of own) {
+      const [s, e] = methodBody(d);
+      let local = d.params?.some((p) => p.name === field.value);
+      let depth = 0;
+      for (let k = s; k < e; k += 1) {
+        if (tokens[k].value === "{") depth += 1;
+        if (tokens[k].value === "}") depth -= 1;
+        if (d === listener && tokens[k].value === serverVar && tokens[k + 1]?.value === "." &&
+            tokens[k + 2]?.value === "start" && tokens[k + 3]?.value === "(" && tokens[k + 4]?.value === ")") started = true;
+        if (tokens[k].value !== field.value) continue;
+        const onThis = tokens[k - 2]?.value === "this" && tokens[k - 1]?.value === ".";
+        if (scalarTypes.has(tokens[k - 1]?.value)) local = true;
+        if (!explicit && d === listener && k === lo && local) return null;
+        if (!isWrite(k + 1) && !["++", "--"].includes(tokens[k - 1]?.value)) continue;
+        if (!onThis && local) continue;
+        if (d !== ctor || assignment || depth !== 0 || !onThis ||
+            tokens[k + 1]?.value !== "=") return null;
+        let stop = k + 2;
+        while (stop < e && tokens[stop].value !== ";") stop += 1;
+        assignment = [k + 2, stop];
+      }
+    }
+    if (!started || !assignment) return null;
+    const mains = own.filter((d) => d.kind === "entrypoint" && d.isStatic);
+    if (mains.length !== 1) return null;
+    const [main] = mains;
+    const [start, end] = methodBody(main);
+    let result = null;
+    for (let i = start; i < end; i += 1) {
+      if (tokens[i].value !== "new" || tokens[i + 1]?.value !== listener.ownerClass || tokens[i + 2]?.value !== "(") continue;
+      if (result || tokens[i - 1]?.value !== "=" || tokens[i - 2]?.type !== "IDENT") return null;
+      const after = skipBalancedParens(tokens, i + 2);
+      const args = splitTopLevelArgs(i + 2, after);
+      if (args.length !== ctor.params?.length) return null;
+      const instance = tokens[i - 2].value;
+      let callsListener = false;
+      for (let k = after; k < end; k += 1) {
+        if (tokens[k].value !== instance) continue;
+        if (isWrite(k + 1)) return null;
+        if (tokens[k + 1]?.value === "." && tokens[k + 2]?.value === listener.name &&
+            tokens[k + 3]?.value === "(" && tokens[k + 4]?.value === ")") callsListener = true;
+      }
+      if (!callsListener) return null;
+      const values = new Map(ctor.params.map((p, a) => [p.name, scalar(...args[a], main)]));
+      result = scalar(...assignment, ctor, values);
+      if (!result) return null;
+    }
+    return result ? { ...result, javaMainDefault: true } : null;
+  };
+  // The one initializer of a local or field, with the token range its uses may occupy.
+  const singleInit = (name, owner) => {
+    const [bs, be] = methodBody(owner);
+    const cls = defs.find((d) => d.kind === "class" && d.name === owner.ownerClass);
+    const writesIn = (lo, hi) => {
+      const out = [];
+      for (let k = lo; k < hi; k += 1) {
+        if (tokens[k].value !== name || tokens[k].type !== "IDENT") continue;
+        if (tokens[k - 1]?.value === "." && tokens[k - 2]?.value !== "this") continue;
+        if (isWrite(k + 1) || ["++", "--"].includes(tokens[k - 1]?.value)) out.push(k);
+      }
+      return out;
+    };
+    if (owner.params?.some((p) => p.name === name)) return null;
+    let range = [bs, be];
+    let writes = writesIn(bs, be);
+    const isLocal = writes.some((k) => tokens[k - 1]?.type === "IDENT" || tokens[k - 1]?.value === ">");
+    if (!isLocal) {
+      if (!cls || methodsFor(owner.ownerClass).some((m) => m.params?.some((p) => p.name === name))) return null;
+      range = getDefTokRange(cls);
+      writes = writesIn(...range);
+    }
+    return writes.length === 1 && tokens[writes[0] + 1].value === "=" ? { start: writes[0] + 2, range } : null;
+  };
+
+  // Integer.parseInt(System.getProperty("k", "8080")) or Integer.getInteger("k", 8080).
+  // The launch command can override it, so the value is never a proven port.
+  const propertyDefault = (lo, hi, owner) => {
+    let a = lo;
+    if (owner && hi - lo === 1 && tokens[lo].type === "IDENT") {
+      const init = singleInit(tokens[lo].value, owner);
+      if (!init) return null;
+      a = init.start;
+    }
+    const at = (offset) => tokens[a + offset]?.value;
+    if (at(0) === "Integer" && at(1) === "." && at(2) === "parseInt" && at(3) === "(") a += 4;
+    const getter = at(0) === "System" ? "getProperty" : at(0) === "Integer" ? "getInteger" : null;
+    if (!getter || at(1) !== "." || at(2) !== getter || at(3) !== "(") return null;
+    const args = splitTopLevelArgs(a + 3, skipBalancedParens(tokens, a + 3));
+    if (args.length !== 2 || args[1][1] - args[1][0] !== 1) return null;
+    const port = Number(tokens[args[1][0]].value);
+    return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+  };
+
+  // Literal VERB + path registrations on the one router object mounted at "/" of a real HttpServer.
+  const mountedRouterRoutes = (ti, owner, handlerArg) => {
+    const serverVar = tokens[ti - 1]?.value === "." && tokens[ti - 2]?.type === "IDENT" ? tokens[ti - 2].value : null;
+    const [h0, h1] = handlerArg;
+    const viaThis = h1 - h0 === 3 && tokens[h0].value === "this" && tokens[h0 + 1].value === ".";
+    if (!serverVar || !owner || (h1 - h0 !== 1 && !viaThis) || tokens[h1 - 1].type !== "IDENT") return [];
+    const routerVar = tokens[h1 - 1].value;
+    const server = singleInit(serverVar, owner);
+    const router = singleInit(routerVar, owner);
+    if (!server || !router || tokens[router.start]?.value !== "new") return [];
+    if (["HttpServer", ".", "create", "("].some((v, i) => tokens[server.start + i]?.value !== v)) return [];
+    const [lo, hi] = router.range;
+    const found = [];
+    let mounts = 0;
+    for (let k = lo; k < hi; k += 1) {
+      if (tokens[k].value === "createContext" && tokens[k + 1]?.value === "(") {
+        const args = splitTopLevelArgs(k + 1, skipBalancedParens(tokens, k + 1));
+        const usesRouter = args[1] && tokens[args[1][1] - 1]?.value === routerVar;
+        const sameRoot = tokens[k - 2]?.value === serverVar && tokens[args[0]?.[0]]?.value === "/";
+        if (usesRouter || sameRoot) mounts += 1;
+      }
+      if (tokens[k].value !== routerVar || (tokens[k - 1]?.value === "." && tokens[k - 2]?.value !== "this")) continue;
+      if (tokens[k + 1]?.value !== "." || tokens[k + 2]?.type !== "IDENT" || tokens[k + 3]?.value !== "(") continue;
+      if (/^(?:remove|delete|unregister|has|is|find|match)/i.test(tokens[k + 2].value)) continue;
+      const args = splitTopLevelArgs(k + 3, skipBalancedParens(tokens, k + 3));
+      const lit = (i) => args[i] && args[i][1] - args[i][0] === 1 && tokens[args[i][0]].type === "STRING" ? tokens[args[i][0]].value.trim() : "";
+      const joined = args.length === 2 ? lit(0) : args.length === 3 ? `${lit(0)} ${lit(1)}` : "";
+      const m = joined.match(/^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(\/\S*)$/);
+      if (m) found.push({ method: m[1], path: m[2], line: tokens[k].line, col: tokens[k].column, handler: args[args.length - 1] });
+    }
+    return mounts === 1 ? found.map((r) => ({ ...r, serverVar })) : [];
+  };
+
   for (let ti = 0; ti < tokens.length; ti += 1) {
     const tk = tokens[ti];
     if (
@@ -1893,19 +2170,707 @@ function parseJavaFile(relPath, source, options = {}) {
       tokens[ti + 3]?.value === "("
     ) {
       const pClose = skipBalancedParens(tokens, ti + 3);
+      const ow = findOwnerAtLine(tk.line);
+      let srvVar = null;
+      if (tokens[ti - 1]?.value === "=" && tokens[ti - 2]?.type === "IDENT") srvVar = tokens[ti - 2].value;
+
+      let literalPort = null;
+      let literalHost = null;
+      let usesConfig = false;
+      let javaMainDefault = false;
+      let configVarName = null;
+      let hostGetter = null;
+      let portGetter = null;
+      let overridablePort = null;
       for (let pk = ti + 4; pk < pClose; pk += 1) {
         if (tokens[pk].value === "InetSocketAddress" && tokens[pk + 1]?.value === "(") {
           const isaClose = skipBalancedParens(tokens, pk + 1);
-          for (let ik = pk + 2; ik < isaClose; ik += 1) {
-            if (tokens[ik].type === "NUMBER") {
-              const pn = Number(tokens[ik].value);
+          const isaArgs = splitTopLevelArgs(pk + 1, isaClose);
+          if (isaArgs.length > 0) overridablePort = propertyDefault(...isaArgs[isaArgs.length - 1], ow);
+          if (isaArgs.length === 1) {
+            const [a0, a1] = isaArgs[0];
+            if (a1 - a0 === 1 && tokens[a0].type === "NUMBER") {
+              const pn = Number(tokens[a0].value);
               if (Number.isInteger(pn) && pn >= 1 && pn <= 65535) {
-                javaIntegrationRefs.serverListens.push({ port: pn, host: "localhost", line: tk.line, framework: "com.sun.net.httpserver" });
+                literalPort = pn;
+                literalHost = "localhost";
+              }
+            }
+          } else if (isaArgs.length === 2) {
+            const [h0, h1] = isaArgs[0];
+            const [p0, p1] = isaArgs[1];
+            const hostValue = scalar(h0, h1, ow) || constructorScalar(h0, h1, ow, srvVar);
+            const portValue = scalar(p0, p1, ow) || constructorScalar(p0, p1, ow, srvVar);
+            if (typeof hostValue?.value === "string" && Number.isInteger(portValue?.value) &&
+                portValue.value >= 1 && portValue.value <= 65535) {
+              literalHost = hostValue.value;
+              literalPort = portValue.value;
+              javaMainDefault = Boolean(hostValue.javaMainDefault || portValue.javaMainDefault);
+            } else if (
+              h1 - h0 === 5 &&
+              tokens[h0].type === "IDENT" &&
+              tokens[h0 + 1]?.value === "." &&
+              tokens[h0 + 2]?.type === "IDENT" &&
+              tokens[h0 + 3]?.value === "(" &&
+              tokens[h0 + 4]?.value === ")" &&
+              p1 - p0 === 5 &&
+              tokens[p0].type === "IDENT" &&
+              tokens[p0 + 1]?.value === "." &&
+              tokens[p0 + 2]?.type === "IDENT" &&
+              tokens[p0 + 3]?.value === "(" &&
+              tokens[p0 + 4]?.value === ")" &&
+              tokens[h0].value === tokens[p0].value
+            ) {
+              usesConfig = true;
+              configVarName = tokens[h0].value;
+              hostGetter = tokens[h0 + 2].value;
+              portGetter = tokens[p0 + 2].value;
+            }
+          }
+          break;
+        }
+      }
+      if (literalPort && literalHost) {
+        javaIntegrationRefs.serverListens.push({
+          scheme: "http",
+          port: literalPort,
+          host: literalHost,
+          line: tk.line,
+          appVar: ow?.ownerClass || "HttpServer",
+          framework: "com.sun.net.httpserver",
+          ...(javaMainDefault ? { javaMainDefault, serverVar: srvVar } : {}),
+        });
+      } else if (overridablePort) {
+        javaIntegrationRefs.serverListens.push({
+          scheme: "http",
+          port: null,
+          host: null,
+          overridablePort,
+          line: tk.line,
+          appVar: ow?.ownerClass || "HttpServer",
+          framework: "com.sun.net.httpserver",
+        });
+      } else if (usesConfig && ow) {
+        const [owStart, owEnd] = getDefTokRange(ow);
+        // Trace configVarName declaration/factory call before HttpServer.create in owning method only
+        let cfgAssignCount = 0;
+        let cfgInitStmtStart = -1;
+        let cfgInitIdx = -1;
+        let cfgClass = null;
+        let loaderMethod = null;
+        let loaderArgs = [];
+        for (let lk = owStart; lk < ti; lk += 1) {
+          if (tokens[lk].value === configVarName && tokens[lk + 1]?.value === "=") {
+            const isDeclOrReassign =
+              lk === owStart ||
+              tokens[lk - 1]?.type === "IDENT" ||
+              tokens[lk - 1]?.value === ";" ||
+              tokens[lk - 1]?.value === "{" ||
+              tokens[lk - 1]?.value === ">";
+            if (!isDeclOrReassign) continue;
+            cfgAssignCount += 1;
+            if (cfgAssignCount > 1) {
+              cfgClass = null;
+              loaderMethod = null;
+              loaderArgs = [];
+              break;
+            }
+            cfgInitStmtStart = lk;
+            cfgInitIdx = lk + 2;
+            if (
+              tokens[cfgInitIdx]?.type === "IDENT" &&
+              tokens[cfgInitIdx + 1]?.value === "." &&
+              tokens[cfgInitIdx + 2]?.type === "IDENT" &&
+              tokens[cfgInitIdx + 3]?.value === "("
+            ) {
+              cfgClass = tokens[cfgInitIdx].value;
+              loaderMethod = tokens[cfgInitIdx + 2].value;
+              const lAfter = skipBalancedParens(tokens, cfgInitIdx + 3);
+              loaderArgs = splitTopLevelArgs(cfgInitIdx + 3, lAfter);
+            }
+          }
+        }
+
+        let cfgPath = null;
+        let hasPathArg = false;
+        if (cfgClass && loaderArgs.length >= 1) {
+          const [pa0, pa1] = loaderArgs[0];
+          hasPathArg = true;
+          if (pa1 - pa0 === 1 && tokens[pa0].type === "STRING") {
+            cfgPath = tokens[pa0].value;
+          } else if (pa1 - pa0 === 1 && tokens[pa0].type === "IDENT") {
+            const pathVar = tokens[pa0].value;
+            let pAssigns = 0;
+            let pExprStart = -1;
+            let pExprEnd = -1;
+            for (let pk = owStart; pk < cfgInitStmtStart; pk += 1) {
+              if (tokens[pk].value === pathVar && tokens[pk + 1]?.value === "=") {
+                const okPrev =
+                  pk === owStart ||
+                  tokens[pk - 1]?.type === "IDENT" ||
+                  tokens[pk - 1]?.value === ";" ||
+                  tokens[pk - 1]?.value === "{";
+                if (!okPrev) continue;
+                pAssigns += 1;
+                if (pAssigns > 1) { pExprStart = -1; break; }
+                pExprStart = pk + 2;
+                let sk = pExprStart;
+                let sDepth = 0;
+                while (sk < cfgInitStmtStart) {
+                  if (tokens[sk].value === "(") sDepth += 1;
+                  else if (tokens[sk].value === ")" && sDepth > 0) sDepth -= 1;
+                  else if (tokens[sk].value === ";" && sDepth === 0) break;
+                  sk += 1;
+                }
+                pExprEnd = sk;
+              }
+            }
+            if (pAssigns === 1 && pExprStart !== -1 && pExprEnd > pExprStart) {
+              const collected = collectPathVarLiterals(pExprStart, pExprEnd);
+              if (collected.paths.size === 1) cfgPath = Array.from(collected.paths)[0];
+            }
+          } else {
+            const collected = collectPathVarLiterals(pa0, pa1);
+            if (collected.paths.size === 1) cfgPath = Array.from(collected.paths)[0];
+          }
+        }
+
+        // Detect `<routerVar>.<anyMethod>(..., srvVar, ...)` inside enclosing method without hardcoding method name
+        if (srvVar) {
+          const localVarTypes = new Map();
+          for (let dk = owStart; dk < owEnd; dk += 1) {
+            if (
+              tokens[dk].type === "IDENT" &&
+              tokens[dk + 1]?.type === "IDENT" &&
+              (tokens[dk + 2]?.value === "=" || tokens[dk + 2]?.value === ";") &&
+              !["return", "new", "throw", "if", "else", "for", "while", "var"].includes(tokens[dk].value)
+            ) {
+              localVarTypes.set(tokens[dk + 1].value, tokens[dk].value);
+            }
+            if (
+              dk >= pClose &&
+              tokens[dk].type === "IDENT" &&
+              tokens[dk + 1]?.value === "." &&
+              tokens[dk + 2]?.type === "IDENT" &&
+              tokens[dk + 3]?.value === "("
+            ) {
+              const rVar = tokens[dk].value;
+              const rType = localVarTypes.get(rVar);
+              const mAfter = skipBalancedParens(tokens, dk + 3);
+              const mArgs = splitTopLevelArgs(dk + 3, mAfter);
+              const passesSrv = mArgs.some(([as, ae]) => ae - as === 1 && tokens[as].value === srvVar);
+              if (rType && passesSrv) {
+                javaIntegrationRefs.routerMounts.push({
+                  appVar: ow.ownerClass || "HttpServer",
+                  routerVar: rType,
+                  routerClass: rType,
+                  prefix: "",
+                  line: tokens[dk].line,
+                });
               }
             }
           }
         }
+
+        if (cfgClass) {
+          javaIntegrationRefs.serverListens.push({
+            scheme: "http",
+            port: null,
+            host: null,
+            configClass: cfgClass,
+            loaderMethod,
+            hostGetter,
+            portGetter,
+            configPathLiteral: cfgPath,
+            hasPathArg,
+            line: tk.line,
+            appVar: ow.ownerClass || "HttpServer",
+            framework: "com.sun.net.httpserver",
+          });
+        }
       }
+      continue;
+    } else if (
+      tk.value === "createContext" &&
+      tokens[ti + 1]?.value === "(" &&
+      tokens[ti + 2]?.type === "STRING"
+    ) {
+      const routePath = tokens[ti + 2].value.trim();
+      if (routePath.startsWith("/") && javaIntegrationRefs.routes.length < 128) {
+        const pClose = skipBalancedParens(tokens, ti + 1);
+        const ow = findOwnerAtLine(tk.line);
+        const ctxArgs = splitTopLevelArgs(ti + 1, pClose);
+        if (routePath === "/" && ctxArgs.length === 2) {
+          for (const r of mountedRouterRoutes(ti, ow, ctxArgs[1])) {
+            if (javaIntegrationRefs.routes.length >= 128) break;
+            const [a, b] = r.handler;
+            const own = b - a === 3 && tokens[a].value === "this" && tokens[a + 1].value === "::" ? methodsFor(ow.ownerClass, tokens[b - 1].value) : [];
+            const target = own.length === 1 ? own[0] : ow;
+            const [s, e] = own.length === 1 ? methodBody(own[0]) : [a, b];
+            javaIntegrationRefs.routes.push({
+              method: r.method,
+              path: r.path,
+              line: r.line,
+              col: r.col,
+              ownerId: target.id,
+              ownerName: target.qualname,
+              sse: tokens.slice(s, e).some((t) => t.type === "STRING" && t.value === "text/event-stream"),
+              appVar: ow.ownerClass,
+              framework: "com.sun.net.httpserver",
+              serverVar: r.serverVar,
+            });
+          }
+        }
+        let handlerMethodName = null;
+        if (ctxArgs.length === 2) {
+          const [ha0, ha1] = ctxArgs[1];
+          if (
+            ha1 - ha0 === 3 &&
+            tokens[ha0]?.value === "this" &&
+            tokens[ha0 + 1]?.value === "::" &&
+            tokens[ha0 + 2]?.type === "IDENT"
+          ) {
+            handlerMethodName = tokens[ha0 + 2].value;
+          }
+        }
+        const HTTP_VERBS = new Set(["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]);
+        const unwrapParenRange = (lo, hi) => {
+          let a = lo;
+          let b = hi;
+          while (b - a >= 2 && tokens[a]?.value === "(" && skipBalancedParens(tokens, a) === b) {
+            a += 1;
+            b -= 1;
+          }
+          return [a, b];
+        };
+        const isLocalHelperCall = (idx) => {
+          const prev = tokens[idx - 1]?.value;
+          if (prev !== ".") return true;
+          return tokens[idx - 2]?.value === "this" && tokens[idx - 3]?.value !== ".";
+        };
+        const blockAlwaysExits = (lo, hi) => {
+          if (hi <= lo) return false;
+          let cur = lo;
+          let lastStmtStart = -1;
+          let pD = 0;
+          let bD = 0;
+          let kD = 0;
+          while (cur < hi) {
+            const v = tokens[cur].value;
+            if (pD === 0 && bD === 0 && kD === 0 && lastStmtStart === -1) lastStmtStart = cur;
+            if (v === "(") pD += 1;
+            else if (v === ")" && pD > 0) pD -= 1;
+            else if (v === "{") bD += 1;
+            else if (v === "}" && bD > 0) bD -= 1;
+            else if (v === "[") kD += 1;
+            else if (v === "]" && kD > 0) kD -= 1;
+            else if (pD === 0 && bD === 0 && kD === 0 && v === ";") {
+              if (lastStmtStart !== -1 && (tokens[lastStmtStart].value === "return" || tokens[lastStmtStart].value === "throw")) {
+                return true;
+              }
+              lastStmtStart = -1;
+            }
+            cur += 1;
+          }
+          return lastStmtStart !== -1 && (tokens[lastStmtStart].value === "return" || tokens[lastStmtStart].value === "throw");
+        };
+        const findStmtOrBlockEnd = (startIdx, limit) => {
+          if (startIdx >= limit) return [startIdx, startIdx, startIdx];
+          if (tokens[startIdx].value === "{") {
+            const after = skipBalancedBraces(tokens, startIdx);
+            return [startIdx + 1, Math.min(after - 1, limit), Math.min(after, limit)];
+          }
+          let cur = startIdx;
+          let pD = 0;
+          let bD = 0;
+          let kD = 0;
+          while (cur < limit) {
+            const v = tokens[cur].value;
+            if (v === "(") pD += 1;
+            else if (v === ")" && pD > 0) pD -= 1;
+            else if (v === "{") bD += 1;
+            else if (v === "}" && bD > 0) bD -= 1;
+            else if (v === "[") kD += 1;
+            else if (v === "]" && kD > 0) kD -= 1;
+            else if (v === ";" && pD === 0 && bD === 0 && kD === 0) return [startIdx, cur + 1, cur + 1];
+            cur += 1;
+          }
+          return [startIdx, limit, limit];
+        };
+
+        const analyzeHttpHandler = (mDef, exParams, methodParams, depth = 0, stack = new Set()) => {
+          if (!mDef || depth > 3 || stack.has(mDef.id)) return { state: "unknown", hasSse: false };
+          const [mStart, mEnd] = methodBody(mDef);
+          if (mEnd < mStart) return { state: "unknown", hasSse: false };
+          if (mEnd === mStart) {
+            if (mStart > 0 && tokens[mStart - 1]?.value === "{" && tokens[mEnd]?.value === "}") {
+              return { state: "unrestricted", hasSse: false };
+            }
+            return { state: "unknown", hasSse: false };
+          }
+          const nextStack = new Set(stack);
+          nextStack.add(mDef.id);
+
+          let hasSse = false;
+          const writeCount = new Map();
+          const bumpWrite = (name) => writeCount.set(name, (writeCount.get(name) || 0) + 1);
+          const declTypes = new Map();
+          const localDecls = [];
+          const trackedParamSet = new Set([...exParams, ...methodParams]);
+          const nonTypeKeywords = new Set(["return", "throw", "if", "else", "for", "while", "switch", "case", "new", "try", "catch", "finally", "do", "break", "continue", "instanceof"]);
+
+          for (let mk = mStart; mk < mEnd; mk += 1) {
+            const t = tokens[mk];
+            if (t.type === "STRING" && t.value === "text/event-stream") hasSse = true;
+            if (t.type !== "IDENT" || tokens[mk - 1]?.value === ".") continue;
+            if (["++", "--"].includes(tokens[mk - 1]?.value) || isWrite(mk + 1)) {
+              bumpWrite(t.value);
+            }
+            if (
+              tokens[mk + 1]?.value === "=" &&
+              mk > mStart &&
+              tokens[mk - 1]?.type === "IDENT" &&
+              !nonTypeKeywords.has(tokens[mk - 1].value) &&
+              (mk - 1 === mStart || [";", "{", "}", "final", ")"].includes(tokens[mk - 2]?.value) || tokens[mk - 2]?.value === ">")
+            ) {
+              const typeName = tokens[mk - 1].value;
+              let rhsEnd = mk + 2;
+              let pD = 0;
+              let bD = 0;
+              let kD = 0;
+              while (rhsEnd < mEnd) {
+                const v = tokens[rhsEnd].value;
+                if (v === "(") pD += 1;
+                else if (v === ")" && pD > 0) pD -= 1;
+                else if (v === "{") bD += 1;
+                else if (v === "}" && bD > 0) bD -= 1;
+                else if (v === "[") kD += 1;
+                else if (v === "]" && kD > 0) kD -= 1;
+                else if (v === ";" && pD === 0 && bD === 0 && kD === 0) break;
+                rhsEnd += 1;
+              }
+              declTypes.set(t.value, typeName);
+              localDecls.push({ name: t.value, typeName, rhsStart: mk + 2, rhsEnd });
+              if (trackedParamSet.has(t.value)) bumpWrite(t.value);
+            }
+          }
+
+          let sawUnknown = false;
+          for (const p of trackedParamSet) {
+            if ((writeCount.get(p) || 0) > 0) sawUnknown = true;
+          }
+          const exAliases = new Set(exParams.filter((p) => !(writeCount.get(p) || 0)));
+          const methAliases = new Set(methodParams.filter((p) => !(writeCount.get(p) || 0)));
+          const handledIdx = new Set();
+          const markHandled = (lo, hi) => {
+            for (let z = lo; z < hi; z += 1) handledIdx.add(z);
+          };
+
+          const isGetReqMethodCall = (lo, hi) => {
+            const [a, b] = unwrapParenRange(lo, hi);
+            const len = b - a;
+            if (tokens[a - 1]?.value === ".") return false;
+            if (len === 5) {
+              return exAliases.has(tokens[a]?.value) &&
+                tokens[a + 1]?.value === "." &&
+                tokens[a + 2]?.value === "getRequestMethod" &&
+                tokens[a + 3]?.value === "(" &&
+                tokens[a + 4]?.value === ")";
+            }
+            if (len === 9) {
+              return exAliases.has(tokens[a]?.value) &&
+                tokens[a + 1]?.value === "." &&
+                tokens[a + 2]?.value === "getRequestMethod" &&
+                tokens[a + 3]?.value === "(" &&
+                tokens[a + 4]?.value === ")" &&
+                tokens[a + 5]?.value === "." &&
+                ["toUpperCase", "toLowerCase"].includes(tokens[a + 6]?.value) &&
+                tokens[a + 7]?.value === "(" &&
+                tokens[a + 8]?.value === ")";
+            }
+            return false;
+          };
+          const isReqMethodExpr = (lo, hi) => {
+            const [a, b] = unwrapParenRange(lo, hi);
+            if (b - a === 1 && tokens[a]?.type === "IDENT" && tokens[a - 1]?.value !== "." && methAliases.has(tokens[a].value)) {
+              return true;
+            }
+            if (
+              b - a === 5 &&
+              tokens[a]?.type === "IDENT" &&
+              tokens[a - 1]?.value !== "." &&
+              methAliases.has(tokens[a].value) &&
+              tokens[a + 1]?.value === "." &&
+              ["toUpperCase", "toLowerCase"].includes(tokens[a + 2]?.value) &&
+              tokens[a + 3]?.value === "(" &&
+              tokens[a + 4]?.value === ")"
+            ) {
+              return true;
+            }
+            return isGetReqMethodCall(a, b);
+          };
+
+          const exTypeOk = (t) => t === "HttpExchange" || t === "Object" || t === "var";
+          const methTypeOk = (t) => t === "String" || t === "CharSequence" || t === "Object" || t === "var";
+          for (let pass = 0; pass < 4; pass += 1) {
+            let changed = false;
+            for (const ld of localDecls) {
+              if ((writeCount.get(ld.name) || 0) !== 1) continue;
+              const [ra, rb] = unwrapParenRange(ld.rhsStart, ld.rhsEnd);
+              if (!exAliases.has(ld.name) && exTypeOk(ld.typeName) && rb - ra === 1 && exAliases.has(tokens[ra]?.value) && tokens[ra - 1]?.value !== ".") {
+                exAliases.add(ld.name);
+                markHandled(ld.rhsStart, ld.rhsEnd);
+                changed = true;
+              } else if (!methAliases.has(ld.name) && methTypeOk(ld.typeName) && isReqMethodExpr(ra, rb)) {
+                methAliases.add(ld.name);
+                markHandled(ld.rhsStart, ld.rhsEnd);
+                changed = true;
+              }
+            }
+            if (!changed) break;
+          }
+
+          const parseMethodCompare = (lo, hi) => {
+            const [a, b] = unwrapParenRange(lo, hi);
+            if (b - a < 5) return null;
+            if (
+              tokens[a]?.type === "STRING" &&
+              HTTP_VERBS.has(tokens[a].value.toUpperCase()) &&
+              tokens[a + 1]?.value === "." &&
+              ["equals", "equalsIgnoreCase"].includes(tokens[a + 2]?.value) &&
+              tokens[a + 3]?.value === "(" &&
+              skipBalancedParens(tokens, a + 3) === b &&
+              isReqMethodExpr(a + 4, b - 1)
+            ) {
+              return tokens[a].value.toUpperCase();
+            }
+            let pD = 0;
+            for (let z = a; z < b - 4; z += 1) {
+              if (tokens[z].value === "(") pD += 1;
+              else if (tokens[z].value === ")" && pD > 0) pD -= 1;
+              else if (
+                pD === 0 &&
+                tokens[z].value === "." &&
+                ["equals", "equalsIgnoreCase"].includes(tokens[z + 1]?.value) &&
+                tokens[z + 2]?.value === "(" &&
+                skipBalancedParens(tokens, z + 2) === b &&
+                b - 1 - (z + 3) === 1 &&
+                tokens[z + 3]?.type === "STRING" &&
+                HTTP_VERBS.has(tokens[z + 3].value.toUpperCase()) &&
+                isReqMethodExpr(a, z)
+              ) {
+                return tokens[z + 3].value.toUpperCase();
+              }
+            }
+            return null;
+          };
+
+          const parseNegatedAllowGuard = (lo, hi) => {
+            const [a, b] = unwrapParenRange(lo, hi);
+            const parts = [];
+            let pStart = a;
+            let pD = 0;
+            for (let z = a; z < b; z += 1) {
+              if (tokens[z].value === "(") pD += 1;
+              else if (tokens[z].value === ")" && pD > 0) pD -= 1;
+              else if (tokens[z].value === "&&" && pD === 0) {
+                parts.push([pStart, z]);
+                pStart = z + 1;
+              }
+            }
+            parts.push([pStart, b]);
+            const methods = [];
+            for (const [ps, pe] of parts) {
+              const [ca, cb] = unwrapParenRange(ps, pe);
+              if (tokens[ca]?.value !== "!") return null;
+              const mv = parseMethodCompare(ca + 1, cb);
+              if (!mv) return null;
+              if (!methods.includes(mv)) methods.push(mv);
+            }
+            return methods.length > 0 ? methods : null;
+          };
+
+          const rangeMentionsMethod = (lo, hi) => {
+            for (let z = lo; z < hi; z += 1) {
+              if (tokens[z].value === "getRequestMethod" && tokens[z - 1]?.value === "." && tokens[z + 1]?.value === "(") {
+                if (exAliases.has(tokens[z - 2]?.value) || exParams.includes(tokens[z - 2]?.value)) return true;
+              }
+              if (tokens[z].type === "IDENT" && tokens[z - 1]?.value !== "." && methAliases.has(tokens[z].value)) return true;
+            }
+            return false;
+          };
+
+          let allowedMethods = null;
+          const mergeAllowed = (list) => {
+            if (!list || list.length === 0) return;
+            if (allowedMethods === null) {
+              allowedMethods = [...list];
+            } else {
+              allowedMethods = allowedMethods.filter((m) => list.includes(m));
+              if (allowedMethods.length === 0) sawUnknown = true;
+            }
+          };
+
+          const braceStack = [];
+          let pendingCond = false;
+          let condDepth = 0;
+
+          for (let mk = mStart; mk < mEnd; mk += 1) {
+            const t = tokens[mk];
+            if (t.value === "{") {
+              braceStack.push(pendingCond);
+              if (pendingCond) condDepth += 1;
+              pendingCond = false;
+              continue;
+            }
+            if (t.value === "}") {
+              if (braceStack.length > 0) {
+                const wasCond = braceStack.pop();
+                if (wasCond) condDepth -= 1;
+              }
+              pendingCond = false;
+              continue;
+            }
+            if (["try", "finally"].includes(t.value)) {
+              pendingCond = false;
+              continue;
+            }
+            if (["else", "switch", "for", "while", "do", "catch"].includes(t.value)) {
+              pendingCond = true;
+              continue;
+            }
+            if (t.value === "if" && tokens[mk + 1]?.value === "(") {
+              const condAfter = skipBalancedParens(tokens, mk + 1);
+              const condStart = mk + 2;
+              const condEnd = condAfter - 1;
+              const negated = parseNegatedAllowGuard(condStart, condEnd);
+              if (negated) {
+                const [thenLo, thenHi] = findStmtOrBlockEnd(condAfter, mEnd);
+                if (condDepth === 0 && blockAlwaysExits(thenLo, thenHi)) {
+                  mergeAllowed(negated);
+                  markHandled(condStart, condEnd);
+                } else {
+                  sawUnknown = true;
+                }
+              } else if (rangeMentionsMethod(condStart, condEnd)) {
+                sawUnknown = true;
+              }
+              pendingCond = true;
+              mk = condAfter - 1;
+              continue;
+            }
+
+            if (
+              !handledIdx.has(mk) &&
+              t.value === "getRequestMethod" &&
+              tokens[mk - 1]?.value === "." &&
+              tokens[mk + 1]?.value === "(" &&
+              (exAliases.has(tokens[mk - 2]?.value) || exParams.includes(tokens[mk - 2]?.value))
+            ) {
+              sawUnknown = true;
+              continue;
+            }
+            if (
+              !handledIdx.has(mk) &&
+              t.type === "IDENT" &&
+              tokens[mk + 1]?.value === "(" &&
+              !nonTypeKeywords.has(t.value) &&
+              tokens[mk - 1]?.value !== "new"
+            ) {
+              const callOpen = mk + 1;
+              const callAfter = skipBalancedParens(tokens, callOpen);
+              const args = splitTopLevelArgs(callOpen, callAfter);
+              const childExParams = [];
+              const childMethodParams = [];
+              let carriesTracked = false;
+              const argPairs = [];
+              for (let ai = 0; ai < args.length; ai += 1) {
+                const [as, ae] = unwrapParenRange(args[ai][0], args[ai][1]);
+                if (ae - as === 1 && tokens[as]?.type === "IDENT" && tokens[as - 1]?.value !== "." && exAliases.has(tokens[as].value)) {
+                  argPairs.push({ idx: ai, kind: "ex", as, ae });
+                  carriesTracked = true;
+                } else if (isReqMethodExpr(as, ae)) {
+                  argPairs.push({ idx: ai, kind: "method", as, ae });
+                  carriesTracked = true;
+                }
+              }
+              if (carriesTracked) {
+                if (!isLocalHelperCall(mk)) {
+                  sawUnknown = true;
+                } else {
+                  const calleeCands = methodsFor(mDef.ownerClass, t.value);
+                  if (calleeCands.length !== 1 || (calleeCands[0].params || []).length !== args.length) {
+                    sawUnknown = true;
+                  } else {
+                    const calleeDef = calleeCands[0];
+                    for (const ap of argPairs) {
+                      const paramName = calleeDef.params[ap.idx]?.name;
+                      if (!paramName) { sawUnknown = true; continue; }
+                      if (ap.kind === "ex") childExParams.push(paramName);
+                      else childMethodParams.push(paramName);
+                      markHandled(ap.as, ap.ae);
+                    }
+                    const childRes = analyzeHttpHandler(calleeDef, childExParams, childMethodParams, depth + 1, nextStack);
+                    if (childRes.hasSse) hasSse = true;
+                    if (childRes.state === "unknown") {
+                      sawUnknown = true;
+                    } else if (childRes.state === "restricted") {
+                      if (condDepth === 0) mergeAllowed(childRes.methods);
+                      else sawUnknown = true;
+                    }
+                  }
+                }
+              }
+              continue;
+            }
+
+            if (
+              !handledIdx.has(mk) &&
+              t.type === "IDENT" &&
+              tokens[mk - 1]?.value !== "." &&
+              methAliases.has(t.value) &&
+              !localDecls.some((ld) => ld.name === t.value && tokens[mk + 1]?.value === "=")
+            ) {
+              // Ignore the single declaration token itself (`String m = ...;`)
+              const isDeclToken = mk > mStart && tokens[mk - 1]?.type === "IDENT" && tokens[mk + 1]?.value === "=";
+              if (!isDeclToken) sawUnknown = true;
+            }
+          }
+
+          if (sawUnknown) return { state: "unknown", hasSse };
+          if (allowedMethods && allowedMethods.length > 0) return { state: "restricted", methods: allowedMethods, hasSse };
+          return { state: "unrestricted", hasSse };
+        };
+
+        const handlerCands = handlerMethodName && ow ? methodsFor(ow.ownerClass, handlerMethodName) : [];
+        const targetHandler = handlerCands.length === 1 && (handlerCands[0].params || []).length === 1 ? handlerCands[0] : null;
+        const analysis = targetHandler
+          ? analyzeHttpHandler(targetHandler, [targetHandler.params[0].name], [], 0, new Set())
+          : { state: "unknown", hasSse: false };
+        const hasSse = Boolean(analysis.hasSse);
+        const effMethods =
+          analysis.state === "restricted"
+            ? analysis.methods
+            : analysis.state === "unrestricted"
+              ? ["ANY"]
+              : [];
+        for (const hm of effMethods) {
+          javaIntegrationRefs.routes.push({
+            method: hm,
+            path: routePath,
+            line: tk.line,
+            col: tk.column,
+            ownerId: targetHandler ? targetHandler.id : ow ? ow.id : `java:${relPath}`,
+            ownerName: targetHandler ? targetHandler.qualname : ow ? ow.qualname : relPath,
+            sse: hasSse,
+            appVar: ow ? ow.ownerClass : "",
+            framework: "com.sun.net.httpserver",
+            serverVar: tokens[ti - 1]?.value === "." ? tokens[ti - 2]?.value : null,
+            ...(hm === "ANY" ? { methodUnrestricted: true } : {}),
+          });
+        }
+      }
+
     } else if (tk.value === "new" && tokens[ti + 1]?.value === "ProcessBuilder" && tokens[ti + 2]?.value === "(") {
       const pClose = skipBalancedParens(tokens, ti + 2);
       const strArgs = [];
@@ -1996,6 +2961,219 @@ function parseJavaFile(relPath, source, options = {}) {
           ownerName: ow ? ow.qualname : relPath,
           sse: false,
           framework: "java.net.http",
+        });
+      }
+    }
+  }
+
+  // Single bounded pass per class to extract structural Java config bindings (no hardcoded helper/var names)
+  const methodsByClass = new Map();
+  for (const m of javaMethodsByLine) {
+    if (!m.ownerClass) continue;
+    if (!methodsByClass.has(m.ownerClass)) methodsByClass.set(m.ownerClass, []);
+    methodsByClass.get(m.ownerClass).push(m);
+  }
+  for (const [ownerClass, members] of methodsByClass.entries()) {
+    if (javaIntegrationRefs.configBindings.length >= 16) break;
+    const clsShort = ownerClass.split(".").pop();
+    const ctors = members.filter((m) => m.isConstructor && Array.isArray(m.params) && m.params.length >= 2);
+    if (ctors.length !== 1) continue;
+    const ctor = ctors[0];
+    const ctorArity = ctor.params.length;
+    const paramSlotByName = new Map(ctor.params.map((p, idx) => [p.name, idx]));
+    const fieldSlot = new Map();
+    const [ctorS, ctorE] = getDefTokRange(ctor);
+    for (let k = ctorS; k < ctorE; k += 1) {
+      if (
+        tokens[k].value === "this" &&
+        tokens[k + 1]?.value === "." &&
+        tokens[k + 2]?.type === "IDENT" &&
+        tokens[k + 3]?.value === "=" &&
+        tokens[k + 4]?.type === "IDENT" &&
+        (tokens[k + 5]?.value === ";" || !tokens[k + 5])
+      ) {
+        const slot = paramSlotByName.get(tokens[k + 4].value);
+        if (Number.isInteger(slot)) fieldSlot.set(tokens[k + 2].value, slot);
+      } else if (
+        tokens[k].type === "IDENT" &&
+        tokens[k + 1]?.value === "=" &&
+        tokens[k + 2]?.type === "IDENT" &&
+        tokens[k + 3]?.value === ";"
+      ) {
+        const slot = paramSlotByName.get(tokens[k + 2].value);
+        if (Number.isInteger(slot)) fieldSlot.set(tokens[k].value, slot);
+      }
+    }
+    const getters = {};
+    for (const m of members) {
+      if (m.isConstructor || m.isStatic || (m.params || []).length !== 0) continue;
+      const [mS, mE] = getDefTokRange(m);
+      const bOpen = tokens.slice(mS, mE).findIndex((x) => x.value === "{");
+      if (bOpen === -1) continue;
+      const bi = mS + bOpen + 1;
+      if (tokens[bi]?.value === "return") {
+        let fName = null;
+        if (tokens[bi + 1]?.value === "this" && tokens[bi + 2]?.value === "." && tokens[bi + 3]?.type === "IDENT" && tokens[bi + 4]?.value === ";" && tokens[bi + 5]?.value === "}") {
+          fName = tokens[bi + 3].value;
+        } else if (tokens[bi + 1]?.type === "IDENT" && tokens[bi + 2]?.value === ";" && tokens[bi + 3]?.value === "}") {
+          fName = tokens[bi + 1].value;
+        }
+        if (fName && fieldSlot.has(fName)) getters[m.name] = fieldSlot.get(fName);
+      }
+    }
+    if (Object.keys(getters).length < 2) continue;
+
+    // Collect static zero-arg helper factories returning literal `new C(...)`
+    const zeroArgDefaults = new Map();
+    for (const m of members) {
+      if (m.isConstructor || !m.isStatic || (m.params || []).length !== 0) continue;
+      const [mS, mE] = getDefTokRange(m);
+      const retArgsList = [];
+      for (let k = mS; k < mE; k += 1) {
+        if (tokens[k].value === "return" && tokens[k + 1]?.value === "new" && tokens[k + 2]?.value === clsShort && tokens[k + 3]?.value === "(") {
+          const cAfter = skipBalancedParens(tokens, k + 3);
+          const args = splitTopLevelArgs(k + 3, cAfter);
+          if (args.length === ctorArity) retArgsList.push(args);
+        }
+      }
+      if (retArgsList.length === 1) {
+        const lits = {};
+        retArgsList[0].forEach(([a0, a1], idx) => {
+          if (a1 - a0 === 1 && tokens[a0].type === "STRING") lits[idx] = tokens[a0].value;
+          else if (a1 - a0 === 1 && tokens[a0].type === "NUMBER") {
+            const nv = Number(tokens[a0].value);
+            if (Number.isFinite(nv)) lits[idx] = nv;
+          }
+        });
+        zeroArgDefaults.set(m.name, lits);
+      }
+    }
+
+    // Collect static loader methods returning `new C(...)` fed by map `.get(...)` section lookup
+    for (const m of members) {
+      if (m.isConstructor || !m.isStatic || (m.params || []).length === 0) continue;
+      const [mS, mE] = getDefTokRange(m);
+      const sectionByVar = new Map();
+      let defaultHelperUsed = null;
+      let defaultHelperAmbiguous = false;
+      const mapCtorCalls = [];
+
+      for (let k = mS; k < mE; k += 1) {
+        // Track zero-arg default factory calls inside loader
+        if (
+          tokens[k].type === "IDENT" &&
+          tokens[k + 1]?.value === "(" &&
+          tokens[k + 2]?.value === ")" &&
+          zeroArgDefaults.has(tokens[k].value)
+        ) {
+          if (!defaultHelperUsed) defaultHelperUsed = tokens[k].value;
+          else if (defaultHelperUsed !== tokens[k].value) defaultHelperAmbiguous = true;
+        }
+        // Track `varName = (<optional cast>) srcMap.get("key")`
+        if (
+          tokens[k].type === "IDENT" &&
+          tokens[k + 1]?.value === "="
+        ) {
+          const lhs = tokens[k].value;
+          let gIdx = k + 2;
+          if (tokens[gIdx]?.value === "(") gIdx = skipBalancedParens(tokens, gIdx);
+          if (
+            tokens[gIdx]?.type === "IDENT" &&
+            tokens[gIdx + 1]?.value === "." &&
+            tokens[gIdx + 2]?.value === "get" &&
+            tokens[gIdx + 3]?.value === "(" &&
+            tokens[gIdx + 4]?.type === "STRING" &&
+            tokens[gIdx + 5]?.value === ")"
+          ) {
+            const srcMap = tokens[gIdx].value;
+            const keyStr = tokens[gIdx + 4].value;
+            if (!sectionByVar.has(srcMap)) {
+              const prev = sectionByVar.get(lhs);
+              if (!prev) sectionByVar.set(lhs, { rootVar: srcMap, key: keyStr });
+              else if (prev !== "ambiguous" && (prev.rootVar !== srcMap || prev.key !== keyStr)) sectionByVar.set(lhs, "ambiguous");
+            }
+          } else if (tokens[gIdx]?.type === "IDENT" && (tokens[gIdx + 1]?.value === ";" || tokens[gIdx + 1]?.value === ")")) {
+            const aliased = sectionByVar.get(tokens[gIdx].value);
+            if (aliased) sectionByVar.set(lhs, aliased);
+          }
+        }
+        // Java pattern-matching `srcVar instanceof Map<?, ?> aliasVar`
+        if (tokens[k].value === "instanceof" && tokens[k - 1]?.type === "IDENT") {
+          const srcName = tokens[k - 1].value;
+          const srcSec = sectionByVar.get(srcName);
+          if (srcSec) {
+            let jk = k + 1;
+            while (jk < mE && tokens[jk].value !== ")" && tokens[jk].value !== ";" && tokens[jk].value !== "{") jk += 1;
+            if (tokens[jk - 1]?.type === "IDENT") sectionByVar.set(tokens[jk - 1].value, srcSec);
+          }
+        }
+        // Collect `return new C(...)`
+        if (tokens[k].value === "new" && tokens[k + 1]?.value === clsShort && tokens[k + 2]?.value === "(") {
+          const cAfter = skipBalancedParens(tokens, k + 2);
+          const args = splitTopLevelArgs(k + 2, cAfter);
+          if (args.length === ctorArity) {
+            let usesMapGet = false;
+            for (let ak = k + 3; ak < cAfter; ak += 1) {
+              if (tokens[ak].value === "." && tokens[ak + 1]?.value === "get" && tokens[ak + 2]?.value === "(" && tokens[ak + 3]?.type === "STRING") {
+                usesMapGet = true;
+                break;
+              }
+            }
+            if (usesMapGet) mapCtorCalls.push(args);
+          }
+        }
+      }
+      if (mapCtorCalls.length !== 1) continue;
+
+      const ctorArgs = mapCtorCalls[0];
+      const slots = {};
+      const sectionsUsed = new Set();
+      let sectionLookupAmbiguous = false;
+      const fallbackLits = !defaultHelperAmbiguous && defaultHelperUsed ? zeroArgDefaults.get(defaultHelperUsed) : null;
+
+      ctorArgs.forEach(([a0, a1], idx) => {
+        let jsonKey = null;
+        let fallback = fallbackLits && fallbackLits[idx] !== undefined ? fallbackLits[idx] : null;
+        for (let ak = a0; ak < a1; ak += 1) {
+          if (
+            tokens[ak].type === "IDENT" &&
+            tokens[ak + 1]?.value === "." &&
+            tokens[ak + 2]?.value === "get" &&
+            tokens[ak + 3]?.value === "(" &&
+            tokens[ak + 4]?.type === "STRING"
+          ) {
+            const mapVar = tokens[ak].value;
+            const secInfo = sectionByVar.get(mapVar);
+            if (!secInfo || secInfo === "ambiguous") {
+              sectionLookupAmbiguous = true;
+            } else {
+              sectionsUsed.add(secInfo.key);
+              jsonKey = tokens[ak + 4].value;
+              const gAfter = skipBalancedParens(tokens, ak + 3);
+              for (let fk = gAfter; fk < a1; fk += 1) {
+                if (tokens[fk].type === "STRING") { fallback = tokens[fk].value; break; }
+                if (tokens[fk].type === "NUMBER") {
+                  const nv = Number(tokens[fk].value);
+                  if (Number.isInteger(nv)) { fallback = nv; break; }
+                }
+              }
+            }
+            break;
+          }
+        }
+        if (jsonKey || fallback !== null) {
+          slots[idx] = { key: jsonKey || null, fallback };
+        }
+      });
+
+      if (!sectionLookupAmbiguous && sectionsUsed.size === 1) {
+        javaIntegrationRefs.configBindings.push({
+          configClass: clsShort,
+          loaderMethod: m.name,
+          section: Array.from(sectionsUsed)[0],
+          getters,
+          slots,
+          line: m.line,
         });
       }
     }

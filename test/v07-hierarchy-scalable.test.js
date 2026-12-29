@@ -313,6 +313,9 @@ function createDomHarness(html) {
         fn({ key, preventDefault() {} });
       }
     },
+    dispatchWindow: (type, ev = {}) => {
+      for (const fn of winListeners.get(type) || []) fn(ev);
+    },
   };
   windowObj.window = windowObj;
 
@@ -606,6 +609,77 @@ test("analyzer resolves diamond, re-export aliases, local functions, same names,
   }
 });
 
+test("a fresh map opens Detailed with Flow on, labeled menus, language dots and a one-shot file transition", () => {
+  const files = ["app.py", "lib.py"].map((id) => ({
+    id, path: id, name: id, language: "python", metrics: {}, callables: [],
+    internal: { inputs: [], outputs: [], components: [], edges: [] },
+  }));
+  const graph = {
+    workspaceRoot: "project", files, languages: ["python"],
+    workspaceEdges: [{ id: "e0", source: "app.py", target: "lib.py", kind: "call", status: "resolved", label: "call", lines: [1] }],
+  };
+  const boot = (extra) => {
+    const harness = bootWebviewHarness();
+    harness.window.dispatchMessage({ type: "graphData", graph, navigation: new NavigationState(graph).getSnapshot(), ...extra });
+    return harness;
+  };
+  const harness = boot({ experienceLevel: "expert" });
+  const byId = (id) => harness.document.getElementById(id);
+  const pill = (id) => byId(id).querySelector('[data-role="value"]').textContent;
+  const viewport = byId("board-viewport").classList;
+
+  assert.deepEqual([pill("btn-wire-mode"), pill("btn-flow"), pill("btn-minimap")], ["Detailed", "On", "Off"]);
+  assert.ok(viewport.contains("wire-mode-detailed") && !viewport.contains("flow-disabled"));
+  byId("btn-flow").click();
+  assert.equal(pill("btn-flow"), "Off");
+  assert.ok(viewport.contains("flow-disabled"));
+
+  // One menu at a time. Escape closes it and returns focus to its button.
+  assert.equal(byId("level-current").textContent, "Expert");
+  byId("btn-level").click();
+  assert.equal(byId("btn-level").getAttribute("aria-expanded"), "true");
+  byId("btn-view").click();
+  assert.ok(byId("level-popover").classList.contains("hidden"));
+  assert.equal(byId("view-popover").classList.contains("hidden"), false);
+  harness.window.dispatchKeydown("Escape");
+  assert.ok(byId("view-popover").classList.contains("hidden"));
+  assert.equal(harness.document.activeElement, byId("btn-view"));
+
+  const card = () => harness.document.querySelectorAll(".chip-group").find((c) => c.getAttribute("data-node-id") === "app.py");
+  assert.equal(card().querySelector(".chip-lang-dot").getAttribute("aria-label"), "Language: Python");
+  assert.match(card().querySelector(".chip-meta").textContent, /0 in.*1 out/);
+
+  // Reduced motion opens the file directly. Otherwise the slide class is added once and removed.
+  const added = [];
+  const layer = byId("zoom-layer").classList;
+  const add = layer.add.bind(layer);
+  layer.add = (...names) => { added.push(...names); add(...names); };
+  harness.window.matchMedia = () => ({ matches: true });
+  card().dispatchEvent({ type: "dblclick" });
+  assert.equal(harness.postedMessages.at(-1).type, "openFile");
+  assert.deepEqual(added, []);
+  harness.window.matchMedia = () => ({ matches: false });
+  card().dispatchEvent({ type: "dblclick" });
+  assert.deepEqual(added, ["entering-file"]);
+  assert.equal(layer.contains("entering-file"), false);
+
+  const saved = boot({ wireMode: "simple" });
+  assert.equal(saved.document.getElementById("btn-wire-mode").querySelector('[data-role="value"]').textContent, "Simple");
+  assert.ok(saved.document.getElementById("board-viewport").classList.contains("wire-mode-simple"));
+});
+
+test("stylesheet wire colors match the arrowheads and every wire kind keeps its own shade", () => {
+  const css = fs.readFileSync(path.join(EXTENSION_ROOT, "media", "circuit.css"), "utf8");
+  const { wireColors } = require("../media/circuitRelations");
+  for (const [name, hex] of Object.entries(wireColors)) {
+    const cssName = name === "error" ? "broken" : name;
+    assert.ok(css.includes(`--wire-${cssName}: ${hex};`), `--wire-${cssName} must be ${hex}`);
+  }
+  assert.equal(new Set(Object.values(wireColors)).size, Object.keys(wireColors).length);
+  assert.doesNotMatch(css, /drop-shadow|backdrop-filter/);
+  for (const [, name] of css.matchAll(/var\((--[a-z-]+)\)/g)) assert.ok(css.includes(`${name}:`), `${name} is defined`);
+});
+
 test("webview exercises Simple vs Detailed source colors, problem override, tab zoom/selection preservation, lazy Hierarchy, cycle guard, keyboard, search, back nav, and isolated diagnostics", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cl-v07-ui-"));
   try {
@@ -656,7 +730,7 @@ test("webview exercises Simple vs Detailed source colors, problem override, tab 
     assert.ok(appOutWires.length >= 2);
     const appSrcColor = harness.document.querySelectorAll(".chip-group")
       .find(c => c.getAttribute("data-node-id") === "app_a.py").getAttribute("data-source-color");
-    assert.ok(appSrcColor && appSrcColor !== "#ef4444" && appSrcColor !== "#f59e0b");
+    assert.ok(appSrcColor && appSrcColor !== "#ea7676" && appSrcColor !== "#e0ae52");
     for (const w of appOutWires) {
       assert.equal(w.getAttribute("data-source-color"), appSrcColor);
       assert.ok((w.querySelector(".wire-path").getAttribute("marker-end") || "").startsWith("url(#arrow-src-"));
@@ -665,16 +739,18 @@ test("webview exercises Simple vs Detailed source colors, problem override, tab 
     assert.ok(appChip.querySelector(".chip-source-dot"));
     assert.equal(appChip.querySelector(".chip-source-dot").getAttribute("fill"), appSrcColor);
 
-    // Hover highlights reachable neighbors cleanly
-    appChip.dispatchEvent({ type: "mouseenter" });
+    // A click highlights reachable neighbors, and moving over another chip keeps them
+    appChip.click();
     const leafChip = harness.document.querySelectorAll(".chip-group").find((c) => c.getAttribute("data-node-id") === "shared/diamond_leaf.py");
     const unusedChip = harness.document.querySelectorAll(".chip-group").find((c) => c.getAttribute("data-node-id") === "lib_unused/helpers.py");
     assert.equal(leafChip.classList.contains("reachable-node"), true);
     assert.equal(unusedChip.classList.contains("dimmed"), true);
-    appChip.dispatchEvent({ type: "mouseleave" });
+    unusedChip.dispatchEvent({ type: "mouseenter" });
+    unusedChip.dispatchEvent({ type: "mouseleave" });
+    assert.equal(leafChip.classList.contains("reachable-node"), true);
+    assert.equal(unusedChip.classList.contains("dimmed"), true);
 
-    // Select a chip & zoom before tab switch
-    appChip.click();
+    // Zoom before tab switch
     harness.document.getElementById("btn-zoom-in").click();
     const zoomBefore = harness.document.getElementById("zoom-readout").textContent;
     assert.ok(appChip.classList.contains("selected"));
@@ -848,7 +924,10 @@ test("webview exercises Simple vs Detailed source colors, problem override, tab 
     // Verify in Circuit Map that red/amber problem overrides source color on app_a.py chip
     tabMap.click();
     const appChipProblem = harness.document.querySelectorAll(".chip-group").find((c) => c.getAttribute("data-node-id") === "app_a.py");
-    assert.equal(appChipProblem.getAttribute("data-source-color"), "#ef4444");
+    assert.equal(appChipProblem.getAttribute("data-source-color"), "#ea7676");
+    assert.match(appChipProblem.querySelector(".chip-warning").textContent, /^✕ 1 error/, "Problems show an icon and a count");
+    assert.ok(appChipProblem.querySelector(".chip-body").classList.contains("has-error-diag"));
+    assert.ok(appChipProblem.querySelector(".chip-select-ring"), "Selection has its own outline beside the error border");
 
     // DAP debugger exception on shared/diamond_leaf.py:emit_leaf
     const tracker = manager.createTrackerForSession({ id: "dbg-v07", type: "debugpy" });
@@ -1083,6 +1162,475 @@ test("scalable mode forced on small fixture: streaming summary, incremental reus
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("a wide call list wraps, reveals every call site with Show more, and toggles between overview and readable", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cl-wide-ui-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const names = Array.from({ length: 45 }, (_, i) => `step_${i}`);
+  const calls = [...names, names[0], names[1]];
+  fs.writeFileSync(path.join(dir, "app.py"), [
+    ...names.map((n) => `def ${n}(): pass`),
+    "def main():", ...calls.map((n) => `    ${n}()`),
+    'if __name__ == "__main__":', "    main()",
+  ].join("\n"));
+  const graph = await analyzeWorkspace(dir, { extensionRoot: EXTENSION_ROOT });
+  const boot = () => {
+    const harness = bootWebviewHarness();
+    harness.window.dispatchMessage({ type: "graphData", graph, navigation: new NavigationState(graph).getSnapshot(), experienceLevel: "developer" });
+    harness.document.getElementById("tab-hierarchy").click();
+    return harness;
+  };
+  const harness = boot();
+  const byId = (id) => harness.document.getElementById(id);
+  const tree = byId("hierarchy-tree");
+  const items = () => tree.querySelectorAll('[role="treeitem"]');
+  const card = (defId) => items().find((el) => el.getAttribute("data-def-id") === defId);
+  const more = () => tree.querySelector(".hier-more-card");
+  const at = (el) => el.getAttribute("transform").match(/-?[\d.]+/g).map(Number);
+
+  if (!card("fn:app.py:main")) card("entry:app.py:__main__").querySelector(".hier-toggle").click();
+  const mainKey = card("fn:app.py:main").getAttribute("data-path-key");
+  card("fn:app.py:main").querySelector(".hier-toggle").click();
+  const sites = () => items().filter((el) => {
+    const key = el.getAttribute("data-path-key");
+    return key.startsWith(`${mainKey}/s`) && /^\d+$/.test(key.slice(mainKey.length + 2));
+  });
+
+  const shown = sites().length;
+  assert.equal(new Set([...sites(), more()].map((el) => at(el)[1])).size, 2, "A wide group starts at two rows");
+  assert.match(more().getAttribute("aria-label"), new RegExp(`^Show \\d+ more \\(${calls.length - shown} left\\)$`));
+  assert.equal(more().getAttribute("tabindex"), "0");
+
+  more().click();
+  assert.ok(sites().length > shown);
+  assert.equal(harness.document.activeElement.getAttribute("data-path-key"), `${mainKey}/s${shown}`, "Focus moves to the first new card");
+  for (let i = 0; i < calls.length && more(); i += 1) more().dispatchEvent({ type: "keydown", key: i % 2 ? " " : "Enter" });
+  assert.equal(more(), null);
+  assert.deepEqual(sites().map((el) => el.getAttribute("data-def-id")), calls.map((n) => `fn:app.py:${n}`), "Repeated call sites stay, in source order");
+  assert.ok(Math.max(...sites().map((el) => at(el)[0])) < 1500, "The row follows the canvas width");
+
+  // Fit shows everything. The same button then returns to a readable size on the selected card.
+  const zoom = () => parseInt(byId("hier-zoom-readout").textContent, 10);
+  sites().at(-1).click();
+  byId("btn-hier-fit").click();
+  assert.equal(byId("btn-hier-fit").textContent, "Readable");
+  assert.equal(byId("hier-zoom-state").classList.contains("hidden"), false);
+  assert.ok(zoom() < 80);
+  byId("btn-hier-fit").click();
+  assert.equal(byId("btn-hier-fit").textContent, "Fit");
+  assert.ok(byId("hier-zoom-state").classList.contains("hidden"));
+  assert.ok(zoom() >= 80);
+  const [tx, ty, scale] = byId("hierarchy-world").getAttribute("transform").match(/-?[\d.]+/g).map(Number);
+  const [sx, sy] = at(sites().at(-1));
+  assert.ok(tx + sx * scale >= 0 && tx + (sx + 228) * scale <= 1200 && ty + sy * scale >= 0 && ty + (sy + 92) * scale <= 800, "The selected card is in view");
+
+  // Collapse and reopen keep the revealed cards.
+  card("fn:app.py:main").querySelector(".hier-toggle").click();
+  assert.equal(sites().length, 0);
+  card("fn:app.py:main").querySelector(".hier-toggle").click();
+  assert.equal(sites().length, calls.length);
+
+  // Search reaches a card behind Show more.
+  const fresh = boot();
+  const input = fresh.document.getElementById("search-input");
+  input.value = names.at(-1);
+  input.dispatchEvent({ type: "input" });
+  fresh.document.getElementById("search-results").querySelector(".search-item").click();
+  assert.ok(fresh.document.getElementById("hierarchy-tree").querySelectorAll(".hier-card").some((el) =>
+    el.getAttribute("data-def-id") === `fn:app.py:${names.at(-1)}` && el.classList.contains("selected")));
+});
+
+function linkedGraph(files, links) {
+  const all = files.map(([id, language, extra = {}]) => ({
+    id, path: id, name: id, language, metrics: {}, callables: [],
+    internal: { inputs: [], outputs: [], components: [], edges: [] }, ...extra,
+  }));
+  return {
+    workspaceRoot: "project", files: all, languages: [...new Set(files.map((f) => f[1]))],
+    workspaceEdges: links.map(([source, target, kind], i) => ({ id: `e${i}`, source, target, kind, status: "resolved", label: kind, lines: [i + 1] })),
+  };
+}
+
+function bootGraph(graph, testOpts) {
+  const harness = bootWebviewHarness(testOpts);
+  harness.window.dispatchMessage({ type: "graphData", graph, navigation: new NavigationState(graph).getSnapshot(), experienceLevel: "developer", wireMode: "detailed" });
+  return {
+    harness,
+    byId: (id) => harness.document.getElementById(id),
+    card: (id) => harness.document.querySelectorAll(".chip-group").find((c) => c.getAttribute("data-node-id") === id),
+    status: () => harness.document.getElementById("status-summary").textContent,
+  };
+}
+
+test("card link totals separate shown from project links, and unresolved refs from unknown calls", () => {
+  const unknown = [1, 2, 3].map((line) => ({ id: `u${line}`, file: "page.html", line, column: 1, label: "run", expression: "run()", reason: "dynamic" }));
+  const { harness, byId, card, status } = bootGraph(linkedGraph(
+    [["page.html", "html", { metrics: { unresolvedRefs: 2, unresolvedImports: 1 }, unknownCalls: unknown }], ["app.js", "javascript"], ["other.html", "html"]],
+    [["page.html", "app.js", "call"], ["page.html", "other.html", "import"]]
+  ));
+  const meta = () => card("page.html").querySelector(".chip-meta").textContent;
+  assert.match(meta(), /0 in.*2 out/);
+  assert.doesNotMatch(meta(), /Shown/);
+  assert.match(card("page.html").querySelector(".chip-warning").textContent, /3 unres/);
+  assert.match(status(), /3 unknown calls \(\?\)/);
+  assert.match(status(), /2\/2 wires/);
+
+  harness.document.querySelectorAll("[data-lang-filter]").find((b) => b.getAttribute("data-lang-filter") === "html").click();
+  assert.equal(harness.document.querySelectorAll(".wire-group").length, 1);
+  assert.match(meta(), /Shown.*0\/0 in.*1\/2 out/);
+  assert.match(status(), /1\/2 wires/);
+
+  card("page.html").click();
+  assert.match(byId("inspector-body").textContent, /Unresolved refs \+ imports2 \+ 1/);
+  assert.match(byId("inspector-body").textContent, /Unknown call sites \(\?\)3/);
+});
+
+test("the status names the drawing limit only when it hides wires", () => {
+  const ids = ["a", "b", "c", "d", "e"].map((n) => `${n}.py`);
+  const graph = () => linkedGraph(ids.map((id) => [id, "python"]), ids.slice(1).map((id) => [ids[0], id, "call"]));
+  const limited = bootGraph(graph(), { virtualizeThreshold: 2, maxVisibleWires: 3 });
+  assert.equal(limited.harness.document.querySelectorAll(".wire-group").length, 3);
+  assert.match(limited.status(), /3\/4 wires drawn \(viewport\).*drawing limit 3 reached, zoom in for 1 more/);
+  assert.match(limited.byId("status-summary").title, /still in the project data/);
+
+  const roomy = bootGraph(graph(), { virtualizeThreshold: 2, maxVisibleWires: 50 });
+  assert.match(roomy.status(), /4\/4 wires drawn \(viewport\)/);
+  assert.doesNotMatch(roomy.status(), /limit/);
+});
+
+test("the map Fit button returns from an overview to a readable size", () => {
+  const ids = Array.from({ length: 40 }, (_, i) => `m${i}.py`);
+  const { byId } = bootGraph(linkedGraph(ids.map((id) => [id, "python"]), ids.slice(1).map((id, i) => [ids[i], id, "call"])));
+  const zoom = () => parseInt(byId("zoom-readout").textContent, 10);
+  const readable = zoom();
+  assert.ok(readable >= 80);
+  byId("btn-fit").click();
+  assert.ok(zoom() < readable);
+  assert.deepEqual([byId("btn-fit").textContent, byId("zoom-state").classList.contains("hidden")], ["Readable", false]);
+  byId("btn-fit").click();
+  assert.equal(zoom(), readable);
+  assert.deepEqual([byId("btn-fit").textContent, byId("zoom-state").classList.contains("hidden")], ["Fit", true]);
+});
+
+test("the inspector starts new items at the top and keeps the scroll for the same item", () => {
+  const { harness, byId, card } = bootGraph(linkedGraph([["a.py", "python"], ["b.py", "python"]], [["a.py", "b.py", "call"]]));
+  const body = byId("inspector-body");
+  card("a.py").click();
+  body.scrollTop = 240;
+  harness.document.getElementById("btn-wire-mode").click();
+  card("a.py").click();
+  assert.equal(body.scrollTop, 240, "The same item keeps its place");
+  card("b.py").click();
+  assert.equal(body.scrollTop, 0, "Another item starts at the top");
+  body.scrollTop = 240;
+  byId("btn-inspector-close").click();
+  card("b.py").click();
+  assert.equal(body.scrollTop, 0, "Reopening starts at the top");
+});
+
+test("toolbar menus hang from their button and stay inside a narrow panel", () => {
+  const { byId } = bootGraph(linkedGraph([["a.py", "python"]], []));
+  const rect = (left, top, width, height) => () => ({ left, top, width, height, right: left + width, bottom: top + height });
+  byId("app").getBoundingClientRect = rect(0, 0, 275, 500);
+  byId("btn-level").getBoundingClientRect = rect(12, 40, 90, 24);
+  byId("btn-view").getBoundingClientRect = rect(180, 70, 80, 24);
+  for (const [btn, popover] of [["btn-level", "level-popover"], ["btn-view", "view-popover"]]) {
+    byId(btn).click();
+    const anchor = byId(btn).getBoundingClientRect();
+    const { left, top, width, maxHeight } = byId(popover).style;
+    const [x, y, w, h] = [left, top, width, maxHeight].map(parseFloat);
+    assert.ok(x >= 0 && x + w <= 275 && y + h <= 500, `${popover} stays inside the panel`);
+    assert.ok(y >= anchor.bottom && y <= anchor.bottom + 8, `${popover} opens under its button`);
+    assert.ok(x < anchor.right && x + w > anchor.left, `${popover} lines up with its button`);
+  }
+});
+
+/**
+ * z -> a -> b -> c, x -> b and d -> e, once as files and once as functions inside b.py.
+ * Selecting b lights a, b, c and x with the wires between them. Problems hang from c and e, unknown calls from b, d and z.
+ */
+function lockGraph() {
+  const names = ["a", "b", "c", "d", "e", "x", "z"];
+  const links = [["z", "a"], ["a", "b"], ["b", "c"], ["x", "b"], ["d", "e"]];
+  const calls = (file, owner, count) => Array.from({ length: count }, (_, i) => ({
+    id: `uc-${file}-${owner}-${i}`, file, ownerId: `fn:${owner}`, line: i + 1, column: 1, target: `call_${owner}_${i}`,
+    expression: `call_${owner}_${i}()`, reason: "No target found", category: "unresolved",
+  }));
+  const problem = (file, owner, severity) => ({
+    id: `pr-${file}-${owner}`, file, line: 1, column: 1, severity, originKind: "editor", source: "test", symbol: owner,
+    message: `Problem in ${owner}`, origin: { chipId: `fn:${owner}`, type: "function", name: owner, line: 1 },
+  });
+  const internal = {
+    inputs: [], outputs: [],
+    components: names.map((name, i) => ({ id: `fn:${name}`, kind: "function", name, line: i + 1, args: [] })),
+    edges: links.map(([source, target], i) => ({ id: `i${i}`, source: `fn:${source}`, target: `fn:${target}`, kind: "call", status: "resolved", label: "call", line: i + 1 })),
+  };
+  const extra = {
+    b: { internal, unknownCalls: [...calls("b.py", "b", 1), ...calls("b.py", "d", 1), ...calls("b.py", "z", 5)],
+      diagnostics: [problem("b.py", "c", "error"), problem("b.py", "e", "warning")] },
+    c: { diagnostics: [problem("c.py", "c", "error")] },
+    d: { unknownCalls: calls("d.py", "d", 1) },
+    e: { diagnostics: [problem("e.py", "e", "warning")] },
+    z: { unknownCalls: calls("z.py", "z", 5) },
+  };
+  const graph = linkedGraph(names.map((n) => [`${n}.py`, "python", extra[n]]), links.map(([s, t]) => [`${s}.py`, `${t}.py`, "call"]));
+  graph.diagnostics = graph.files.flatMap((f) => f.diagnostics || []);
+  return graph;
+}
+
+const LOCK_VIEWS = [["workspace"], ["file"], ["workspace", { virtualizeThreshold: 2 }]];
+
+function bootLock(view, testOpts) {
+  const graph = lockGraph();
+  const nav = new NavigationState(graph);
+  if (view === "file") nav.openFile("b.py");
+  const harness = bootWebviewHarness(testOpts);
+  harness.window.dispatchMessage({ type: "graphData", graph, navigation: nav.getSnapshot(), experienceLevel: "developer", wireMode: "detailed" });
+  const map = harness.document.getElementById("circuit-svg");
+  return {
+    harness, graph, map,
+    where: testOpts ? `${view}, virtualized` : view,
+    byId: (id) => harness.document.getElementById(id),
+    block: (name) => map.querySelectorAll(".chip-group").find((c) => c.getAttribute("data-node-id") === (view === "file" ? `fn:${name}` : `${name}.py`)),
+    transform: () => harness.document.getElementById("circuit-world").getAttribute("transform"),
+    isOpen: () => !harness.document.getElementById("inspector").classList.contains("closed"),
+  };
+}
+
+/** Every drawn block, wire and marker looks the way it should while b is selected. */
+function assertLockedOnB({ map, isOpen }, message) {
+  const short = (id) => id.replace(/^fn:|\.py$/g, "");
+  const has = (el, ...names) => names.filter((n) => el.classList.contains(n));
+  const near = ["a", "b", "c", "x"];
+  const blocks = map.querySelectorAll(".chip-group");
+  for (const el of blocks) {
+    const id = short(el.getAttribute("data-node-id"));
+    const expected = id === "b" ? ["selected"] : near.includes(id) ? ["reachable-node"] : ["dimmed"];
+    assert.deepEqual(has(el, "selected", "reachable-node", "dimmed"), expected, `${message}: block ${id}`);
+  }
+  for (const el of map.querySelectorAll(".wire-group")) {
+    const id = `${short(el.getAttribute("data-source"))}>${short(el.getAttribute("data-target"))}`;
+    const expected = ["a>b", "b>c", "x>b"].includes(id) ? ["reachable-wire", "show-label"] : ["dimmed"];
+    assert.deepEqual(has(el, "selected", "reachable-wire", "show-label", "dimmed"), expected, `${message}: wire ${id}`);
+  }
+  const markers = map.querySelectorAll(".unknown-wire-group, .dangling-wire-group");
+  for (const el of markers) {
+    const id = short(el.getAttribute("data-anchor-id"));
+    assert.deepEqual(has(el, "selected", "dimmed"), near.includes(id) ? [] : ["dimmed"], `${message}: marker on ${id}`);
+  }
+  for (const list of [blocks, markers]) {
+    assert.equal(new Set(list.map((el) => el.classList.contains("dimmed"))).size, 2, `${message}: lit and dimmed items are both drawn`);
+  }
+  assert.ok(isOpen(), `${message}: the inspector is open`);
+}
+
+function assertNoLock({ map }, message) {
+  assert.deepEqual(map.querySelectorAll(".dimmed, .reachable-node, .reachable-wire, .show-label").map((el) => el.className), [], message);
+}
+
+function hoverEverything({ map }) {
+  const items = map.querySelectorAll(".chip-group, .wire-group, .unknown-wire-group, .dangling-wire-group");
+  assert.ok(items.length > 10);
+  for (const el of items) {
+    for (const type of ["pointerenter", "mouseenter", "mouseover", "mousemove", "mouseout", "mouseleave", "pointerleave"]) el.dispatchEvent({ type });
+  }
+}
+
+/** Press at the first point, move through the rest and release. The browser then sends a click, even after a drag. */
+function pointer({ harness }, target, points, beforeRelease = () => {}) {
+  const at = ([clientX, clientY]) => ({ button: 0, clientX, clientY });
+  target.dispatchEvent({ type: "mousedown", ...at(points[0]) });
+  for (const point of points.slice(1)) harness.window.dispatchWindow("mousemove", at(point));
+  beforeRelease();
+  harness.window.dispatchWindow("mouseup", { target, ...at(points.at(-1)) });
+  target.dispatchEvent({ type: "click", detail: 1, ...at(points.at(-1)) });
+}
+
+test("moving the pointer over blocks, wires and markers changes nothing on the page", () => {
+  for (const [view, testOpts] of LOCK_VIEWS) {
+    const lock = bootLock(view, testOpts);
+    const { harness, map, block, where } = lock;
+    const page = () => harness.document.querySelectorAll("*").map((el) => ({ el, look: JSON.stringify([...el._attrs]) + el._text }));
+    const picks = {
+      "nothing": () => {},
+      "a block": () => block("b").click(),
+      "a wire": () => map.querySelectorAll(".wire-group")[0].click(),
+      "an unknown call": () => map.querySelectorAll(".unknown-wire-group")[0].click(),
+      "a problem": () => map.querySelectorAll(".dangling-wire-group")[0].click(),
+    };
+    for (const [name, pick] of Object.entries(picks)) {
+      pick();
+      const before = page();
+      const sent = harness.postedMessages.length;
+      hoverEverything(lock);
+      const after = page();
+      // A redraw replaces elements. A restyle changes their attributes.
+      const changed = after.filter(({ el, look }, i) => el !== before[i]?.el || look !== before[i].look);
+      assert.deepEqual([after.length, changed.map((c) => c.look)], [before.length, []], `${where}, with ${name} selected`);
+      assert.equal(harness.postedMessages.length, sent);
+    }
+  }
+});
+
+test("a clicked block keeps its connections lit through hovering, moving, resizing and redrawing the map", () => {
+  for (const [view, testOpts] of LOCK_VIEWS) {
+    const lock = bootLock(view, testOpts);
+    const { harness, byId, block, transform, where } = lock;
+    assertNoLock(lock, `${where}: nothing is dimmed at first`);
+    block("b").click();
+    assertLockedOnB(lock, `${where}, clicked`);
+
+    const clicked = block("b");
+    const canvas = byId("board-viewport");
+    const steps = {
+      hovered: () => hoverEverything(lock),
+      zoomed: () => byId("btn-zoom-in").click(),
+      panned: () => pointer(lock, canvas, [[600, 700], [580, 690], [560, 660]]),
+      "with a narrower canvas": () => {
+        canvas.getBoundingClientRect = () => ({ left: 0, top: 0, right: 760, bottom: 800, width: 760, height: 800 });
+        harness.window.dispatchWindow("resize");
+      },
+      fitted: () => byId("btn-fit").click(),
+      "in Simple mode": () => byId("btn-wire-mode").click(),
+      "back in Detailed mode": () => byId("btn-wire-mode").click(),
+    };
+    for (const [name, step] of Object.entries(steps)) {
+      const before = transform();
+      step();
+      assertLockedOnB(lock, `${where}, ${name}`);
+      if (name === "zoomed" || name === "panned") assert.notEqual(transform(), before, `${where}, ${name}`);
+    }
+    assert.ok(block("b") !== clicked, "The map was drawn again");
+  }
+});
+
+test("Escape, the close button, an empty click, another item and navigation release the lock", () => {
+  for (const [view, testOpts] of LOCK_VIEWS) {
+    const lock = bootLock(view, testOpts);
+    const { harness, graph, map, byId, block, where, isOpen } = lock;
+    const canvas = byId("board-viewport");
+    const clears = {
+      Escape: () => harness.window.dispatchKeydown("Escape"),
+      "the close button": () => byId("btn-inspector-close").click(),
+      "an empty click": () => pointer(lock, canvas, [[600, 700]]),
+      "a shaky empty click": () => pointer(lock, canvas, [[600, 700], [602, 701], [601, 703]]),
+    };
+    for (const [name, clear] of Object.entries(clears)) {
+      block("b").click();
+      assertLockedOnB(lock, `${where}, before ${name}`);
+      clear();
+      assertNoLock(lock, `${where}, after ${name}`);
+      assert.equal(map.querySelectorAll(".selected").length, 0, `${where}, after ${name}`);
+      assert.equal(isOpen(), false, `${name} closes the inspector`);
+    }
+
+    // Wires and markers have no neighborhood of their own. Going back to the block releases them.
+    for (const kind of [".wire-group", ".unknown-wire-group", ".dangling-wire-group"]) {
+      block("b").click();
+      const item = map.querySelectorAll(kind)[0];
+      item.click();
+      assertNoLock(lock, `${where}, after selecting a ${kind}`);
+      assert.ok(isOpen() && item.classList.contains("selected") && !block("b").classList.contains("selected"));
+      block("b").click();
+      assertLockedOnB(lock, `${where}, back from a ${kind}`);
+    }
+
+    block("c").click();
+    assert.ok(block("c").classList.contains("selected") && block("b").classList.contains("reachable-node"));
+    assert.ok(block("e").classList.contains("dimmed") && !block("b").classList.contains("selected"));
+
+    const nav = new NavigationState(graph);
+    if (view === "workspace") nav.openFile("b.py");
+    harness.window.dispatchMessage({ type: "navigationUpdate", navigation: nav.getSnapshot() });
+    assertNoLock(lock, `${where}, after navigating`);
+    assert.equal(isOpen(), false);
+  }
+});
+
+test("dragging the map is not a click, however slowly it starts", () => {
+  for (const [view, testOpts] of LOCK_VIEWS) {
+    const lock = bootLock(view, testOpts);
+    const { byId, block, transform, where } = lock;
+    const canvas = byId("board-viewport");
+    block("b").click();
+    const start = transform();
+    pointer(lock, canvas, Array.from({ length: 30 }, (_, i) => [600 - i, 700]));
+    assert.notEqual(transform(), start);
+    assertLockedOnB(lock, `${where}, dragged one pixel at a time`);
+
+    // A hand that shakes during a click does not move the map.
+    for (const [target, points] of [[block("c"), [[300, 300], [302, 301], [299, 302]]], [canvas, [[600, 700], [603, 702]]]]) {
+      const still = transform();
+      pointer(lock, target, points, () => assert.equal(transform(), still, `${where}: the map holds still`));
+      assert.equal(block("c").classList.contains("selected"), target !== canvas, `${where}: a shaky click is still a click`);
+    }
+  }
+});
+
+test("a double click still drills in and leaves no lock behind", () => {
+  const doubleClick = (block) => {
+    block("b").click();
+    block("b").click();
+    block("b").dispatchEvent({ type: "dblclick" });
+  };
+  for (const [view, testOpts] of LOCK_VIEWS) {
+    const lock = bootLock(view, testOpts);
+    const { harness, block, isOpen } = lock;
+    doubleClick(block);
+    const { type, fileId, filePath, line } = harness.postedMessages.at(-1);
+    if (view === "file") {
+      assert.deepEqual([type, filePath, line], ["openSource", "b.py", 2]);
+      assertLockedOnB(lock, "Opening the source keeps the block selected");
+    } else {
+      assert.deepEqual([type, fileId], ["openFile", "b.py"]);
+      assertNoLock(lock, "The map is clear before the file opens");
+      assert.equal(isOpen(), false);
+    }
+  }
+});
+
+test("Enter and Space select a block the way a click does", () => {
+  for (const [view, testOpts] of LOCK_VIEWS) {
+    for (const key of ["Enter", " "]) {
+      const lock = bootLock(view, testOpts);
+      const el = lock.block("b");
+      assert.deepEqual([el.getAttribute("tabindex"), el.getAttribute("role")], ["0", "button"]);
+      assert.match(el.getAttribute("aria-label"), /\bb\b.*Inspect block/);
+      let scrolls = true;
+      el.dispatchEvent({ type: "keydown", key, preventDefault() { scrolls = false; } });
+      assertLockedOnB(lock, `${lock.where}, key "${key}"`);
+      assert.equal(scrolls, false);
+    }
+  }
+});
+
+test("a busy block lights its wires without covering the map with labels", () => {
+  for (const [links, labels] of [[12, 12], [13, 0]]) {
+    const ids = Array.from({ length: links }, (_, i) => `m${i}.py`);
+    const { harness, card } = bootGraph(linkedGraph(["hub.py", ...ids].map((id) => [id, "python"]), ids.map((id) => ["hub.py", id, "call"])));
+    card("hub.py").click();
+    const count = (selector) => harness.document.querySelectorAll(selector).length;
+    assert.deepEqual([count(".reachable-wire"), count(".show-label")], [links, labels]);
+  }
+});
+
+test("the stylesheet gives a hovered block a brighter border and nothing else", () => {
+  const css = fs.readFileSync(path.join(EXTENSION_ROOT, "media", "circuit.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].flatMap(([, selectors, body]) =>
+    selectors.split(/,(?![^(]*\))/).map((selector) => ({
+      selector: selector.trim(),
+      props: body.split(";").map((line) => line.split(":")[0].trim()).filter(Boolean),
+    })));
+  const hover = rules.filter(({ selector }) => selector.includes(".chip-group") && selector.includes(":hover"));
+  assert.ok(hover.length >= 2);
+  for (const { selector, props } of hover) {
+    assert.match(selector, /\) \.chip-body$|\.chip-group:not\(\.hier-card\):hover \.chip-body:is\([^)]*\)$/, "Only the card outline reacts");
+    assert.ok(props.every((prop) => prop === "stroke" || prop === "stroke-width"), `${selector} only styles the border`);
+  }
+  const problem = hover.find(({ selector }) => selector.includes("has-error-diag") && selector.includes("has-warning-diag"));
+  assert.deepEqual(problem?.props, ["stroke-width"], "Problem borders keep their color");
+  assert.doesNotMatch(css, /flow-boost/);
 });
 
 test("v1.7 file and function views expose distinct candidate wires and target navigation", async t => {

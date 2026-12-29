@@ -600,7 +600,10 @@ test("scripts/pack_vsix.py packages README preview PNGs and LICENSE while exclud
 
   const inspectScript = `
 import zipfile, json
-with zipfile.ZipFile("circuitlens-1.1.0.vsix") as z:
+with open("package.json", encoding="utf-8") as f:
+    pkg = json.load(f)
+with zipfile.ZipFile(f"{pkg['name']}-{pkg['version']}.vsix") as z:
+    assert json.loads(z.read("extension/package.json")) == pkg
     names = z.namelist()
     ct = z.read("[Content_Types].xml").decode("utf-8")
     mf = z.read("extension.vsixmanifest").decode("utf-8")

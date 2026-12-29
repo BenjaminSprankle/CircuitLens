@@ -197,7 +197,102 @@ function addEntryNormalized(workspaceRoot, rawEntry, baseRelDir, defaultSource, 
     ...(packageScope ? { packageScope } : {}),
     source,
     ...(configFile ? { configFile } : {}),
+    ...(rawEntry?.corroborated ? { corroborated: true } : {}),
   });
+}
+
+function exactRootRelativePath(raw) {
+  const urlPath = String(raw || "").trim().split(/[?#]/, 1)[0];
+  if (!/^\/[^/]/.test(urlPath) || /[%:\\\0]/.test(urlPath) || hasTemplateSyntax(urlPath)) return null;
+  const segments = urlPath.slice(1).split("/");
+  return segments.every((s) => s && s !== "." && s !== "..") ? segments.join("/") : null;
+}
+
+const MAX_CANDIDATES_PER_SITE = 8;
+
+/**
+ * Collect possible workspace links that no evidence confirms. They are ordinary
+ * workspace edges with status "dynamic", so nothing downstream treats them as proven.
+ */
+function createCandidateEdges() {
+  const buckets = new Map();
+  return {
+    add({ source, kind, targets, label, line, column, reason: why, ...extra }) {
+      const all = Array.from(new Set(targets)).filter((t) => t && t !== source).sort();
+      const reason = all.length > MAX_CANDIDATES_PER_SITE ? `${why} First ${MAX_CANDIDATES_PER_SITE} of ${all.length} targets shown.` : why;
+      for (const target of all.slice(0, MAX_CANDIDATES_PER_SITE)) {
+        const id = `ws:candidate:${kind}:${source}->${target}`;
+        if (!buckets.has(id)) {
+          buckets.set(id, {
+            id, source, target, kind, status: "dynamic", candidate: true, candidateReason: reason,
+            symbols: [], lines: [], sites: [], evidence: [], ...extra,
+          });
+        }
+        const b = buckets.get(id);
+        const site = { line: line || 1, column: column || 1 };
+        if (!b.symbols.includes(label)) b.symbols.push(label);
+        if (!b.lines.includes(site.line)) b.lines.push(site.line);
+        if (!b.sites.some((s) => s.line === site.line && s.column === site.column)) b.sites.push(site);
+        if (!b.evidence.includes(reason)) b.evidence.push(reason);
+      }
+    },
+    // A confirmed edge of the same kind already shows the relationship.
+    edges(confirmed = []) {
+      const known = new Set(confirmed.filter((e) => e.status === "resolved").map((e) => `${e.kind}:${e.source}->${e.target}`));
+      return Array.from(buckets.values())
+        .filter((b) => !known.has(`${b.kind}:${b.source}->${b.target}`))
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .map((b) => ({
+          ...b,
+          lines: b.lines.sort((x, y) => x - y),
+          sites: b.sites.sort((x, y) => x.line - y.line || x.column - y.column),
+          label: `possible: ${b.symbols.slice(0, 2).join(", ")}${b.symbols.length > 2 ? ` +${b.symbols.length - 2}` : ""}`,
+          detail: b.evidence.join(" | "),
+        }));
+    },
+  };
+}
+
+function corroborateNodeServedRoots(workspaceRoot, webGraph, jsGraph, configuredRoots) {
+  const results = [];
+  const files = [
+    ...(webGraph?.files || []).filter((f) => f.language === "css"),
+    ...(jsGraph?.files || []),
+  ];
+  const roots = new Map();
+  for (const read of jsGraph?.staticReadRoots || []) {
+    const validated = validateWorkspaceSubdir(workspaceRoot, read.path);
+    if (validated.ok) roots.set(validated.relPosix, read);
+    if (roots.size > 32) return [];
+  }
+  for (const [dir, read] of roots) {
+    if (!dir || (configuredRoots || []).some((r) =>
+      (!r.packageScope || isFileInsideDir(dir, r.packageScope)) &&
+      (r.urlPrefix === "/" || isFileInsideDir(dir, r.scopePrefix) || isFileInsideDir(dir, r.fsRoot)))) continue;
+    let intersection = null;
+    const seen = new Set();
+    for (const page of webGraph?.files || []) {
+      if (page.language !== "html" || !isFileInsideDir(page.id, dir)) continue;
+      for (const item of page.webMeta?.resourceCoverage?.items || []) {
+        if (seen.size >= 64 || !["stylesheet", "script"].includes(item.kind)) continue;
+        const suffix = exactRootRelativePath(item.rawTarget);
+        if (!suffix || seen.has(suffix) || !suffix.includes("/")) continue;
+        const candidates = new Set();
+        for (const file of files) {
+          if (file.id === suffix) candidates.add("");
+          else if (file.id.endsWith("/" + suffix)) candidates.add(file.id.slice(0, -(suffix.length + 1)));
+        }
+        if (candidates.size === 0) continue;
+        seen.add(suffix);
+        intersection = intersection === null ? candidates :
+          new Set([...intersection].filter((candidate) => candidates.has(candidate)));
+      }
+    }
+    if (seen.size >= 2 && intersection?.size === 1 && intersection.has(dir)) {
+      results.push({ path: dir, packageScope: dir, urlPrefix: "/", source: `node-static-read:${read.file}`, corroborated: true });
+    }
+  }
+  return results;
 }
 
 function findConfigFiles(workspaceRoot) {
@@ -541,8 +636,13 @@ function resolveWebPathWithRoots(fromFileRel, rawTarget, targetFileSet, lowerTar
     return null;
   };
 
-  const servedRoots = Array.isArray(servedRootContext?.roots) ? servedRootContext.roots : [];
   const normFrom = String(fromFileRel || "").replace(/\\/g, "/");
+  const allRoots = Array.isArray(servedRootContext?.roots) ? servedRootContext.roots : [];
+  const exactPath = exactRootRelativePath(raw);
+  const configuredPrefix = exactPath && allRoots.some((r) => !r.corroborated && r.urlPrefix !== "/" &&
+    (!r.packageScope || isFileInsideDir(normFrom, r.packageScope)) &&
+    isFileInsideDir(`/${exactPath}`, r.urlPrefix));
+  const servedRoots = allRoots.filter((r) => !r.corroborated || (exactPath && !configuredPrefix));
   const fsOwnersAll = servedRoots.filter((r) => isFileInsideDir(normFrom, r.fsRoot));
   const maxFsLen = fsOwnersAll.reduce((m, r) => Math.max(m, r.fsRoot.length), -1);
   const tightestFsOwners = fsOwnersAll.filter((r) => r.fsRoot.length === maxFsLen && (r.fsRoot.length > 0 || servedRoots.some((x) => x.fsRoot === "")));
@@ -632,7 +732,7 @@ function resolveWebPathWithRoots(fromFileRel, rawTarget, targetFileSet, lowerTar
         ? (r.fsRoot || ".")
         : (r.fsRoot ? path.posix.join(r.fsRoot, subPath) : subPath);
       const hit = lookupTarget(joined);
-      if (hit && !matchedFiles.has(hit)) {
+      if (hit && (!r.corroborated || hit === joined) && !matchedFiles.has(hit)) {
         matchedFiles.set(hit, r);
       }
     }
@@ -769,7 +869,11 @@ function resolveWebPathWithRoots(fromFileRel, rawTarget, targetFileSet, lowerTar
 }
 
 module.exports = {
+  corroborateNodeServedRoots,
+  createCandidateEdges,
   discoverServedRoots,
+  exactRootRelativePath,
+  isFileInsideDir,
   isSafeWorkspaceDirectory,
   normalizeUrlPrefix,
   resolveWebPathWithRoots,

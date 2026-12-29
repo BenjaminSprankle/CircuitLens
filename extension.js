@@ -1,4 +1,6 @@
 const { getNativeContext, createNativePresenter } = require("./src/nativeContext");
+const { buildNativeReconcileOps } = require("./src/nativeReconcile");
+const { applyNativeReconcileOps } = require("./media/circuitRelations");
 const { callProbePosition, normalizeCursorPosition } = require("./src/providerSymbolIdentity");
 const vscode = require("vscode");
 const fs = require("fs");
@@ -38,6 +40,7 @@ let autoRetryTimer = null;
 let autoRetryCount = 0;
 let recoveryDebounceTimer = null;
 let isScanningNow = false;
+let scanTargetOverride;
 let currentCacheFile = null;
 let cacheSeq = 0;
 let pendingActiveTarget = null;
@@ -154,15 +157,15 @@ function ensurePass1CacheFile() {
 }
 
 function normalizeWireMode(raw) {
-  return raw === "detailed" ? "detailed" : "simple";
+  return raw === "simple" ? "simple" : "detailed";
 }
 
 function readSavedWireMode(context) {
   try {
     const raw = context?.globalState?.get ? context.globalState.get(WIRE_MODE_STATE_KEY) : null;
-    return normalizeWireMode(raw || "simple");
+    return normalizeWireMode(raw);
   } catch (_) {
-    return "simple";
+    return "detailed";
   }
 }
 
@@ -386,10 +389,13 @@ async function scanAndRender(context, initialFileRel) {
   if (sourceRefreshTimer) { clearTimeout(sourceRefreshTimer); sourceRefreshTimer = null; }
   pendingRefreshFile = null;
   const scanId = ++scanSequence;
+  scanTargetOverride = undefined;
   const workspaceRoot = panelRoot;
   if (!workspaceRoot) {
+    isScanningNow = false;
     currentPanel.webview.postMessage({
       type: "error",
+      scanId,
       message: "Open a folder or Python/C++/JS/TS/Java/HTML/CSS file in VS Code first so CircuitLens has a workspace to scan.",
     });
     return;
@@ -397,6 +403,7 @@ async function scanAndRender(context, initialFileRel) {
 
   currentPanel.webview.postMessage({
     type: "loading",
+    scanId,
     message: `Scanning workspace ${path.basename(workspaceRoot)}...`,
   });
 
@@ -443,6 +450,10 @@ async function scanAndRender(context, initialFileRel) {
       activeFileRel: isRescan ? previousFileId || activeTarget?.relPath || null : activeTarget?.relPath || null,
       activeLanguage: isRescan ? previousLang : activeTarget?.language || null,
       shouldCancel: () => panel !== currentPanel || scanId !== scanSequence,
+      onProgress: (update) => {
+        if (panel !== currentPanel || scanId !== scanSequence) return;
+        panel.webview.postMessage({ ...update, type: "scanProgress", scanId });
+      },
     });
 
     if (panel !== currentPanel || scanId !== scanSequence) return;
@@ -473,6 +484,7 @@ async function scanAndRender(context, initialFileRel) {
 
     // Rescan preserves the current view (unless that language was disabled). An explicit null requests the whole map.
     let targetFile = initialFileRel === undefined ? previousFileId : initialFileRel;
+    if (scanTargetOverride !== undefined) targetFile = scanTargetOverride;
     if (targetFile) {
       const targetLang = detectFileLanguage(targetFile, { hasCppContext: true });
       if (currentDisabledLanguages.has(targetLang)) {
@@ -489,6 +501,7 @@ async function scanAndRender(context, initialFileRel) {
     const activeFile = currentNav.getActiveFile();
     currentPanel.webview.postMessage({
       type: "graphData",
+      scanId,
       experienceLevel: level,
       wireMode,
       graph: currentGraph,
@@ -515,8 +528,12 @@ async function scanAndRender(context, initialFileRel) {
     }
   } catch (err) {
     if (panel !== currentPanel || scanId !== scanSequence) return;
+    liveDiagManager?.setPanelInactive();
+    currentGraph = null;
+    currentNav = null;
     currentPanel.webview.postMessage({
       type: "error",
+      scanId,
       message: err instanceof Error ? err.message : String(err),
     });
   } finally {
@@ -593,6 +610,12 @@ function openPanel(context, initialFileRel = null, rootOverride = null) {
       fileDetailCache.clear();
       currentNav = null;
       currentGraph = null;
+    }
+    // Reuse the scan already running for this folder. It opens the latest requested view.
+    if (isScanningNow && !currentNav && panelRoot === root) {
+      scanTargetOverride = initialFileRel;
+      pendingActiveTarget = null;
+      return;
     }
     if (initialFileRel && currentNav) {
       const res = currentNav.openFile(initialFileRel);
@@ -710,6 +733,7 @@ function openPanel(context, initialFileRel = null, rootOverride = null) {
           break;
         }
         case "refresh":
+          if (isScanningNow) break;
           autoRetryCount = 0;
           if (providerRuntime && panelRoot) providerRuntime.invalidateWorkspace(panelRoot);
           await scanAndRender(context);
@@ -971,9 +995,40 @@ function openPanel(context, initialFileRel = null, rootOverride = null) {
               }
             }
             const data = await getNativeContext(vscode, uri, pos, mode, search);
-            if (panel === currentPanel && generation === scanSequence)
-              panel.webview.postMessage({type:"nativeContextData", key:msg.key, requestId:msg.requestId,
-                sections:nativePresenter.present(data, uri)});
+            if (panel === currentPanel && generation === scanSequence) {
+              const readWsLines = (relPath) => {
+                if (!panelRoot || !relPath) return null;
+                const loc = currentNav?.resolveSourceLocation(relPath, 1, 1);
+                if (!loc?.ok) return null;
+                const openDoc = (vscode.workspace.textDocuments || []).find(
+                  (d) => d?.uri?.scheme === "file" && d.uri.fsPath && path.resolve(d.uri.fsPath).toLowerCase() === path.resolve(loc.absolutePath).toLowerCase()
+                );
+                if (openDoc && typeof openDoc.getText === "function") return openDoc.getText().split(/\r?\n/);
+                if (!isSafeWorkspaceRegularFile(panelRoot, relPath)) return null;
+                try { return fs.readFileSync(loc.absolutePath, "utf8").split(/\r?\n/); } catch (_) { return null; }
+              };
+              const reconciled = mode === "relationships" && currentGraph
+                ? buildNativeReconcileOps({
+                    graph: currentGraph,
+                    contextData: data,
+                    request: { ...msg, mode },
+                    workspaceRoot: panelRoot,
+                    readFileLines: readWsLines,
+                    scanGeneration: generation,
+                  })
+                : { ops: [] };
+              if (reconciled.ops.length > 0 && currentGraph) {
+                applyNativeReconcileOps(currentGraph, reconciled.ops);
+              }
+              panel.webview.postMessage({
+                type: "nativeContextData",
+                key: msg.key,
+                requestId: msg.requestId,
+                scanGeneration: msg.scanGeneration,
+                sections: nativePresenter.present(data, uri),
+                reconcileOps: reconciled.ops,
+              });
+            }
           } catch (error) {
             if (panel === currentPanel && generation === scanSequence)
               panel.webview.postMessage({type:"nativeContextData", key:msg.key, requestId:msg.requestId,

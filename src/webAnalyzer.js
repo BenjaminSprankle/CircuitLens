@@ -2,7 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const { parseCssText, matchParsedSelectorToHtml } = require("./cssAnalyzer");
 const { parseHtmlText, hasTemplateSyntax } = require("./htmlAnalyzer");
-const { isSafeWorkspaceRegularFile, toPosixRel } = require("./languageRouter");
+const { isSafeWorkspaceRegularFile, toPosixRel, collectImportCycles, createWsBucketAdder } = require("./languageRouter");
 const { ProviderRuntime, uriToFsPath } = require("./providerRuntime");
 const { discoverServedRoots, resolveWebPathWithRoots } = require("./webRootResolver");
 
@@ -109,176 +109,15 @@ function detectCssImportCycles(cssInfos) {
     }
     resolvedAdj.set(u, edges);
   }
-
-  // Iterative Tarjan's SCC (no recursion stack overflow on long chains)
-  let nextIndex = 0;
-  const indices = new Map();
-  const lowlink = new Map();
-  const onStack = new Set();
-  const tarjanStack = [];
-  const sccs = [];
-
-  for (const root of nodes) {
-    if (indices.has(root)) continue;
-    const dfsStack = [{ node: root, edgeIdx: 0, edges: resolvedAdj.get(root) || [] }];
-    indices.set(root, nextIndex);
-    lowlink.set(root, nextIndex);
-    nextIndex += 1;
-    tarjanStack.push(root);
-    onStack.add(root);
-
-    while (dfsStack.length > 0) {
-      const frame = dfsStack[dfsStack.length - 1];
-      const u = frame.node;
-      if (frame.edgeIdx < frame.edges.length) {
-        const v = frame.edges[frame.edgeIdx].to;
-        frame.edgeIdx += 1;
-        if (!indices.has(v)) {
-          indices.set(v, nextIndex);
-          lowlink.set(v, nextIndex);
-          nextIndex += 1;
-          tarjanStack.push(v);
-          onStack.add(v);
-          dfsStack.push({ node: v, edgeIdx: 0, edges: resolvedAdj.get(v) || [] });
-        } else if (onStack.has(v)) {
-          const vIdx = indices.get(v);
-          if (vIdx < lowlink.get(u)) lowlink.set(u, vIdx);
-        }
-      } else {
-        dfsStack.pop();
-        if (dfsStack.length > 0) {
-          const parent = dfsStack[dfsStack.length - 1].node;
-          if (lowlink.get(u) < lowlink.get(parent)) lowlink.set(parent, lowlink.get(u));
-        }
-        if (lowlink.get(u) === indices.get(u)) {
-          const scc = [];
-          while (tarjanStack.length > 0) {
-            const w = tarjanStack.pop();
-            onStack.delete(w);
-            scc.push(w);
-            if (w === u) break;
-          }
-          sccs.push(scc);
-        }
-      }
-    }
-  }
-
-  const pushCycleRecord = (targetFile, rec) => {
-    const info = cssInfos.get(targetFile);
-    if (!info) return;
-    if (info.importCycles.length >= MAX_CYCLES_PER_CSS_FILE) return;
-    if (info.importCycles.some((c) => c.from === rec.from && c.to === rec.to && c.line === rec.line)) return;
-    info.importCycles.push(rec);
-  };
-
-  for (const scc of sccs) {
-    if (scc.length === 1) {
-      const u = scc[0];
-      for (const e of resolvedAdj.get(u) || []) {
-        if (e.to === u) {
-          pushCycleRecord(u, { from: u, to: u, line: e.line, chain: [u, u] });
-        }
-      }
-      continue;
-    }
-
-    const sccSet = new Set(scc);
-    // Record any direct self-loops first
-    for (const u of scc) {
-      for (const e of resolvedAdj.get(u) || []) {
-        if (e.to === u) {
-          pushCycleRecord(u, { from: u, to: u, line: e.line, chain: [u, u] });
-        }
-      }
-    }
-
-    // Cover nodes in this SCC using bounded BFS to extract real simple cycles (no fake paths, no O(V^2) copying)
-    const uncovered = new Set(scc);
-    let totalBfsSteps = 0;
-
-    while (uncovered.size > 0 && totalBfsSteps < MAX_SCC_BFS_STEPS) {
-      const start = uncovered.values().next().value;
-      const parent = new Map(); // node -> { prev, line }
-      const queue = [];
-      let qHead = 0;
-      let closingFrom = null;
-      let closingLine = 1;
-
-      for (const e of resolvedAdj.get(start) || []) {
-        if (!sccSet.has(e.to) || e.to === start) continue;
-        if (!parent.has(e.to)) {
-          parent.set(e.to, { prev: start, line: e.line });
-          queue.push(e.to);
-        }
-      }
-
-      while (qHead < queue.length && totalBfsSteps < MAX_SCC_BFS_STEPS) {
-        const cur = queue[qHead];
-        qHead += 1;
-        totalBfsSteps += 1;
-        for (const e of resolvedAdj.get(cur) || []) {
-          if (!sccSet.has(e.to)) continue;
-          if (e.to === start) {
-            closingFrom = cur;
-            closingLine = e.line;
-            break;
-          }
-          if (!parent.has(e.to)) {
-            parent.set(e.to, { prev: cur, line: e.line });
-            queue.push(e.to);
-          }
-        }
-        if (closingFrom !== null) break;
-      }
-
-      if (closingFrom === null) {
-        uncovered.delete(start);
-        continue;
-      }
-
-      // Reconstruct actual simple cycle: cycleNodes[0..k-1], cycleLines[i] is line of edge cycleNodes[i] -> cycleNodes[(i+1)%k]
-      const revNodes = [closingFrom];
-      const revLines = [closingLine];
-      let walk = closingFrom;
-      let guard = 0;
-      while (walk !== start && guard++ <= scc.length) {
-        const p = parent.get(walk);
-        if (!p) break;
-        revNodes.push(p.prev);
-        revLines.push(p.line);
-        walk = p.prev;
-      }
-      const cycleNodes = revNodes.reverse();
-      const cycleLines = revLines.reverse();
-      const k = cycleNodes.length;
-      const sharedClosed = k > MAX_ROTATED_CHAIN_LEN ? [...cycleNodes, cycleNodes[0]] : null;
-
-      for (let j = 0; j < k; j += 1) {
-        const node = cycleNodes[j];
-        uncovered.delete(node);
-        const prevIdx = (j - 1 + k) % k;
-        const fromNode = cycleNodes[prevIdx];
-        const edgeLine = cycleLines[prevIdx];
-        const chain = sharedClosed
-          ? sharedClosed
-          : [...cycleNodes.slice(j), ...cycleNodes.slice(0, j), node];
-        pushCycleRecord(node, { from: fromNode, to: node, line: edgeLine, chain });
-      }
-    }
-
-    // If BFS budget exhausted on a massive dense SCC, attach bounded incoming edge provenance without fake chains
-    if (uncovered.size > 0) {
-      for (const fromNode of scc) {
-        if (uncovered.size === 0) break;
-        for (const e of resolvedAdj.get(fromNode) || []) {
-          if (uncovered.has(e.to)) {
-            uncovered.delete(e.to);
-            pushCycleRecord(e.to, { from: fromNode, to: e.to, line: e.line, sccSize: scc.length });
-          }
-        }
-      }
-    }
+  const byFile = collectImportCycles(nodes, resolvedAdj, {
+    maxCyclesPerFile: MAX_CYCLES_PER_CSS_FILE,
+    maxBfsSteps: MAX_SCC_BFS_STEPS,
+    maxRotatedLen: MAX_ROTATED_CHAIN_LEN,
+    includeSccFallback: true,
+  });
+  for (const [u, arr] of byFile.entries()) {
+    const info = cssInfos.get(u);
+    if (info && arr.length > 0) info.importCycles = arr;
   }
 }
 
@@ -304,24 +143,6 @@ function countProviderSymbols(rawSyms) {
   };
   walk(rawSyms);
   return total;
-}
-
-function collectProviderSymbolRanges(rawSyms, out = []) {
-  for (const s of rawSyms || []) {
-    if (!s) continue;
-    const range = s.range || s.location?.range;
-    if (range?.start) {
-      out.push({
-        name: String(s.name || ""),
-        line: range.start.line + 1,
-        column: (s.selectionRange?.start?.character ?? range.start.character ?? 0) + 1,
-      });
-    }
-    if (Array.isArray(s.children) && s.children.length > 0) {
-      collectProviderSymbolRanges(s.children, out);
-    }
-  }
-  return out;
 }
 
 async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [], options = {}) {
@@ -424,8 +245,7 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
       importCycles: [],
       providerSymbolsCount: 0,
       providerLinksCount: 0,
-      providerSymbolItems: [],
-      providerDocLinks: [],
+      _lines: rawEntry.lines || (rawEntry.text ? rawEntry.text.split(/\r?\n/) : null),
     });
   }
   cssRead.map.clear();
@@ -483,8 +303,7 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
       propagationCapped: false,
       providerSymbolsCount: 0,
       providerLinksCount: 0,
-      providerSymbolItems: [],
-      providerDocLinks: [],
+      _lines: rawEntry.lines || (rawEntry.text ? rawEntry.text.split(/\r?\n/) : null),
     });
   }
   htmlRead.map.clear();
@@ -517,7 +336,6 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
       const symRes = await runtime.getDocumentSymbols(absPath);
       if (symRes.ok && Array.isArray(symRes.result) && symRes.result.length > 0) {
         info.providerSymbolsCount = countProviderSymbols(symRes.result);
-        info.providerSymbolItems = collectProviderSymbolRanges(symRes.result);
         if (isHtml) htmlProviderSymbolsFiles += 1;
         else cssProviderSymbolsFiles += 1;
       }
@@ -528,11 +346,7 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
         if (isHtml) htmlProviderLinksFiles += 1;
         else cssProviderLinksFiles += 1;
 
-        const openDoc = (options.vscode?.workspace?.textDocuments || []).find(d =>
-          d.uri?.fsPath && path.resolve(d.uri.fsPath).toLowerCase() === path.resolve(absPath).toLowerCase());
-        const sourceText = openDoc && typeof openDoc.getText === "function" ? openDoc.getText() :
-          readWorkspaceWebFiles(root, [rel], MAX_READ_BYTES, shouldCancel).map.get(rel)?.text || "";
-        const sourceLines = sourceText.split(/\r?\n/);
+        const sourceLines = info._lines || [];
         for (const dl of linkRes.result) {
           if (!dl) continue;
           const line1 = dl.range?.start ? dl.range.start.line + 1 : 1;
@@ -550,14 +364,28 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
           const matched = token ? refs.filter(x => x.line === line1 && x.rawTarget === token) : [];
           if (matched.length === 1 && dl.target) {
             const m = matched[0];
-            m.providerVerified = true;
-            m.targetFile = local;
-            m.status = local ? "resolved" : "external";
+            if (local) {
+              m.providerVerified = true;
+              m.targetFile = local;
+              m.status = "resolved";
+            } else if (!(m.status === "resolved" && m.targetFile)) {
+              m.providerVerified = true;
+              m.targetFile = null;
+              m.status = "external";
+            }
           }
         }
       }
+      info._lines = null;
+      // Pages with styles, and stylesheets that pages may use, still need matching below.
+      const needsMatching = isHtml
+        ? info.parsed.styleBlocks.length > 0 || info.stylesheetLinks.some((l) => l.status === "resolved")
+        : htmlInfos.size > 0;
+      if (!needsMatching) options.onFilesDone?.([rel]);
     }
   }
+  for (const hInfo of htmlInfos.values()) hInfo._lines = null;
+  for (const cInfo of cssInfos.values()) cInfo._lines = null;
 
   // 3. Compute reachable stylesheets per HTML file using iterative post-order DFS
   //    (preserves @import cascade order + cycle guard + bounded propagation without stack blowup)
@@ -745,34 +573,19 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
     for (const list of hInfo.elementMatchedRules) {
       list.sort((a, b) => compareSpecificity(b.specificity, a.specificity) || b.cascadeIndex - a.cascadeIndex);
     }
+    if (options.onFilesDone) {
+      options.onFilesDone([htmlRel]);
+      // Matching is synchronous. Let the update reach the panel before the next page.
+      await new Promise((resolve) => setImmediate(resolve));
+    }
   }
 
   // 4. Build workspace edges & incoming files map
   const incomingByFile = new Map();
   const wsEdgeBuckets = new Map();
-
-  function addWorkspaceEdge(source, target, kind, status, symbol, line, detail) {
-    if (!source || !target || source === target) return;
-    if (!incomingByFile.has(target)) incomingByFile.set(target, new Set());
-    incomingByFile.get(target).add(source);
-
-    const key = `${kind}:${source}->${target}`;
-    if (!wsEdgeBuckets.has(key)) {
-      wsEdgeBuckets.set(key, {
-        id: `ws:web:${kind}:${source}->${target}`,
-        source,
-        target,
-        kind,
-        status,
-        symbols: [],
-        lines: [],
-        detail,
-      });
-    }
-    const b = wsEdgeBuckets.get(key);
-    if (symbol && !b.symbols.includes(symbol)) b.symbols.push(symbol);
-    if (Number.isInteger(line) && !b.lines.includes(line)) b.lines.push(line);
-  }
+  const addWebEdge = createWsBucketAdder(wsEdgeBuckets, incomingByFile, "ws:web");
+  const addWorkspaceEdge = (source, target, kind, status, symbol, line, detail) =>
+    addWebEdge(source, target, kind, status, symbol, line, detail);
 
   for (const [htmlRel, hInfo] of htmlInfos.entries()) {
     for (const lnk of hInfo.stylesheetLinks) {
@@ -1206,7 +1019,6 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
       ...hInfo.navLinks.map((n) => ({ kind: "navigation", rawTarget: n.rawTarget, targetFile: n.targetFile, status: n.status, line: n.line, column: n.column, providerVerified: Boolean(n.providerVerified) })),
       ...hInfo.scriptRefs.map((s) => ({ kind: "script", rawTarget: s.rawTarget, targetFile: s.targetFile, status: s.status, line: s.line, column: s.column, providerVerified: Boolean(s.providerVerified) })),
       ...(hInfo.resourceRefs || []).map((r) => ({ kind: r.kind, rawTarget: r.rawTarget, targetFile: r.targetFile, status: r.status, line: r.line, column: r.column, providerVerified: Boolean(r.providerVerified) })),
-      ...(hInfo.providerDocLinks || []),
     ];
     const htmlResourceCoverage = {
       total: allHtmlResourceItems.length,
@@ -1499,7 +1311,6 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
     const allCssResourceItems = [
       ...cInfo.imports.map((i) => ({ kind: "css_import", rawTarget: i.rawTarget, targetFile: i.targetFile, status: i.status, line: i.line, column: i.column, providerVerified: Boolean(i.providerVerified) })),
       ...(cInfo.assetUrls || []).map((a) => ({ kind: a.kind, rawTarget: a.rawTarget, targetFile: a.targetFile, status: a.status, line: a.line, column: a.column, providerVerified: Boolean(a.providerVerified) })),
-      ...(cInfo.providerDocLinks || []),
     ];
     const cssResourceCoverage = {
       total: allCssResourceItems.length,
@@ -1704,6 +1515,7 @@ async function analyzeWebWorkspace(workspaceRoot, htmlFiles = [], cssFiles = [],
     },
     diagnostics: [],
     dataFlow: { nodes: [], edges: [], stats: { nodeCount: 0, edgeCount: 0 } },
+    _domIndexByFile: new Map(Array.from(htmlInfos.entries()).map(([rel, hi]) => [rel, hi.parsed])),
   };
 }
 

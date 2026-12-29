@@ -672,7 +672,15 @@
 
   function collectCallSitesFromSteps(steps, out = []) {
     for (const s of steps || []) {
-      if (s.call) out.push(s.call);
+      if (s.call) {
+        const line = s.call.line || s.line;
+        const column = Number.isInteger(s.call.column) ? s.call.column : (Number.isInteger(s.column) ? s.column : undefined);
+        out.push(
+          s.call.line === line && s.call.column === column
+            ? s.call
+            : { ...s.call, ...(line ? { line } : {}), ...(column !== undefined ? { column } : {}) }
+        );
+      }
       if (s.steps) collectCallSitesFromSteps(s.steps, out);
       if (s.thenSteps) collectCallSitesFromSteps(s.thenSteps, out);
       if (s.elseSteps) collectCallSitesFromSteps(s.elseSteps, out);
@@ -1001,44 +1009,149 @@
 
   const callerIndexCache = typeof WeakMap === "function" ? new WeakMap() : null;
 
+  function isGraphIncomplete(graph, file) {
+    if (!graph) return true;
+    if (graph.truncated || graph.caps?.filesTruncated || graph.caps?.defsTruncated) return true;
+    if (graph.analysisProfile === "scalable-summary") return true;
+    if (Array.isArray(graph.disabledLanguages) && graph.disabledLanguages.length > 0) return true;
+    const statuses = [graph.pyStatus, graph.cppStatus, graph.jsStatus, graph.tsStatus, graph.javaStatus, graph.webStatus];
+    if (statuses.some((st) => st && st.state && st.state !== "ready")) return true;
+    const sum = graph.summary || {};
+    if ((sum.parseErrors || 0) > 0 || (sum.unresolvedRefCount || 0) > 0 || (sum.dynamicRefCount || 0) > 0) return true;
+    if (file) {
+      const m = file.metrics || {};
+      if (file.parseError || (m.unresolvedRefs || 0) > 0 || (m.dynamicRefs || 0) > 0 || (m.unresolvedImports || 0) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function walkHierarchyCallSteps(steps, visitor) {
+    for (const s of steps || []) {
+      if (!s) continue;
+      if (s.kind === "call") visitor(s);
+      if (Array.isArray(s.steps)) walkHierarchyCallSteps(s.steps, visitor);
+      if (Array.isArray(s.branches)) {
+        for (const arm of s.branches) walkHierarchyCallSteps(arm?.steps, visitor);
+      }
+    }
+  }
+
   function buildCallerIndex(graph) {
     if (callerIndexCache && graph && typeof graph === "object" && callerIndexCache.has(graph)) {
       return callerIndexCache.get(graph);
     }
     const byId = new Map();
     const byFallback = new Map();
+    const seenExact = new Map();
+    const seenLine = new Map();
+
+    const addCallerRecord = (bucketMap, key, rec) => {
+      let arr = bucketMap.get(key);
+      if (!arr) {
+        arr = [];
+        bucketMap.set(key, arr);
+      }
+      const lineKey = `${key}|${rec.callerId || rec.callerName}|${rec.file}|${rec.line}`;
+      if (rec.column != null) {
+        const exactKey = `${lineKey}|${rec.column}`;
+        if (seenExact.has(exactKey)) {
+          const existing = seenExact.get(exactKey);
+          if ((!existing.bindings || existing.bindings.length === 0) && rec.bindings && rec.bindings.length > 0) {
+            existing.bindings = rec.bindings;
+          }
+          return;
+        }
+        const existingAtLine = seenLine.get(lineKey);
+        if (existingAtLine && existingAtLine.length === 1 && existingAtLine[0].column == null) {
+          const promoted = existingAtLine[0];
+          seenExact.delete(`${lineKey}|`);
+          promoted.column = rec.column;
+          if ((!promoted.bindings || promoted.bindings.length === 0) && rec.bindings && rec.bindings.length > 0) {
+            promoted.bindings = rec.bindings;
+          }
+          seenExact.set(exactKey, promoted);
+          return;
+        }
+        seenExact.set(exactKey, rec);
+        if (!seenLine.has(lineKey)) seenLine.set(lineKey, []);
+        seenLine.get(lineKey).push(rec);
+        arr.push(rec);
+        return;
+      }
+      const existingAtLine = seenLine.get(lineKey);
+      if (existingAtLine && existingAtLine.length > 0) {
+        if (rec.bindings && rec.bindings.length > 0 && (!existingAtLine[0].bindings || existingAtLine[0].bindings.length === 0)) {
+          existingAtLine[0].bindings = rec.bindings;
+        }
+        return;
+      }
+      const exactKey = `${lineKey}|`;
+      if (seenExact.has(exactKey)) return;
+      seenExact.set(exactKey, rec);
+      seenLine.set(lineKey, [rec]);
+      arr.push(rec);
+    };
+
+    const hDefs = graph && graph.hierarchy && Array.isArray(graph.hierarchy.definitions)
+      ? graph.hierarchy.definitions
+      : [];
+    for (const def of hDefs) {
+      if (!def || !def.id) continue;
+      walkHierarchyCallSteps(def.steps, (s) => {
+        if (s.status !== "resolved") return;
+        const rec = {
+          file: def.file,
+          callerName: def.qualname || def.name,
+          callerId: def.id,
+          line: s.line || def.line || 1,
+          column: Number.isInteger(s.column) ? s.column : null,
+          bindings: Array.isArray(s.bindings) ? s.bindings : [],
+        };
+        if (s.targetDefId) {
+          addCallerRecord(byId, s.targetDefId, rec);
+        } else if (s.targetFile && (s.targetName || s.label)) {
+          const cleanName = String(s.targetName || s.label).replace(/\(\)$/, "");
+          addCallerRecord(byFallback, `${s.targetFile}|${cleanName}`, rec);
+        }
+      });
+    }
+
     if (graph && Array.isArray(graph.files)) {
       for (const f of graph.files) {
         for (const c of f.callables || []) {
           const sites = collectCallSitesFromSteps(c.steps);
           for (const s of sites) {
+            if (s.status !== "resolved") continue;
             const rec = {
-              file: f.path,
-              callerName: c.qualname,
+              file: f.path || f.id,
+              callerName: c.qualname || c.name,
               callerId: c.id,
-              line: s.line,
+              line: s.line || c.line || 1,
+              column: Number.isInteger(s.column) ? s.column : null,
               bindings: s.bindings || [],
             };
             if (s.targetCallableId) {
-              let arr = byId.get(s.targetCallableId);
-              if (!arr) {
-                arr = [];
-                byId.set(s.targetCallableId, arr);
-              }
-              if (arr.length < 20) arr.push(rec);
+              addCallerRecord(byId, s.targetCallableId, rec);
             } else if (s.targetFile && s.target) {
-              const fk = `${s.targetFile}|${s.target}`;
-              let arr = byFallback.get(fk);
-              if (!arr) {
-                arr = [];
-                byFallback.set(fk, arr);
-              }
-              if (arr.length < 20) arr.push(rec);
+              const cleanName = String(s.target).replace(/\(\)$/, "");
+              addCallerRecord(byFallback, `${s.targetFile}|${cleanName}`, rec);
             }
           }
         }
       }
     }
+
+    const sortRecs = (a, b) =>
+      (a.file < b.file ? -1 : a.file > b.file ? 1 : 0) ||
+      (a.line || 0) - (b.line || 0) ||
+      (a.column || 0) - (b.column || 0) ||
+      (a.callerName < b.callerName ? -1 : a.callerName > b.callerName ? 1 : 0) ||
+      (a.callerId < b.callerId ? -1 : a.callerId > b.callerId ? 1 : 0);
+    for (const arr of byId.values()) arr.sort(sortRecs);
+    for (const arr of byFallback.values()) arr.sort(sortRecs);
+
     const idx = { byId, byFallback };
     if (callerIndexCache && graph && typeof graph === "object") {
       callerIndexCache.set(graph, idx);
@@ -1046,19 +1159,73 @@
     return idx;
   }
 
-  function findCallersOfCallable(graph, callableId, fileId, callableName) {
-    if (!graph || !Array.isArray(graph.files)) return [];
+  function invalidateCallerIndex(graph) {
+    if (callerIndexCache && graph && typeof graph === "object") {
+      callerIndexCache.delete(graph);
+    }
+  }
+
+  function findCallersOfCallable(graph, callableId, fileId, callableQualname) {
+    if (!graph) return [];
     const idx = buildCallerIndex(graph);
     const direct = idx.byId.get(callableId);
     if (direct && direct.length > 0) return direct;
-    const fb = idx.byFallback.get(`${fileId}|${callableName}`);
+    if (!fileId || !callableQualname) return [];
+    const fb = idx.byFallback.get(`${fileId}|${callableQualname}`);
     return fb || [];
+  }
+
+  function collectOutgoingCallSites(callable, graph) {
+    const out = [];
+    const seen = new Set();
+    const seenLines = new Set();
+    const hDef = graph && graph.hierarchy && Array.isArray(graph.hierarchy.definitions)
+      ? graph.hierarchy.definitions.find((d) => d && d.id === callable.id)
+      : null;
+    if (hDef) {
+      walkHierarchyCallSteps(hDef.steps, (s) => {
+        const tgtName = s.targetName || String(s.label || "").replace(/\(\)$/, "");
+        const rec = {
+          line: s.line || callable.line || 1,
+          column: Number.isInteger(s.column) ? s.column : null,
+          target: tgtName,
+          status: s.status || "unresolved",
+          targetFile: s.targetFile || null,
+          targetCallableId: s.targetDefId || null,
+          targetLine: s.targetLine || null,
+          targetColumn: s.targetColumn || null,
+          isClass: Boolean(s.isClass),
+          evidenceSource: s.evidenceSource || null,
+          bindings: Array.isArray(s.bindings) ? s.bindings : [],
+        };
+        const tid = rec.targetCallableId || rec.target;
+        const key = `${rec.line}|${rec.column || ""}|${tid}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          seenLines.add(`${rec.line}|${tid}`);
+          out.push(rec);
+        }
+      });
+    }
+    for (const c of collectCallSitesFromSteps(callable.steps)) {
+      const tid = c.targetCallableId || String(c.target || "").replace(/\(\)$/, "");
+      const col = Number.isInteger(c.column) ? c.column : null;
+      const lineKey = `${c.line || 1}|${tid}`;
+      if (col == null && seenLines.has(lineKey)) continue;
+      const key = `${c.line || 1}|${col || ""}|${tid}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(c);
+      }
+    }
+    return out;
   }
 
   function presentCallable(callable, file, graph, options = {}) {
     const level = normalizeLevel(options.level);
-    const callers = findCallersOfCallable(graph, callable.id, file.id, callable.name);
-    const callSites = collectCallSitesFromSteps(callable.steps);
+    const callers = findCallersOfCallable(graph, callable.id, file.id, callable.qualname || callable.name);
+    const partialScan = isGraphIncomplete(graph, file);
+    const callSites = collectOutgoingCallSites(callable, graph);
     const params = callable.params || [];
     const visibleParams = params.filter((p) => p.name !== "self" && p.name !== "cls");
     const returnsList = callable.returnsList || [];
@@ -1073,26 +1240,38 @@
           ? `Works directly on the current ${formatReadableName(callable.ownerClass)} item (no extra inputs needed).`
           : "Does not require any inputs to be passed in.";
 
-      const numberedSteps = (callable.steps || []).slice(0, 12).map((s, idx) => ({
-        number: idx + 1,
-        text: describeOpBeginner(s, { language: file && file.language }),
-        evidence: `${s.target && s.expr && (s.kind === "assign" || s.kind === "attr_write") ? `${s.target} = ${s.expr}` : s.expr || s.condition || s.iterExpr || s.name || s.kind} · line ${s.line}`,
-        filePath: file.path,
-        line: s.line,
-        targetCallableId: s.call?.targetCallableId || null,
-        targetFile: s.call?.targetFile || null,
-        targetLine: s.call?.targetLine || null,
-        targetColumn: s.call?.targetColumn || null,
-      }));
+      const numberedSteps = (callable.steps || []).slice(0, 12).map((s, idx) => {
+        const navCall = (s.call && s.call.targetCallableId ? s.call : null)
+          || callSites.find((cs) => cs.line === s.line && cs.targetCallableId)
+          || s.call;
+        return {
+          number: idx + 1,
+          text: describeOpBeginner(s, { language: file && file.language }),
+          evidence: `${s.target && s.expr && (s.kind === "assign" || s.kind === "attr_write") ? `${s.target} = ${s.expr}` : s.expr || s.condition || s.iterExpr || s.name || s.kind} · line ${s.line}`,
+          filePath: file.path,
+          line: s.line,
+          targetCallableId: navCall?.targetCallableId || null,
+          targetFile: navCall?.targetFile || null,
+          targetLine: navCall?.targetLine || null,
+          targetColumn: navCall?.targetColumn || null,
+        };
+      });
 
       const outputText = buildBeginnerOutputsSummary(callable);
 
       const nextParts = [];
       if (callers.length > 0) {
-        const callerLabels = Array.from(new Set(callers.map((c) => formatTargetWords(c.callerName)))).slice(0, 2);
-        nextParts.push(`Called by ${joinNaturalList(callerLabels)}.`);
+        const callerLabels = Array.from(new Set(callers.map((c) => formatTargetWords(c.callerName))));
+        const callerText = callerLabels.length <= 3
+          ? joinNaturalList(callerLabels)
+          : `${joinNaturalList(callerLabels.slice(0, 2))}, and ${callerLabels.length - 2} more`;
+        nextParts.push(`Called by ${callerText}.`);
       } else {
-        nextParts.push("No other part of this scanned project calls this directly.");
+        nextParts.push(
+          partialScan
+            ? "No direct callers observed in the traced calls (this scan or call resolution is partial)."
+            : "No direct callers observed in the traced static/provider calls (runtime or dynamic callers are not ruled out)."
+        );
       }
       const resolvedOut = callSites.find((c) => c.status === "resolved" && c.targetCallableId);
       if (resolvedOut) {
@@ -1127,17 +1306,22 @@
       const externalCalls = callSites.filter((c) => c.status === "external");
       const boundaryCalls = callSites.filter((c) => c.status === "dynamic" || c.status === "unresolved");
 
-      const numberedSteps = (callable.steps || []).slice(0, 16).map((s, idx) => ({
-        number: idx + 1,
-        text: describeOpDeveloper(s),
-        evidence: `${file.path}:${s.line}`,
-        filePath: file.path,
-        line: s.line,
-        targetCallableId: s.call?.targetCallableId || null,
-        targetFile: s.call?.targetFile || null,
-        targetLine: s.call?.targetLine || null,
-        targetColumn: s.call?.targetColumn || null,
-      }));
+      const numberedSteps = (callable.steps || []).slice(0, 16).map((s, idx) => {
+        const navCall = (s.call && s.call.targetCallableId ? s.call : null)
+          || callSites.find((cs) => cs.line === s.line && cs.targetCallableId)
+          || s.call;
+        return {
+          number: idx + 1,
+          text: describeOpDeveloper(s),
+          evidence: `${file.path}:${s.line}`,
+          filePath: file.path,
+          line: s.line,
+          targetCallableId: navCall?.targetCallableId || null,
+          targetFile: navCall?.targetFile || null,
+          targetLine: navCall?.targetLine || null,
+          targetColumn: navCall?.targetColumn || null,
+        };
+      });
 
       const editPoints = [];
       if (visibleParams.length > 0) editPoints.push({ label: "Signature / inputs", line: callable.line });
@@ -1158,8 +1342,15 @@
             ? `Mutates ${(file && (file.language === "javascript" || file.language === "typescript" || file.language === "java")) ? "this" : "self"} fields: ${callable.writesFields.map((f) => `${(file && (file.language === "javascript" || file.language === "typescript" || file.language === "java")) ? "this" : "self"}.${f}`).join(", ")}`
             : `Implicit ${(file && (file.language === "javascript" || file.language === "typescript")) ? "undefined" : (file && file.language === "java") ? "void" : "None"} return`,
         collaboratorsSummary: [
-          callers.length ? `Callers (${callers.length}): ${callers.slice(0, 4).map((c) => `${c.callerName} (${c.file}:${c.line})`).join(", ")}` : "Callers: none in scanned workspace",
+          callers.length
+            ? `Callers (${callers.length} site${callers.length === 1 ? "" : "s"}): ${callers.slice(0, 6).map((c) => `${c.callerName} (${c.file}:${c.line}${c.column ? `:${c.column}` : ""})`).join(", ")}${callers.length > 6 ? `, +${callers.length - 6} more` : ""}`
+            : partialScan
+            ? "Callers: none observed in traced calls (scan or resolution is partial)"
+            : "Callers: none observed in traced static/provider calls",
           resolvedCalls.length ? `Calls: ${Array.from(new Set(resolvedCalls.map((c) => c.target))).slice(0, 5).join(", ")}` : "",
+          resolvedCalls.some((c) => c.evidenceSource)
+            ? `VS Code reconciled: ${Array.from(new Set(resolvedCalls.filter((c) => c.evidenceSource).map((c) => `${c.target} (${c.evidenceSource})`))).slice(0, 5).join(", ")}`
+            : "",
           externalCalls.length ? `Stdlib/builtins: ${Array.from(new Set(externalCalls.map((c) => c.target))).slice(0, 5).join(", ")}` : "",
           boundaryCalls.length ? `Unresolved/Dynamic: ${boundaryCalls.map((c) => `${c.target} (L${c.line})`).slice(0, 4).join(", ")}` : "",
         ].filter(Boolean),
@@ -1182,7 +1373,8 @@
 
     const bindingsSummary = callSites.slice(0, 8).map((c) => {
       const b = c.bindings && c.bindings.length ? `(${c.bindings.join(", ")})` : "()";
-      return `L${c.line}: ${c.target}${b} [${c.status}]`;
+      const srcNote = c.evidenceSource ? ` · ${c.evidenceSource}` : "";
+      return `L${c.line}: ${c.target}${b} [${c.status}${srcNote}]`;
     });
 
     const branches = (callable.steps || []).filter((s) => s.kind === "branch");
@@ -1195,7 +1387,7 @@
       bindingsSummary,
       branchesSummary: branches.map((b) => `L${b.line}: if (${b.condition}) -> ${b.hasElse ? "2 branches (possible)" : "1 branch + fallthrough (possible)"}`),
       limitsSummary: `unresolved=${limits.unresolvedCount || 0}, dynamic=${limits.dynamicCount || 0}, ops=${(callable.steps || []).length}/${limits.totalTopOps || (callable.steps || []).length}${limits.stepsTruncated ? " (truncated)" : ""}`,
-      nextSummary: `Inspect ${callSites.length} call site(s) and ${callers.length} incoming caller(s).`,
+      nextSummary: `Inspect ${callSites.length} call site(s); ${callers.length} observed direct incoming site(s)${partialScan ? " (partial scan)" : ""}.`,
       callers,
       callSites,
     };
@@ -1251,8 +1443,8 @@
     };
   }
 
-  const DIAG_ERROR_HEX = "#ef4444";
-  const DIAG_WARN_HEX = "#f59e0b";
+  const DIAG_ERROR_HEX = "#ea7676";
+  const DIAG_WARN_HEX = "#e0ae52";
   const DIAG_ERROR_OKLAB = srgbHexToOklab(DIAG_ERROR_HEX);
   const DIAG_WARN_OKLAB = srgbHexToOklab(DIAG_WARN_HEX);
   const MIN_DIAG_ERR_DIST = 0.22;
@@ -1330,8 +1522,8 @@
     ) {
       return cand;
     }
-    const pastelL = Math.max(cand.L, 0.87);
-    const pastelC = Math.min(cand.C, 0.095);
+    const pastelL = Math.min(0.92, 0.89 + Math.max(0, cand.L - 0.64) * 0.12);
+    const pastelC = Math.min(cand.C, 0.045 + cand.C * 0.2);
     return oklchToSrgbHex(pastelL, pastelC, cand.H);
   }
 
@@ -1339,7 +1531,7 @@
     const idx = Math.max(0, slotIdx | 0);
     const h = (FULL_WHEEL_START_HUE + radicalInverse2(idx) * 360) % 360;
     const l = idx < 8 ? 0.78 : 0.64 + radicalInverse(idx, 3) * 0.24;
-    const c = idx < 8 ? 0.145 : 0.075 + radicalInverse(idx, 5) * 0.105;
+    const c = idx < 8 ? 0.1 : 0.06 + radicalInverse(idx, 5) * 0.07;
     return avoidDiagnosticLookalike(oklchToSrgbHex(l, c, h));
   }
 
@@ -1499,6 +1691,7 @@
     describeOpDeveloper,
     describeOpExpert,
     collectCallSitesFromSteps,
+    invalidateCallerIndex,
     findCallersOfCallable,
     presentCallable,
     radicalInverse2,

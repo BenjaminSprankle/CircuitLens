@@ -37,6 +37,10 @@
 
   const state = {
     experienceLevel: dfApi.normalizeLevel(savedWebviewState && savedWebviewState.experienceLevel),
+    // The page loads locked. Only the active scan's result unlocks it.
+    busy: true,
+    lockSeq: 0,
+    activeScanId: 0,
     graph: null,
     dfIndex: null,
     searchIndex: null,
@@ -58,8 +62,8 @@
     circuitNeedsRender: false,
     circuitNeedsPreserveTransform: false,
     circuitViewportSize: null,
-    wireMode: savedWebviewState && savedWebviewState.wireMode === "detailed" ? "detailed" : "simple",
-    flowEnabled: false,
+    wireMode: savedWebviewState && savedWebviewState.wireMode === "simple" ? "simple" : "detailed",
+    flowEnabled: true,
     minimapEnabled: false,
     inspectorOpen: false,
     selectedId: null,
@@ -110,6 +114,19 @@
     hierNodesByPathKey: new Map(),
     lastHierarchyModel: null,
     hierUserTransformed: false,
+    hierRowW: 1000,
+    hierColumns: 4,
+    hierWrapped: false,
+    // Set while Fit shows a whole map below readable size.
+    circuitOverview: false,
+    hierOverview: false,
+    readableMin: 0.82,
+    hierReadableMin: 0.9,
+    cardLinks: new Map(),
+    totalLinkCount: 0,
+    inspectorItemKey: null,
+    inspectorScrollReset: false,
+    hierDetailItemKey: null,
     scanGeneration: 0,
     limitsReqSeq: 0,
     pendingInspectOmitted: null,
@@ -117,6 +134,13 @@
   };
 
   const els = {
+    app: document.getElementById("app"),
+    scanStatus: document.getElementById("scan-status"),
+    scanBar: document.getElementById("scan-bar"),
+    scanFill: document.getElementById("scan-fill"),
+    scanPercent: document.getElementById("scan-percent"),
+    scanPhase: document.getElementById("scan-phase"),
+    scanCount: document.getElementById("scan-count"),
     viewport: document.getElementById("board-viewport"),
     panelCircuitMap: document.getElementById("panel-circuit-map"),
     panelHierarchy: document.getElementById("panel-hierarchy"),
@@ -142,6 +166,9 @@
     svg: document.getElementById("circuit-svg"),
     levelSwitch: document.getElementById("level-switch"),
     btnBack: document.getElementById("btn-back"),
+    btnLevel: document.getElementById("btn-level"),
+    levelPopover: document.getElementById("level-popover"),
+    levelCurrent: document.getElementById("level-current"),
     btnView: document.getElementById("btn-view"),
     viewPopover: document.getElementById("view-popover"),
     btnWireMode: document.getElementById("btn-wire-mode"),
@@ -158,6 +185,8 @@
     btnZoomIn: document.getElementById("btn-zoom-in"),
     btnZoomOut: document.getElementById("btn-zoom-out"),
     zoomReadout: document.getElementById("zoom-readout"),
+    zoomState: document.getElementById("zoom-state"),
+    hierZoomState: document.getElementById("hier-zoom-state"),
     searchInput: document.getElementById("search-input"),
     searchResults: document.getElementById("search-results"),
     minimapSvg: document.getElementById("minimap-svg"),
@@ -185,9 +214,100 @@
   let panAnimFrame = null;
 
   function post(message) {
+    if (state.busy && message.type !== "ready") return;
     if (vscode) {
       vscode.postMessage(message);
     }
+  }
+
+  const SCAN_PHASES = {
+    starting: "Starting scan",
+    invalidated: "Source changed. Updating map",
+    discovering: "Finding files",
+    checking: "Checking language tools",
+    analyzing: "Analyzing files",
+    building: "Building map",
+  };
+
+  function showScanProgress({ phase, completed, total, unit }) {
+    if (!els.scanBar) return;
+    const label = SCAN_PHASES[phase] || SCAN_PHASES.starting;
+    // The phase is a live region, so only write it when it changes.
+    if (els.scanPhase.textContent !== label) els.scanPhase.textContent = label;
+    els.scanCount.textContent = total > 0 ? `${completed} of ${total} ${unit}` : "";
+    const measured = unit === "files" && total > 0;
+    const percent = measured ? Math.floor((completed / total) * 100) : 0;
+    els.scanBar.classList.toggle("indeterminate", !measured);
+    els.scanPercent.textContent = measured ? `${percent}%` : "";
+    els.scanFill.style.transform = `scaleX(${measured ? completed / total : 0})`;
+    if (measured) els.scanBar.setAttribute("aria-valuenow", String(percent));
+    else els.scanBar.removeAttribute("aria-valuenow");
+  }
+
+  /** Lock or unlock every CircuitLens interaction. VS Code itself is unaffected. */
+  function setBusy(busy, phase = "starting") {
+    if (busy) {
+      showScanProgress({ phase });
+      if (!state.busy) {
+        state.lockSeq += 1;
+        els.searchInput.value = "";
+        renderSearchResults("");
+        closeMenus();
+        cancelEnsureNodeVisible();
+        if (panAnimFrame) cancelAnimationFrame(panAnimFrame);
+        panAnimFrame = null;
+        document.activeElement?.blur?.();
+      }
+    }
+    state.busy = busy;
+    if (els.app) {
+      els.app.inert = busy;
+      els.app.setAttribute("aria-busy", String(busy));
+    }
+    els.scanStatus?.classList.toggle("hidden", !busy);
+  }
+
+  function requestRescan() {
+    if (state.busy) return;
+    post({ type: "refresh" });
+    setBusy(true);
+  }
+
+  /** After a failed scan the previous map no longer matches the host. Remove it. */
+  function clearStaleMap() {
+    closeInspector();
+    state.graph = null;
+    state.sharedIndex = null;
+    state.searchIndex = null;
+    state.dfIndex = null;
+    state.diagnostics = [];
+    state.diagnosticsMeta = null;
+    state.virtualMap = null;
+    state.currentPositions = new Map();
+    state.currentVisibleEdges = [];
+    state.hierPositions = new Map();
+    state.hierNodesByPathKey = new Map();
+    state.lastHierarchyModel = null;
+    state.hierarchySelectedPathKey = null;
+    state.hierarchySelectedItem = null;
+    state.hierarchyDetailMode = null;
+    state.hierarchyNeedsRender = true;
+    state.navigation = {
+      view: "workspace",
+      activeFileId: null,
+      breadcrumbs: [{ label: "Workspace Map", view: "workspace", fileId: null }],
+    };
+    els.svg.innerHTML = "";
+    els.minimapSvg.innerHTML = "";
+    if (els.hierarchyTree) els.hierarchyTree.innerHTML = "";
+    els.hierarchyDetail?.classList.add("closed");
+    els.hierarchyCapsBanner?.classList.add("hidden");
+    els.langFilterBar?.classList.add("hidden");
+    els.providerNotice?.classList.add("hidden");
+    els.breadcrumbs.innerHTML = "";
+    els.btnBack.classList.add("hidden");
+    syncWebPageControls({ active: false });
+    updateIssuesNav();
   }
 
   function svgEl(tag, attrs = {}, text = null) {
@@ -267,16 +387,44 @@
     const pill = btn.querySelector('[data-role="value"]');
     if (pill) pill.textContent = label;
     btn.classList.toggle("active", Boolean(active));
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  /** The inspector takes canvas width. Record the new size so it does not count as a window resize and refit the map. */
+  function noteViewportSize() {
+    const rect = els.viewport.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) state.circuitViewportSize = { width: rect.width, height: rect.height };
   }
 
   function openInspector() {
+    const cls = els.inspector.classList;
+    state.inspectorJustOpened = cls.contains("closed") || cls.contains("pending");
     state.inspectorOpen = true;
-    els.inspector.classList.remove("closed");
+    cls.remove("closed");
     els.viewport.classList.add("inspector-open");
+    noteViewportSize();
+    flushInspectorScroll();
+  }
+
+  /** Name the item the inspector shows. A different item starts at the top. Updates to the same item keep the scroll. */
+  function markInspectorItem(key) {
+    if (state.inspectorItemKey === key) return;
+    state.inspectorItemKey = key;
+    state.inspectorScrollReset = true;
+    flushInspectorScroll();
+  }
+
+  /** A hidden panel ignores scrollTop, so the reset waits until the panel shows. */
+  function flushInspectorScroll() {
+    const cls = els.inspector.classList;
+    if (!state.inspectorScrollReset || cls.contains("closed") || cls.contains("pending")) return;
+    state.inspectorScrollReset = false;
+    els.inspectorBody.scrollTop = 0;
   }
 
   function closeInspector() {
     cancelEnsureNodeVisible();
+    state.inspectorItemKey = null;
     state.inspectorOpen = false;
     state.selectedId = null;
     state.activeDiagId = null;
@@ -288,6 +436,7 @@
     state.lastSelectionContext = null;
     els.inspector.classList.add("closed");
     els.viewport.classList.remove("inspector-open");
+    noteViewportSize();
     clearTraceHighlight();
     updateSelectionClasses();
     updateIssuesNav();
@@ -299,15 +448,19 @@
       ensureVisibleTimer = null;
     }
     els.inspector.classList.remove("pending");
+    flushInspectorScroll();
   }
 
   function scheduleEnsureNodeVisible(nodeId, targetId = null) {
     cancelEnsureNodeVisible();
-    // Leave the original click target exposed until a possible second click.
-    els.inspector.classList.add("pending");
+    // Keep the canvas still until a possible second click. An open inspector already has its space.
+    if (state.inspectorJustOpened) els.inspector.classList.add("pending");
+    noteViewportSize();
     ensureVisibleTimer = setTimeout(() => {
       ensureVisibleTimer = null;
       els.inspector.classList.remove("pending");
+      flushInspectorScroll();
+      noteViewportSize();
       ensureNodeVisible(nodeId, targetId);
     }, 320);
   }
@@ -346,7 +499,7 @@
   }
 
   function getSafeViewportRect() {
-    return getCanvasSafeRect(els.viewport, els.inspector, state.inspectorOpen, 52);
+    return getCanvasSafeRect(els.viewport, els.inspector, state.inspectorOpen, 20);
   }
 
   function computeVisiblePanDelta(pos, transform, safe) {
@@ -471,13 +624,51 @@
     }
   }
 
+  /** Grid dots show at readable sizes and strengthen when zoomed in. CSS fades them out in an overview. */
+  function syncGridDots(vpEl, transform) {
+    if (!vpEl) return;
+    vpEl.classList.toggle("show-grid", transform.scale >= 0.8);
+    vpEl.classList.toggle("grid-near", transform.scale >= 1.1);
+  }
+
+  /** An overview is a Fit result below readable size, or any zoom too small to read. */
+  function isOverviewScale(flag, scale, readableMin) {
+    return scale < readableMin - 0.01 && (flag || scale < readableMin / 2);
+  }
+
+  /** In an overview the Fit button offers the way back to readable size. */
+  function syncFitControl(btn, stateEl, overview) {
+    if (!btn) return;
+    btn.textContent = overview ? "Readable" : "Fit";
+    btn.title = overview
+      ? "Return to a readable size and keep the selected item in view"
+      : "Fit the whole map in view";
+    btn.setAttribute("aria-label", btn.title);
+    btn.classList.toggle("is-reset", overview);
+    if (stateEl) stateEl.classList.toggle("hidden", !overview);
+  }
+
+  function syncCircuitOverview() {
+    state.circuitOverview = isOverviewScale(state.circuitOverview, state.transform.scale, state.readableMin);
+    syncFitControl(els.btnFit, els.zoomState, state.circuitOverview);
+  }
+
+  function syncHierOverview() {
+    state.hierOverview = isOverviewScale(state.hierOverview, state.hierTransform.scale, state.hierReadableMin);
+    syncFitControl(els.btnHierFit, els.hierZoomState, state.hierOverview);
+  }
+
   function applyViewportTransform() {
     const rect = els.viewport.getBoundingClientRect();
     if (rect.width > 0 && rect.height > 0) state.circuitViewportSize = { width: rect.width, height: rect.height };
     applyWorldTransform(els.svg, "#circuit-world", state.transform, els.zoomReadout);
+    syncGridDots(els.viewport, state.transform);
+    syncCircuitOverview();
     updateMinimapViewport();
     if (state.virtualMap) {
       scheduleVirtualSync();
+    } else if (flowDensity() !== syncedFlowDensity) {
+      syncFlowPulses();
     }
   }
 
@@ -513,10 +704,22 @@
     applyViewportTransform();
   }
 
+  function edgeKey(edge) {
+    return edge.id || `${edge.source}->${edge.target}:${edge.kind}:${edge.line || 1}:${edge.label}`;
+  }
+
   function pickReadableAutoFocusNodeId() {
     const positions = state.currentPositions;
     if (!positions || positions.size === 0) return null;
-    if (state.selectedId && positions.has(state.selectedId)) return state.selectedId;
+    if (state.selectedId) {
+      if (positions.has(state.selectedId)) return state.selectedId;
+      // A selected wire or label is found through its card.
+      const edge = (state.currentVisibleEdges || []).find((e) => edgeKey(e) === state.selectedId);
+      if (edge && positions.has(edge.source)) return edge.source;
+      const loose = [...(state.currentDanglingWires || []), ...(state.currentUnknownWires || [])]
+        .find((w) => w.spec.id === state.selectedId);
+      if (loose && positions.has(loose.spec.anchorId)) return loose.spec.anchorId;
+    }
 
     if (state.navigation.view === "file") {
       const file = (state.graph?.files || []).find((f) => f.id === state.navigation.activeFileId);
@@ -570,12 +773,6 @@
     const overview = Boolean(opts && opts.overview);
     const safe = getSafeViewportRect();
     const bounds = state.contentBounds || { minX: 0, minY: 0, width: 1200, height: 800 };
-    if (overview) {
-      fitBoundsToTransform(safe, bounds, state.transform, 1.25, 0);
-      applyViewportTransform();
-      return;
-    }
-
     const availW = Math.max(1, safe.right - safe.left);
     const availH = Math.max(1, safe.bottom - safe.top);
     const boxW = Math.max(1, bounds.width);
@@ -589,8 +786,10 @@
       if (firstPos && firstPos.w > 0) refChipW = firstPos.w;
     }
     const readableMin = availW < refChipW * 0.9 ? Math.max(0.5, (availW - 8) / refChipW) : 0.82;
+    state.readableMin = readableMin;
+    state.circuitOverview = overview;
 
-    if (rawScale >= readableMin) {
+    if (overview || rawScale >= readableMin) {
       fitBoundsToTransform(safe, bounds, state.transform, 1.25, 0);
       applyViewportTransform();
       return;
@@ -628,6 +827,80 @@
 
   function applyHierarchyTransform() {
     applyWorldTransform(els.hierarchyTree, "#hierarchy-world", state.hierTransform, els.hierZoomReadout);
+    syncGridDots(els.hierarchyTreeScroll, state.hierTransform);
+    syncHierOverview();
+  }
+
+  const HIER_CARD_W = 228;
+  const HIER_CARD_GAP = 28;
+  const HIER_PAD_X = 36;
+
+  function hierReadableScale(availW) {
+    return availW < HIER_CARD_W ? Math.max(0.55, (availW - 8) / HIER_CARD_W) : 0.9;
+  }
+
+  /** Row width, in diagram units, that fits the hierarchy canvas at readable size. The path inspector has its own space. */
+  function measureHierRowWidth() {
+    const rect = els.hierarchyTreeScroll?.getBoundingClientRect();
+    if (!rect || !rect.width || !rect.height) return state.hierRowW;
+    const availW = Math.max(1, rect.width - 40);
+    return Math.max(HIER_CARD_W, Math.floor(availW / hierReadableScale(availW)) - HIER_PAD_X * 2);
+  }
+
+  const hierColumnsFor = (rowW) => Math.max(1, Math.floor((rowW + HIER_CARD_GAP) / (HIER_CARD_W + HIER_CARD_GAP)));
+
+  function syncHierColumns() {
+    state.hierRowW = measureHierRowWidth();
+    state.hierColumns = hierColumnsFor(state.hierRowW);
+  }
+
+  let hierReflowTimer = null;
+
+  /** Reflow after the canvas width settles. The delay keeps the cards in place for a double click. */
+  function scheduleHierReflow() {
+    clearTimeout(hierReflowTimer);
+    hierReflowTimer = null;
+    if (!state.graph || state.activeTab !== "hierarchy" || state.hierarchyNeedsRender) return;
+    const rowW = measureHierRowWidth();
+    if (hierColumnsFor(rowW) === state.hierColumns) return;
+    // A small tree that still fits stays exactly where it is.
+    if (!state.hierWrapped && state.hierBounds.width - HIER_PAD_X * 2 <= rowW) return;
+    hierReflowTimer = setTimeout(() => {
+      hierReflowTimer = null;
+      if (state.busy || !state.graph || state.activeTab !== "hierarchy") return;
+      if (hierColumnsFor(measureHierRowWidth()) === state.hierColumns) return;
+      reflowHierarchy();
+    }, 320);
+  }
+
+  function reflowHierarchy() {
+    const key = state.hierarchySelectedPathKey;
+    const before = key ? state.hierPositions.get(key) : null;
+    const focusedKey = els.hierarchyTree.contains?.(document.activeElement) ? document.activeElement.dataset.pathKey : null;
+    renderHierarchyView();
+    const after = before ? state.hierPositions.get(key) : null;
+    if (state.hierOverview || (!after && !state.hierUserTransformed)) {
+      fitHierarchyViewport(state.hierOverview);
+    } else {
+      if (after) state.hierTransform.y += (before.y - after.y) * state.hierTransform.scale;
+      centerHierarchyX();
+      applyHierarchyTransform();
+      if (after) ensureHierNodeVisible(key);
+    }
+    if (focusedKey) focusHierCard(focusedKey);
+  }
+
+  function focusHierCard(pathKey) {
+    const el = Array.from(els.hierarchyTree.querySelectorAll('[role="treeitem"]')).find((item) => item.dataset.pathKey === pathKey);
+    el?.focus?.({ preventScroll: true });
+  }
+
+  /** Center the tree when its full width fits the canvas. */
+  function centerHierarchyX() {
+    const safe = getCanvasSafeRect(els.hierarchyTreeScroll, els.hierarchyDetail, isHierarchyDrawerOpen(), 20);
+    const width = state.hierBounds.width * state.hierTransform.scale;
+    if (width > safe.right - safe.left + 1) return;
+    state.hierTransform.x = (safe.left + safe.right) / 2 - safe.vp.left - width / 2;
   }
 
   function isHierarchyDrawerOpen() {
@@ -641,10 +914,16 @@
   function fitHierarchyViewport(overview = false) {
     const safe = getCanvasSafeRect(els.hierarchyTreeScroll, els.hierarchyDetail, isHierarchyDrawerOpen(), 20);
     const availW = Math.max(1, safe.right - safe.left);
-    const autoMin = availW < 228 ? Math.max(0.55, (availW - 8) / 228) : 0.9;
-    const minScale = overview ? 0 : autoMin;
-    fitBoundsToTransform(safe, state.hierBounds, state.hierTransform, 1.05, minScale);
+    const availH = Math.max(1, safe.bottom - safe.top);
+    state.hierReadableMin = hierReadableScale(availW);
+    state.hierOverview = overview;
+    fitBoundsToTransform(safe, state.hierBounds, state.hierTransform, 1.05, overview ? 0 : state.hierReadableMin);
     applyHierarchyTransform();
+    // A readable fit starts at the top left. Bring the selected card, or the first root, into view.
+    const { scale } = state.hierTransform;
+    if (!overview && (state.hierBounds.width * scale > availW || (state.hierarchySelectedPathKey && state.hierBounds.height * scale > availH))) {
+      ensureHierNodeVisible(state.hierarchySelectedPathKey || state.hierPositions.keys().next().value);
+    }
   }
 
   function ensureHierNodeVisible(pathKey) {
@@ -654,35 +933,25 @@
     let targetRect = pos;
     const node = state.hierNodesByPathKey ? state.hierNodesByPathKey.get(pathKey) : null;
     if (node && node.expanded && Array.isArray(node.children) && node.children.length > 0) {
-      const firstChild = node.children.find((ch) => state.hierPositions.has(ch.id));
-      const childPos = firstChild ? state.hierPositions.get(firstChild.id) : null;
-      if (childPos) {
+      const kids = node.children.map((ch) => state.hierPositions.get(ch.id)).filter(Boolean);
+      if (kids.length > 0) {
         const s = Math.max(0.1, state.hierTransform.scale || 1);
         const safeWorldW = Math.max(1, (safe.right - safe.left) / s);
         const safeWorldH = Math.max(1, (safe.bottom - safe.top) / s);
-        const fullW = childPos.x + childPos.w - pos.x;
-        const minTop = Math.min(pos.y, childPos.y);
-        const maxBottom = Math.max(pos.y + pos.h, childPos.y + childPos.h);
-        const useCombinedY = maxBottom - minTop <= safeWorldH;
-        const targetY = useCombinedY ? minTop : pos.y;
-        const targetH = useCombinedY ? maxBottom - minTop : pos.h;
-        if (fullW <= safeWorldW) {
-          targetRect = { x: pos.x, y: targetY, w: fullW, h: targetH };
-        } else {
-          // Keep clicked card + outgoing child arrow (+ visible start of child card) in narrow panels
-          const arrowEndX = childPos.x;
-          const childPreviewW = Math.min(childPos.w, 120);
-          const desiredRight = arrowEndX + childPreviewW;
-          if (desiredRight - pos.x <= safeWorldW) {
-            targetRect = { x: pos.x, y: targetY, w: Math.min(fullW, safeWorldW), h: targetH };
-          } else if (arrowEndX - pos.x <= safeWorldW) {
-            targetRect = { x: pos.x, y: targetY, w: arrowEndX - pos.x, h: targetH };
-          } else {
-            // Even narrower: prioritize right half of clicked card + arrow + child start
-            const rightSpan = Math.min(safeWorldW, arrowEndX + 48 - pos.x);
-            targetRect = { x: Math.max(pos.x, arrowEndX + 48 - rightSpan), y: pos.y, w: rightSpan, h: pos.h };
-          }
-        }
+        const center = (r) => r.x + r.w / 2;
+        const nearest = kids.reduce((best, k) =>
+          Math.abs(center(k) - center(pos)) < Math.abs(center(best) - center(pos)) ? k : best);
+        const spanTo = (list) => {
+          const x = Math.min(pos.x, ...list.map((k) => k.x));
+          const right = Math.max(pos.x + pos.w, ...list.map((k) => k.x + k.w));
+          const bottom = Math.max(...list.map((k) => k.y + k.h));
+          return { x, y: pos.y, w: right - x, h: bottom - pos.y };
+        };
+        // Prefer the whole row of children, then the first child, then the one closest below.
+        // In a short panel keep the clicked card and the arrow into its child.
+        targetRect =
+          [kids, [kids[0]], [nearest]].map(spanTo).find((r) => r.w <= safeWorldW && r.h <= safeWorldH) ||
+          { x: pos.x, y: pos.y, w: pos.w, h: Math.max(pos.h, Math.min(safeWorldH, nearest.y + 24 - pos.y)) };
       }
     }
     const { dx, dy } = computeVisiblePanDelta(targetRect, state.hierTransform, safe);
@@ -791,8 +1060,9 @@
     applyViewportTransform();
   }
 
-  const PROBLEM_ERROR_COLOR = "#ef4444";
-  const PROBLEM_WARNING_COLOR = "#f59e0b";
+  const PROBLEM_ERROR_COLOR = "#ea7676";
+  const PROBLEM_WARNING_COLOR = "#e0ae52";
+  const WIRE = relations.wireColors;
 
   function getRuntimeOpts() {
     const tOpts = (typeof window !== "undefined" && window.__CIRCUITLENS_TEST_OPTS__) || {};
@@ -888,7 +1158,7 @@
     if (presApi && typeof presApi.candidateSourceColorAtSlot === "function") {
       return presApi.candidateSourceColorAtSlot(hashStringFNV1a(sourceId) % 256).hex;
     }
-    return "#38bdf8";
+    return WIRE.import;
   }
 
   function isMixedWorkspace() {
@@ -926,12 +1196,17 @@
     return "PY";
   }
 
+  /** Room for 11px bold text in the widest font of the monospace stack, plus padding. */
+  function langBadgeWidth(text) {
+    return Math.round(text.length * 7.1 + 10);
+  }
+
   function fileLanguageBadgeInfo(file) {
     const lang = file && file.language ? file.language : "python";
     const filePath = (file && (file.path || file.id || file.name)) || "";
     const cleanLang = lang === "cpp" || lang === "javascript" || lang === "typescript" || lang === "java" || lang === "html" || lang === "css" ? lang : "python";
     const text = langShortLabel(cleanLang, filePath);
-    const width = text.length >= 5 ? 38 : text === "HTML" || text === "D.TS" || text === "JAVA" ? 34 : text.length === 3 ? 28 : 24;
+    const width = langBadgeWidth(text);
     const fullName = cleanLang === "cpp" ? "C++" : cleanLang === "java" ? "Java" : cleanLang === "typescript" ? "TypeScript" : cleanLang === "javascript" ? "JavaScript" : cleanLang === "python" ? "Python" : text;
     return { lang: cleanLang, text, width, fullName };
   }
@@ -956,13 +1231,13 @@
     if (!isMixedWorkspace()) return;
     const cleanLang = lang === "cpp" || lang === "javascript" || lang === "typescript" || lang === "java" || lang === "html" || lang === "css" ? lang : "python";
     const text = customText || langShortLabel(cleanLang);
-    const w = customWidth || (text.length >= 5 ? 38 : text === "HTML" || text === "D.TS" || text === "JAVA" ? 34 : text.length === 3 ? 28 : 24);
+    const w = customWidth || langBadgeWidth(text);
     g.appendChild(
       svgEl("rect", {
         x,
         y,
         width: w,
-        height: 15,
+        height: 17,
         class: `chip-lang-pill lang-${cleanLang}`,
       })
     );
@@ -971,7 +1246,7 @@
         "text",
         {
           x: x + w / 2,
-          y: y + 10.5,
+          y: y + 12.4,
           "text-anchor": "middle",
           class: `chip-lang-text lang-${cleanLang}`,
         },
@@ -1339,6 +1614,7 @@
             originKind === "debugger"
               ? d.code || d.symbol || "Exception"
               : d.symbol || d.code || `L${d.line}`;
+          const mark = originKind === "debugger" ? "DBG" : sev === "warning" ? "▲" : "!";
           specs.push({
             id: `dangling:${scopePrefix}:${d.id}`,
             anchorId,
@@ -1349,7 +1625,7 @@
             severity: sev,
             originKind,
             hasDebugger: originKind === "debugger",
-            label: truncate(shortLbl, 14),
+            labels: [`${mark} ${truncate(shortLbl, 14)}`, `${mark} ${truncate(shortLbl, 7)}`],
             confidence: d.confidence || "confirmed",
           });
         }
@@ -1364,6 +1640,7 @@
             : errorCount > 0
             ? `${list.length} issues`
             : `${list.length} warns`;
+        const mark = sev === "warning" ? "▲" : "✕";
         specs.push({
           id: `dangling-group:${scopePrefix}:${anchorId}`,
           anchorId,
@@ -1374,7 +1651,7 @@
           severity: sev,
           originKind: hasDebugger ? "debugger" : "editor",
           hasDebugger,
-          label: groupLabel,
+          labels: [`${mark} ${groupLabel}`, `${mark} ${list.length}`],
           confidence: list.some((d) => d.confidence !== "probable") ? "confirmed" : "probable",
         });
       }
@@ -1420,14 +1697,14 @@
             capped = true;
             break;
           }
-          const shortLbl = truncate(uc.target || uc.expression || "unknown()", 13);
+          const name = uc.target || uc.expression || "unknown()";
           specs.push({
             id: `unknown-wire:${scopePrefix}:${uc.id}`,
             wireKind: "unknown_call",
             anchorId,
             unknownCalls: [uc],
             count: 1,
-            label: shortLbl,
+            labels: [truncate(name, 13), truncate(name, 7), ""],
           });
         }
       } else {
@@ -1437,7 +1714,7 @@
           anchorId,
           unknownCalls: list,
           count: list.length,
-          label: `${list.length} unknown`,
+          labels: [`${list.length} unknown calls`, `${list.length} calls`, String(list.length)],
         });
       }
     }
@@ -1449,14 +1726,12 @@
     if (state.wireMode !== "detailed") return;
 
     for (const item of routedWires) {
-      const { spec, d, tipX, tipY, badgeX, badgeY, badgeW, badgeH } = item;
+      const { spec, label, d, tipX, tipY, badgeX, badgeY, badgeW, badgeH, compact } = item;
       const calls = spec.unknownCalls || [];
       const first = calls[0];
       if (!first) continue;
-      const callIdsStr = calls.map((x) => x.id).join(",");
-      const isSelected =
-        state.selectedId === spec.id ||
-        (state.activeUnknownCallId && calls.some((x) => x.id === state.activeUnknownCallId));
+      const callIds = calls.map((x) => x.id);
+      const isSelected = isMarkerSelected(spec.id, callIds);
       const ariaLabel =
         spec.count > 1
           ? `${spec.count} unknown calls in ${first.file} (click to inspect)`
@@ -1469,8 +1744,9 @@
         "aria-label": ariaLabel,
         "data-wire-id": spec.id,
         "data-anchor-id": spec.anchorId,
-        "data-unknown-ids": callIdsStr,
+        "data-unknown-ids": callIds.join(","),
         "data-unknown-count": String(spec.count),
+        ...(compact ? { "data-compact": "true" } : {}),
       });
 
       g.appendChild(
@@ -1488,7 +1764,7 @@
         svgEl("path", {
           d,
           class: "unknown-wire-path",
-          stroke: "#ffffff",
+          stroke: WIRE.unknown,
           "marker-end": "none",
         })
       );
@@ -1508,28 +1784,19 @@
         )
       );
 
-      // White label badge beside '?'
-      g.appendChild(
-        svgEl("rect", {
-          x: badgeX,
-          y: badgeY,
-          width: badgeW,
-          height: badgeH,
-          class: "unknown-wire-badge-bg",
-        })
-      );
-      g.appendChild(
-        svgEl(
-          "text",
-          {
-            x: badgeX + badgeW / 2,
-            y: badgeY + 12.5,
-            "text-anchor": "middle",
-            class: "unknown-wire-badge-text",
-          },
-          spec.count > 1 ? `? ${spec.label}` : spec.label
-        )
-      );
+      // A crowded spot gets a shorter label or none. The title and accessible name keep the full text.
+      if (badgeW > 0) {
+        g.appendChild(
+          svgEl("rect", { x: badgeX, y: badgeY, width: badgeW, height: badgeH, class: "unknown-wire-badge-bg" })
+        );
+        g.appendChild(
+          svgEl(
+            "text",
+            { x: badgeX + badgeW / 2, y: badgeY + 12.9, "text-anchor": "middle", class: "unknown-wire-badge-text" },
+            label
+          )
+        );
+      }
 
       const activateUnknown = (ev) => {
         ev.stopPropagation();
@@ -1546,32 +1813,15 @@
         updateSelectionClasses();
       };
 
-      g.addEventListener("mouseenter", () => {
-        els.svg.querySelectorAll(".chip-group").forEach((cg) => {
-          cg.classList.toggle("dimmed", cg.dataset.nodeId !== spec.anchorId);
-        });
-        els.svg.querySelectorAll(".wire-group").forEach((wg) => wg.classList.add("dimmed"));
-        els.svg.querySelectorAll(".dangling-wire-group").forEach((dw) => dw.classList.add("dimmed"));
-        els.svg.querySelectorAll(".unknown-wire-group").forEach((uw) => {
-          uw.classList.toggle("dimmed", uw.dataset.wireId !== spec.id);
-        });
-      });
-      g.addEventListener("mouseleave", clearHighlight);
-      g.addEventListener("click", activateUnknown);
-      g.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter" || ev.key === " ") {
-          ev.preventDefault();
-          activateUnknown(ev);
-        }
-      });
+      bindItemSelect(g, activateUnknown);
 
       danglingLayer.appendChild(g);
     }
   }
 
-  function renderCombinedDanglingWires(danglingLayer, diagSpecs, unknownInfo, positions, baseBounds, insideFile) {
+  function renderCombinedDanglingWires(danglingLayer, diagSpecs, unknownInfo, positions, baseBounds, insideFile, wirePaths = []) {
     const combinedSpecs = [...diagSpecs, ...(unknownInfo?.specs || [])];
-    const routed = routeDanglingSafe(combinedSpecs, positions, baseBounds, insideFile);
+    const routed = routeDanglingSafe(combinedSpecs, positions, baseBounds, insideFile, wirePaths);
     const diagWires = [];
     const unknownWires = [];
     for (const w of routed.wires) {
@@ -1591,14 +1841,12 @@
   function appendDanglingWireElements(danglingLayer, routedWires) {
     state.currentDanglingWires = routedWires;
     for (const item of routedWires) {
-      const { spec, d, tipX, tipY, badgeX, badgeY, badgeW, badgeH } = item;
+      const { spec, label, d, tipX, tipY, badgeX, badgeY, badgeW, badgeH } = item;
       const first = spec.diagnostics[0];
-      const diagIdsStr = spec.diagnostics.map((x) => x.id).join(",");
+      const diagIds = spec.diagnostics.map((x) => x.id);
       const sevClass = `severity-${spec.severity || "error"}`;
       const dbgClass = spec.hasDebugger ? " origin-debugger" : "";
-      const isSelected =
-        state.selectedId === spec.id ||
-        (state.activeDiagId && spec.diagnostics.some((x) => x.id === state.activeDiagId));
+      const isSelected = isMarkerSelected(spec.id, diagIds);
       const ariaLabel =
         spec.count > 1
           ? `${spec.count} reported problems (${spec.errorCount} error, ${spec.warningCount} warning) on ${first.file}`
@@ -1611,7 +1859,7 @@
         "aria-label": ariaLabel,
         "data-wire-id": spec.id,
         "data-anchor-id": spec.anchorId,
-        "data-diag-ids": diagIdsStr,
+        "data-diag-ids": diagIds.join(","),
         "data-diag-count": String(spec.count),
         "data-severity": spec.severity || "error",
       });
@@ -1659,24 +1907,16 @@
           class: "dangling-wire-badge-bg",
         })
       );
-      const badgeText =
-        spec.count > 1
-          ? `${spec.severity === "warning" ? "▲" : "✕"} ${spec.label}`
-          : spec.originKind === "debugger"
-          ? `DBG ${spec.label}`
-          : spec.severity === "warning"
-          ? `▲ ${spec.label}`
-          : `! ${spec.label}`;
       g.appendChild(
         svgEl(
           "text",
           {
             x: badgeX + badgeW / 2,
-            y: badgeY + 12.5,
+            y: badgeY + 12.9,
             "text-anchor": "middle",
             class: "dangling-wire-badge-text",
           },
-          badgeText
+          label
         )
       );
 
@@ -1696,94 +1936,146 @@
         updateIssuesNav();
       };
 
-      g.addEventListener("mouseenter", () => {
-        els.svg.querySelectorAll(".chip-group").forEach((cg) => {
-          cg.classList.toggle("dimmed", cg.dataset.nodeId !== spec.anchorId);
-        });
-        els.svg.querySelectorAll(".wire-group").forEach((wg) => wg.classList.add("dimmed"));
-        els.svg.querySelectorAll(".dangling-wire-group").forEach((dw) => {
-          dw.classList.toggle("dimmed", dw.dataset.wireId !== spec.id);
-        });
-      });
-      g.addEventListener("mouseleave", clearHighlight);
-      g.addEventListener("click", activateWire);
-      g.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter" || ev.key === " ") {
-          ev.preventDefault();
-          activateWire(ev);
-        }
-      });
+      bindItemSelect(g, activateWire);
 
       danglingLayer.appendChild(g);
     }
   }
 
-  function highlightNeighborhood(nodeId, edgeList, boostFlow = true) {
+  /** A marker looks selected while the inspector shows one of its items. Picking a block or wire releases it. */
+  function isMarkerSelected(wireId, itemIds) {
+    if (state.selectedId === wireId) return true;
+    const shown = state.inspectorItemKey || "";
+    const activeId = shown.startsWith("unknown:")
+      ? state.activeUnknownCallId
+      : shown.startsWith("diagnostic:") || shown === "issues"
+      ? state.activeDiagId
+      : null;
+    return Boolean(activeId) && itemIds.includes(activeId);
+  }
+
+  // More labels than this at once would cover the cards. Hovering a wire still shows its own.
+  const MAX_LOCKED_LABELS = 12;
+  let neighborhoodCache = null;
+
+  /** The selected block, everything downstream of it and its direct callers. Null when no drawn block is selected. */
+  function selectedNeighborhood() {
+    const id = state.selectedId;
+    const edges = state.currentVisibleEdges;
+    if (!id || !state.currentPositions.has(id)) return null;
+    if (neighborhoodCache?.id === id && neighborhoodCache.edges === edges) return neighborhoodCache;
+
     const outAdj = new Map();
-    for (const e of edgeList) {
+    for (const e of edges) {
       if (!outAdj.has(e.source)) outAdj.set(e.source, []);
       outAdj.get(e.source).push(e);
     }
-
-    const connectedNodes = new Set([nodeId]);
-    const connectedEdges = new Set();
-
-    // Reachable downstream neighbors via BFS in O(V + E)
-    const queue = [nodeId];
-    let qIdx = 0;
-    while (qIdx < queue.length) {
-      const cur = queue[qIdx++];
-      const outs = outAdj.get(cur) || [];
-      for (const e of outs) {
-        const eid = e.id || `${e.source}->${e.target}:${e.label}`;
-        connectedEdges.add(eid);
-        if (!connectedNodes.has(e.target)) {
-          connectedNodes.add(e.target);
-          queue.push(e.target);
-        }
+    const nodes = new Set([id]);
+    const wires = new Set();
+    // The loop also visits blocks added while it runs, so it walks each downstream block once.
+    for (const cur of nodes) {
+      for (const e of outAdj.get(cur) || []) {
+        wires.add(edgeKey(e));
+        nodes.add(e.target);
       }
     }
-
-    // Also include direct incoming callers/feeders so full immediate neighborhood stays visible
-    for (const e of edgeList) {
-      if (e.target === nodeId) {
-        connectedNodes.add(e.source);
-        connectedEdges.add(e.id || `${e.source}->${e.target}:${e.label}`);
-      }
+    for (const e of edges) {
+      if (e.target !== id) continue;
+      wires.add(edgeKey(e));
+      nodes.add(e.source);
     }
-
-    els.svg.querySelectorAll(".chip-group").forEach((g) => {
-      const hit = connectedNodes.has(g.dataset.nodeId);
-      g.classList.toggle("dimmed", !hit);
-      g.classList.toggle("reachable-node", hit && g.dataset.nodeId !== nodeId);
-    });
-    els.svg.querySelectorAll(".wire-group").forEach((g) => {
-      const isConn = connectedEdges.has(g.dataset.edgeId);
-      g.classList.toggle("dimmed", !isConn);
-      g.classList.toggle("reachable-wire", isConn);
-      g.classList.toggle("flow-boost", boostFlow && isConn);
-    });
+    neighborhoodCache = { id, edges, nodes, wires };
+    return neighborhoodCache;
   }
 
-  function clearHighlight() {
-    els.svg.querySelectorAll(".dimmed").forEach((el) => el.classList.remove("dimmed"));
-    els.svg.querySelectorAll(".flow-boost").forEach((el) => el.classList.remove("flow-boost"));
-    els.svg.querySelectorAll(".reachable-node").forEach((el) => el.classList.remove("reachable-node"));
-    els.svg.querySelectorAll(".reachable-wire").forEach((el) => el.classList.remove("reachable-wire"));
-    if (state.activeTrace) {
-      applyTraceHighlight();
+  /**
+   * Highlight the selected block's neighborhood and dim the rest. This follows the selection, never the
+   * pointer, and every redraw applies it again. A running trace does its own dimming.
+   */
+  function syncSelectionHighlight() {
+    const near = state.activeTrace ? null : selectedNeighborhood();
+    const showLabels = Boolean(near) && near.wires.size <= MAX_LOCKED_LABELS;
+    els.svg.querySelectorAll(".chip-group").forEach((g) => {
+      const hit = Boolean(near) && near.nodes.has(g.dataset.nodeId);
+      g.classList.toggle("dimmed", Boolean(near) && !hit);
+      g.classList.toggle("reachable-node", hit && g.dataset.nodeId !== near.id);
+    });
+    els.svg.querySelectorAll(".wire-group").forEach((g) => {
+      const hit = Boolean(near) && near.wires.has(g.dataset.edgeId);
+      g.classList.toggle("dimmed", Boolean(near) && !hit);
+      g.classList.toggle("reachable-wire", hit);
+      g.classList.toggle("show-label", hit && showLabels);
+    });
+    dimMarkers((anchorId) => Boolean(near) && !near.nodes.has(anchorId));
+    // A trace syncs Flow itself once its wires are marked.
+    if (!state.activeTrace) syncFlowPulses();
+  }
+
+  const FLOW_PERIOD_MS = 2200; // Matches the signalFlow duration in circuit.css.
+  const FLOW_BUDGET = 60; // Pulses a map can animate at any zoom before it counts as busy.
+  const FLOW_FADE = 0.25;
+  let syncedFlowDensity = null;
+
+  /** Share of pulses to animate. Busy maps thin out as they zoom out. Steps of 0.02 skip needless updates. */
+  function flowDensity() {
+    const count = Math.min(state.currentVisibleEdges.length, getRuntimeOpts().maxVisibleWires);
+    const base = Math.min(1, Math.max(0.25, FLOW_BUDGET / Math.max(1, count)));
+    const zoom = Math.min(1, Math.max(0, (state.transform.scale - 0.4) / 0.5));
+    return Math.round((base + (1 - base) * zoom) * 50) / 50;
+  }
+
+  /**
+   * Choose which pulses animate, and how strongly. Rank and phase come from the edge ID, and every phase counts
+   * from the document clock, so a redrawn wire continues where it was.
+   */
+  function syncFlowPulses(restart = false) {
+    const density = flowDensity();
+    syncedFlowDensity = density;
+    const now = Number(document.timeline?.currentTime) || 0;
+    const groups = Array.from(els.svg.querySelectorAll(".wire-group"));
+    const isHighlighted = (g) => g.classList.contains("reachable-wire") || g.classList.contains("trace-wire");
+    // Highlighted wires all animate unless the highlight itself covers a busy map.
+    const highlighted = groups.filter(isHighlighted).length;
+    const highlightDensity = Math.max(density, Math.min(1, FLOW_BUDGET / Math.max(1, highlighted)));
+    for (const g of groups) {
+      const pulse = g.querySelector(".wire-pulse");
+      if (!pulse) continue;
+      // Mix the hash so that similar IDs still spread out.
+      let h = hashStringFNV1a(g.dataset.edgeId);
+      h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+      h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+      h = (h ^ (h >>> 16)) >>> 0;
+      const phase = (h & 0xffff) / 0x10000;
+      const rank = (h >>> 16) / 0x10000;
+      const share = g.classList.contains("selected") ? 1 : isHighlighted(g) ? highlightDensity : density;
+      // Pulses near the cutoff fade with zoom instead of popping in and out.
+      const strength = Math.min(1, Math.max(0, (share * (1 + FLOW_FADE) - rank) / FLOW_FADE));
+      const idle = strength === 0;
+      if (!idle && (restart || pulse.classList.contains("flow-idle"))) {
+        pulse.style.animationDelay = `${-Math.round((now + phase * FLOW_PERIOD_MS) % FLOW_PERIOD_MS)}ms`;
+      }
+      pulse.classList.toggle("flow-idle", idle);
+      pulse.style.opacity = strength.toFixed(2);
     }
+  }
+
+  /** Unknown-call and problem markers dim together with the block they hang from. */
+  function dimMarkers(isAnchorDimmed) {
+    els.svg.querySelectorAll(".dangling-wire-group, .unknown-wire-group").forEach((g) => {
+      g.classList.toggle("dimmed", isAnchorDimmed(g.dataset.anchorId));
+    });
   }
 
   function clearTraceHighlight() {
     els.svg.querySelectorAll(".trace-focus").forEach((el) => el.classList.remove("trace-focus"));
     els.svg.querySelectorAll(".trace-wire").forEach((el) => el.classList.remove("trace-wire"));
-    els.svg.querySelectorAll(".dimmed").forEach((el) => el.classList.remove("dimmed"));
+    syncSelectionHighlight();
   }
 
   function applyTraceHighlight() {
     clearTraceHighlight();
     if (!state.activeTrace || !state.activeTrace.result || !state.activeTrace.result.startNode) {
+      if (state.activeTrace) syncFlowPulses();
       return;
     }
     const res = state.activeTrace.result;
@@ -1804,6 +2096,7 @@
         g.classList.toggle("trace-wire", hit);
         g.classList.toggle("dimmed", !hit);
       });
+      dimMarkers((anchorId) => !touched.has(anchorId));
     } else {
       const touchedScopes = new Set(res.touchedScopeIds || []);
       els.svg.querySelectorAll(".chip-group").forEach((g) => {
@@ -1811,7 +2104,9 @@
         g.classList.toggle("trace-focus", hit);
         g.classList.toggle("dimmed", touchedScopes.size > 0 && !hit);
       });
+      dimMarkers((anchorId) => touchedScopes.size > 0 && !touchedScopes.has(anchorId));
     }
+    syncFlowPulses();
   }
 
   function collectGraphCapSummary(graph, hierModel = null) {
@@ -1980,7 +2275,7 @@
         hRows.push(`Deep call chains stopped at depth ${capInfo.hierModel.hierMaxDepth}.`);
       }
       if (capInfo.hierPageCapped && capInfo.hierModel) {
-        hRows.push(`Branch lists paged at ${capInfo.hierModel.hierPageSize} per level.`);
+        hRows.push("Long branches are paged. Show more reveals the rest.");
       }
       const affDefs = capInfo.defsTruncatedFiles.length > 0
         ? `<ul class="detail-list" style="margin-top:6px">${capInfo.defsTruncatedFiles
@@ -2106,6 +2401,7 @@
             state.selectedId = f.id;
             inspectFileNode(f, fileRoleInfo(f, state.graph?.workspaceEdges || []));
             openInspector();
+            updateSelectionClasses();
           }
         } else {
           renderLimitsStatusMessage(
@@ -2120,6 +2416,7 @@
   }
 
   function inspectCoverageAndLimits() {
+    markInspectorItem("limits");
     if (!state.graph) return;
     state.activeTrace = null;
     clearTraceHighlight();
@@ -2186,6 +2483,7 @@
         state.selectedId = file.id;
         inspectFileNode(file, fileRoleInfo(file, state.graph?.workspaceEdges || []));
         openInspector();
+        updateSelectionClasses();
       }
     });
     document.getElementById("btn-expanded-open-top")?.addEventListener("click", () => {
@@ -2266,19 +2564,20 @@
         : "Analysis caps active on this workspace.",
       canRetry: false,
     };
-    const extraCount = notices.length > 1 ? ` (+${notices.length - 1} more)` : "";
+    const others = notices.filter((n) => n !== primary);
+    const othersHtml = others.length > 0
+      ? `<details class="provider-notice-more" title="${escapeHtml(others.map((n) => n.message).join("\n"))}"><summary>+${others.length} more</summary><ul>${others.map((n) => `<li>${escapeHtml(n.message)}</li>`).join("")}</ul></details>`
+      : "";
     const retryBtn = primary.canRetry
       ? `<button id="btn-provider-retry" type="button" class="btn-mini accent">Retry / Rescan</button>`
       : "";
     const limitsBtn = capInfo.hasAnyCap
       ? `<button id="btn-inspect-limits" type="button" class="btn-mini">Inspect Limits…</button>`
       : "";
-    els.providerNotice.innerHTML = `<span>${escapeHtml(primary.message + extraCount)}</span><span class="provider-notice-actions">${limitsBtn}${retryBtn}</span>`;
+    els.providerNotice.innerHTML = `<span>${escapeHtml(primary.message)}</span>${othersHtml}<span class="provider-notice-actions">${limitsBtn}${retryBtn}</span>`;
     els.providerNotice.classList.toggle("level-warning", primary.level === "warning");
     els.providerNotice.classList.remove("hidden");
-    document.getElementById("btn-provider-retry")?.addEventListener("click", () => {
-      post({ type: "refresh" });
-    });
+    document.getElementById("btn-provider-retry")?.addEventListener("click", requestRescan);
     document.getElementById("btn-inspect-limits")?.addEventListener("click", () => {
       inspectCoverageAndLimits();
     });
@@ -2331,9 +2630,9 @@
         tag: isDoc ? "PAGE" : "",
         css: isDoc ? "role-entry" : "",
         groupCss: isDoc ? "role-entry-group" : "",
-        accent: isDoc ? "#2dd4bf" : null,
-        pillBg: isDoc ? "rgba(45, 212, 191, 0.14)" : null,
-        color: "#5eead4",
+        accent: isDoc ? "#9fba72" : null,
+        pillBg: isDoc ? "rgba(159, 186, 114, 0.16)" : null,
+        color: "#9fba72",
         desc: isDoc ? "HTML document in this workspace" : "HTML fragment in this workspace",
       };
     }
@@ -2343,9 +2642,9 @@
           tag: "SHARED",
           css: "role-core",
           groupCss: "role-core-group",
-          accent: "#f472b6",
-          pillBg: "rgba(244, 114, 182, 0.16)",
-          color: "#f9a8d4",
+          accent: "#b08fc4",
+          pillBg: "rgba(176, 143, 196, 0.16)",
+          color: "#cdb0d8",
           desc: "Shared CSS stylesheet used across multiple pages",
         };
       }
@@ -2355,7 +2654,7 @@
         groupCss: "",
         accent: null,
         pillBg: null,
-        color: "#8b98ab",
+        color: "#b8b8b2",
         desc: "CSS stylesheet in this workspace",
       };
     }
@@ -2385,9 +2684,9 @@
         tag: entryKind === "main_guard" || entryKind === "main_module" || entryKind === "cpp_main" || entryKind === "java_main" ? "START?" : "ENTRY",
         css: "role-entry",
         groupCss: "role-entry-group",
-        accent: "#5eead4",
-        pillBg: "rgba(94, 234, 212, 0.14)",
-        color: "#5eead4",
+        accent: "#9fba72",
+        pillBg: "rgba(159, 186, 114, 0.16)",
+        color: "#9fba72",
         desc,
       };
     }
@@ -2396,9 +2695,9 @@
         tag: "SHARED",
         css: "role-core",
         groupCss: "role-core-group",
-        accent: "#a78bfa",
-        pillBg: "rgba(167, 139, 250, 0.16)",
-        color: "#c4b5fd",
+        accent: "#b8b8b2",
+        pillBg: "rgba(184, 184, 178, 0.14)",
+        color: "#d0d0ca",
         desc: "Shared module used across multiple files",
       };
     }
@@ -2407,9 +2706,9 @@
         tag: "TYPES",
         css: "role-core",
         groupCss: "role-core-group",
-        accent: "#60a5fa",
-        pillBg: "rgba(59, 130, 246, 0.16)",
-        color: "#93c5fd",
+        accent: "#a3c3d0",
+        pillBg: "rgba(163, 195, 208, 0.14)",
+        color: "#a3c3d0",
         desc: "TypeScript declaration (.d.ts) module",
       };
     }
@@ -2419,7 +2718,7 @@
       groupCss: "",
       accent: null,
       pillBg: null,
-      color: "#8b98ab",
+      color: "#b8b8b2",
       desc: file.language === "cpp" ? "C++ source/header file in this workspace" : file.language === "java" ? "Java source file in this workspace" : file.language === "typescript" ? "TypeScript module in this workspace" : file.language === "javascript" ? "JavaScript module in this workspace" : "Library / Python module in this workspace",
     };
   }
@@ -2456,22 +2755,20 @@
   }
 
   function appendTerminals(g, w, h, mode) {
-    const drawHorizontalPair = (y) => {
-      g.appendChild(svgEl("rect", { x: -5, y: y - 2, width: 5, height: 4, rx: 1, class: "chip-pin" }));
-      g.appendChild(svgEl("rect", { x: w, y: y - 2, width: 5, height: 4, rx: 1, class: "chip-pin" }));
-    };
-    const drawVerticalPair = (y) => {
-      [w * 0.34, w * 0.66].forEach((px) => {
-        g.appendChild(svgEl("rect", { x: px - 2.5, y, width: 5, height: 4, rx: 1, class: "chip-pin" }));
-      });
-    };
-
+    // Pins sit half under the card. The middle of each side stays free for wire ends and arrowheads.
+    const spots = [0.18, 0.34, 0.66, 0.82];
+    const pin = (x, y, width, height) =>
+      g.appendChild(svgEl("rect", { x, y, width, height, rx: 1, class: "chip-pin" }));
     if (mode === "sides") {
-      drawHorizontalPair(Math.round(h * 0.34));
-      drawHorizontalPair(Math.round(h * 0.66));
+      for (const s of spots) {
+        pin(-6, h * s - 3, 12, 6);
+        pin(w - 6, h * s - 3, 12, 6);
+      }
     } else {
-      if (mode === "top" || mode === "both") drawVerticalPair(-4);
-      if (mode === "bottom" || mode === "both") drawVerticalPair(h);
+      for (const s of spots) {
+        if (mode === "top" || mode === "both") pin(w * s - 4, -6, 8, 12);
+        if (mode === "bottom" || mode === "both") pin(w * s - 4, h - 6, 8, 12);
+      }
     }
   }
 
@@ -2505,6 +2802,8 @@
       ...groupAttrs,
     });
     if (tooltip) g.appendChild(svgEl("title", {}, tooltip));
+    // Selection has its own outline so the error or warning border stays visible.
+    g.appendChild(svgEl("rect", { x: -9, y: -9, width: w + 18, height: h + 18, rx: 9, class: "chip-select-ring" }));
     if (pinMode) appendTerminals(g, w, h, pinMode);
 
     g.appendChild(
@@ -2570,7 +2869,7 @@
             x: badge.pillBg ? pillX + pillW / 2 : w - 10,
             y: titleY - 1,
             "text-anchor": badge.pillBg ? "middle" : "end",
-            fill: badge.color || accent || "#8b98ab",
+            fill: badge.color || accent || "#b8b8b2",
             class: "chip-role-badge",
           },
           badge.text
@@ -2588,7 +2887,7 @@
   }
 
   function appendWireElements(wiresLayer, edge, edgeId, geom, onClick) {
-    const isSimple = state.wireMode !== "detailed";
+    const isSimple = state.wireMode !== "detailed" && !edge.candidate; // Candidates keep the dynamic color.
     const relationType = relations.relationType(edge);
     const sourceColor = isSimple && relationType !== "error" ? getSourceColor(edge.source) : null;
     const isIntegrationEdge = Boolean(
@@ -2599,7 +2898,7 @@
       edge.kind === "native_lib"
     );
     const g = svgEl("g", {
-      class: `wire-group${isIntegrationEdge ? " is-integration" : ""}${state.selectedId === edgeId ? " selected" : ""}`,
+      class: `wire-group${isIntegrationEdge ? " is-integration" : ""}${edge.candidate ? " is-candidate" : ""}${state.selectedId === edgeId ? " selected" : ""}`,
       tabindex: "0",
       role: "button",
       "aria-label": `${relations.relationLabel(edge)} from ${edge.source} to ${edge.target}. Inspect connection.`,
@@ -2625,20 +2924,21 @@
       g.appendChild(
         svgEl("path", {
           d: geom.d,
-          class: `wire-pulse kind-${edge.kind}`,
+          class: `wire-pulse kind-${edge.kind} flow-idle`, // syncFlowPulses starts it.
           ...(sourceColor ? { stroke: sourceColor } : {}),
         })
       );
     }
 
     const labelText = truncate(edge.label, 18);
-    const pillW = Math.max(58, labelText.length * 6.1 + 14);
+    // 12px text in the widest font of the monospace stack, plus padding.
+    const pillW = Math.max(58, labelText.length * 7.2 + 16);
     g.appendChild(
       svgEl("rect", {
         x: geom.labelX - pillW / 2,
-        y: geom.labelY - 10,
+        y: geom.labelY - 11,
         width: pillW,
-        height: 19,
+        height: 22,
         class: "wire-label-bg",
       })
     );
@@ -2647,7 +2947,7 @@
         "text",
         {
           x: geom.labelX,
-          y: geom.labelY + 3,
+          y: geom.labelY + 4.2,
           "text-anchor": "middle",
           class: "wire-label-text",
         },
@@ -2655,7 +2955,7 @@
       )
     );
 
-    const activate = (ev) => {
+    bindItemSelect(g, (ev) => {
       ev.stopPropagation();
       cancelEnsureNodeVisible();
       state.selectedId = edgeId;
@@ -2663,18 +2963,31 @@
       openInspector();
       updateSelectionClasses();
       scheduleEnsureNodeVisible(edge.source, edge.target);
-    };
-    g.addEventListener("click", activate);
-    g.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); activate(ev); }
     });
 
     wiresLayer.appendChild(g);
   }
 
-  function createWorkspaceChipElement(file, pos, visibleEdges, allEdges) {
+  /** Click, Enter and Space select a block, wire or marker in the same way. */
+  function bindItemSelect(g, select) {
+    g.addEventListener("click", (ev) => {
+      // Keyboard focus shows a ring. A mouse click drops it, so no ring stays behind once the selection clears.
+      if (ev.detail > 0) g.blur();
+      select(ev);
+    });
+    g.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      ev.preventDefault();
+      select(ev);
+    });
+  }
+
+  const UNRESOLVED_NOTE =
+    "Unresolved refs are names and imports with no target found. Unknown (?) counts call sites without a confirmed target, including dynamic calls, so the two numbers can differ.";
+
+  function createWorkspaceChipElement(file, pos, allEdges) {
     const role = file.opaqueResource
-      ? { tag: "RESOURCE", css: "", groupCss: "", color: "#a3e635", accent: "#a3e635" }
+      ? { tag: "RESOURCE", css: "", groupCss: "", color: WIRE.resource, accent: WIRE.resource }
       : fileRoleInfo(file, allEdges);
     const metrics = file.metrics || {};
     const fileDiags = Array.isArray(file.diagnostics) ? file.diagnostics : [];
@@ -2688,7 +3001,7 @@
     if (file.parseError) warnings.push("syntax err");
     if ((metrics.dynamicRefs || 0) > 0) warnings.push(`${metrics.dynamicRefs} dynamic`);
     const unresTotal = (metrics.unresolvedRefs || 0) + (metrics.unresolvedImports || 0);
-    if (unresTotal > 0) warnings.push(`${unresTotal} unresolved`);
+    if (unresTotal > 0) warnings.push(`${unresTotal} unresolved refs`);
     const hasWarnings = warnings.length > 0;
     const diagBodyClass =
       errCount > 0 ? " has-diagnostic has-error-diag" : warnCount > 0 ? " has-diagnostic has-warning-diag" : "";
@@ -2700,14 +3013,25 @@
     const indicatorColor = problemOverrideColor || (isSimple ? sourceColor : role.accent);
     const row1Y = hasWarnings ? 23 : 26;
     const isMixed = isMixedWorkspace();
-    const connections = relations.fileConnections(
-      state.sharedIndex?.inEdgesByFile.get(file.id), state.sharedIndex?.outEdgesByFile.get(file.id)
-    );
-    const connectionSummary = [
+    const links = state.cardLinks.get(file.id) || { in: [], out: [], shownIn: [], shownOut: [] };
+    const connections = relations.fileConnections(links.in, links.out);
+    const totalIn = links.in.length;
+    const totalOut = links.out.length;
+    const shownIn = links.shownIn.length;
+    const shownOut = links.shownOut.length;
+    // When filters hide links, show visible/total so the numbers match the wires.
+    const linksFiltered = shownIn !== totalIn || shownOut !== totalOut;
+    const connectionSummary = !totalIn && !totalOut
+      ? "No mapped connections"
+      : linksFiltered
+      ? `Shown ← ${shownIn}/${totalIn} in · → ${shownOut}/${totalOut} out`
+      : `← ${totalIn} in  ·  → ${totalOut} out`;
+    const connectionDetail = [
       connections.dataIn || connections.dataOut ? `Data ↓${connections.dataIn} ↑${connections.dataOut}` : "",
       connections.requestsIn || connections.requestsOut ? `Calls ←${connections.requestsIn} →${connections.requestsOut}` : "",
       connections.referencesIn || connections.referencesOut ? `Refs ←${connections.referencesIn} →${connections.referencesOut}` : "",
-    ].filter(Boolean).join(" · ") || "No mapped connections";
+    ].filter(Boolean).join(" · ");
+    const langInfo = file.opaqueResource ? null : fileLanguageBadgeInfo(file);
 
     const g = createCardBaseSvg({
       x: pos.x,
@@ -2716,6 +3040,9 @@
       h: pos.h,
       groupClass: `${role.groupCss ? role.groupCss + " " : ""}${state.selectedId === file.id ? "selected" : ""}`.trim(),
       groupAttrs: {
+        tabindex: "0",
+        role: "button",
+        "aria-label": `${file.path}. ${totalIn} incoming and ${totalOut} outgoing links. ${warnings.length ? `${warnings.join(", ")}. ` : ""}Inspect block.`,
         "data-node-id": file.id,
         "data-language": file.language || "python",
         ...(isSimple ? { "data-source-color": problemOverrideColor || sourceColor } : {}),
@@ -2723,10 +3050,15 @@
       bodyClass: `${role.css}${diagBodyClass}`,
       accent: indicatorColor,
       pinMode: "sides",
-      tooltip: `${file.path}${file.docstring ? " — " + file.docstring : ""}`,
+      tooltip: [
+        `${file.path}${file.docstring ? " — " + file.docstring : ""}`, langInfo?.fullName,
+        linksFiltered ? `Filters show ${shownIn} of ${totalIn} incoming and ${shownOut} of ${totalOut} outgoing links. All project links:` : "",
+        connectionDetail, warnings.join(" · "),
+        unresTotal > 0 || (metrics.dynamicRefs || 0) > 0 ? UNRESOLVED_NOTE : "",
+      ].filter(Boolean).join("\n"),
       sourceDotColor: isSimple ? (problemOverrideColor || sourceColor) : null,
       title: truncateMiddle(file.name, role.tag ? 15 : 21),
-      titleX: isSimple ? 24 : 14,
+      titleX: isSimple ? 24 : langInfo ? 27 : 14,
       titleY: row1Y,
       titleMax: role.tag ? 15 : 21,
       badge: role.tag ? { text: role.tag, pillBg: role.pillBg, color: role.color } : null,
@@ -2738,31 +3070,45 @@
       metaMax: 42,
     });
 
-    if (isMixed && !file.opaqueResource) {
-      const bInfo = fileLanguageBadgeInfo(file);
+    if (langInfo) {
+      // Detailed puts the language dot beside the name. Simple needs that spot for the source color.
+      const dot = svgEl("circle", {
+        cx: isSimple ? pos.w - 15 : 17,
+        cy: isSimple ? (hasWarnings ? 57 : 65) : row1Y - 5,
+        r: isSimple ? 3.8 : 5,
+        class: `chip-lang-dot lang-${langInfo.lang}`,
+        role: "img",
+        "aria-label": `Language: ${langInfo.fullName}`,
+      });
+      dot.appendChild(svgEl("title", {}, langInfo.fullName));
+      g.appendChild(dot);
+    }
+    if (isMixed && langInfo) {
       const subY = hasWarnings ? 42 : 47;
-      appendChipLanguageBadge(g, bInfo.lang, pos.w - 10 - bInfo.width, subY - 11, bInfo.text, bInfo.width);
+      appendChipLanguageBadge(g, langInfo.lang, pos.w - 10 - langInfo.width, subY - 12, langInfo.text, langInfo.width);
     }
 
     if (hasWarnings) {
       const hasErr = Boolean(file.parseError || errCount > 0);
+      const icon = hasErr ? "✕" : warnCount > 0 ? "▲" : "?";
+      let warningText = warnings.join(" · ");
+      // Shorten the words, never the counts.
+      if (warningText.length > 30) warningText = warningText.replace(" dynamic", " dyn").replace(" unresolved refs", " unres");
       g.appendChild(
         svgEl(
           "text",
           {
             x: 14,
             y: 81,
-            fill: hasErr ? "#f87171" : warnCount > 0 ? "#fbbf24" : metrics.dynamicRefs ? "#ff4df0" : "#f59e0b",
+            fill: hasErr ? PROBLEM_ERROR_COLOR : warnCount > 0 ? PROBLEM_WARNING_COLOR : metrics.dynamicRefs ? WIRE.dynamic : "#c8c8c2",
             class: "chip-warning",
           },
-          `▲ ${truncate(warnings.join(" · "), 28)}`
+          `${icon} ${truncate(warningText, 33)}`
         )
       );
     }
 
-    g.addEventListener("mouseenter", () => highlightNeighborhood(file.id, visibleEdges, true));
-    g.addEventListener("mouseleave", clearHighlight);
-    g.addEventListener("click", (ev) => {
+    bindItemSelect(g, (ev) => {
       ev.stopPropagation();
       state.selectedId = file.id;
       inspectFileNode(file, role);
@@ -2774,7 +3120,7 @@
       ev.stopPropagation();
       cancelEnsureNodeVisible();
       if (file.opaqueResource) { inspectFileNode(file, role); openInspector(); return; }
-      animatedZoomToFile(file.id, ev.clientX, ev.clientY);
+      animatedZoomToFile(file.id);
     });
 
     return g;
@@ -2796,8 +3142,10 @@
   function syncVirtualizedMapDom() {
     const vmData = state.virtualMap;
     if (!vmData || state.navigation.view !== "workspace") return;
-    const { files, visibleEdges, allEdges, positions, wiresLayer, nodesLayer, danglingLayer, allDiagnostics, maxVisibleWires, spatialIndex } = vmData;
+    const { files, allEdges, positions, wiresLayer, nodesLayer, danglingLayer, allDiagnostics, maxVisibleWires, spatialIndex } = vmData;
     const { maxVisibleChips } = getRuntimeOpts();
+    // The redraw replaces every element, so note which one has keyboard focus.
+    const focused = els.svg.contains?.(document.activeElement) ? document.activeElement.dataset : null;
 
     const vrect = getWorldViewportRect(240);
     const visibleFileIds = new Set();
@@ -2829,7 +3177,7 @@
     let renderedNodes = 0;
     for (const { file, pos } of pinnedEntries) {
       visibleFileIds.add(file.id);
-      nodesLayer.appendChild(createWorkspaceChipElement(file, pos, visibleEdges, allEdges));
+      nodesLayer.appendChild(createWorkspaceChipElement(file, pos, allEdges));
       renderedNodes += 1;
     }
 
@@ -2837,7 +3185,7 @@
     if (intersectingEntries.length <= remainingBudget) {
       for (const { file, pos } of intersectingEntries) {
         visibleFileIds.add(file.id);
-        nodesLayer.appendChild(createWorkspaceChipElement(file, pos, visibleEdges, allEdges));
+        nodesLayer.appendChild(createWorkspaceChipElement(file, pos, allEdges));
         renderedNodes += 1;
       }
     } else if (remainingBudget > 0) {
@@ -2847,7 +3195,7 @@
         const { file, pos } = intersectingEntries[idx];
         if (visibleFileIds.has(file.id)) continue;
         visibleFileIds.add(file.id);
-        nodesLayer.appendChild(createWorkspaceChipElement(file, pos, visibleEdges, allEdges));
+        nodesLayer.appendChild(createWorkspaceChipElement(file, pos, allEdges));
         renderedNodes += 1;
       }
     }
@@ -2855,46 +3203,24 @@
     const totalIntersecting = pinnedEntries.length + intersectingEntries.length;
     const edgeSubset = [];
     let totalMatchingEdges = 0;
-    const idx = state.sharedIndex;
-    if (idx && idx.outEdgesByFile && idx.inEdgesByFile) {
-      const seenEdge = new Set();
-      for (const fid of visibleFileIds) {
-        const outs = idx.outEdgesByFile.get(fid) || [];
-        for (let i = 0; i < outs.length; i += 1) {
-          const e = outs[i];
-          if (!edgeVisible(e)) continue;
-          const eid = e.id || `${e.source}->${e.target}:${e.kind}`;
-          if (seenEdge.has(eid)) continue;
-          seenEdge.add(eid);
-          totalMatchingEdges += 1;
-          if (edgeSubset.length < maxVisibleWires) edgeSubset.push(e);
-        }
-        const ins = idx.inEdgesByFile.get(fid) || [];
-        for (let i = 0; i < ins.length; i += 1) {
-          const e = ins[i];
-          if (!edgeVisible(e)) continue;
-          const eid = e.id || `${e.source}->${e.target}:${e.kind}`;
-          if (seenEdge.has(eid)) continue;
-          seenEdge.add(eid);
-          totalMatchingEdges += 1;
-          if (edgeSubset.length < maxVisibleWires) edgeSubset.push(e);
-        }
-      }
-    } else {
-      for (const e of visibleEdges) {
-        if (visibleFileIds.has(e.source) || visibleFileIds.has(e.target)) {
-          totalMatchingEdges += 1;
-          if (edgeSubset.length < maxVisibleWires) {
-            edgeSubset.push(e);
-          }
-        }
+    // Draw from the same bundled, filtered links as the counts.
+    const seenEdges = new Set();
+    for (const fid of visibleFileIds) {
+      const links = state.cardLinks.get(fid);
+      for (const e of links ? [...links.shownOut, ...links.shownIn] : []) {
+        if (seenEdges.has(e)) continue;
+        seenEdges.add(e);
+        totalMatchingEdges += 1;
+        if (edgeSubset.length < maxVisibleWires) edgeSubset.push(e);
       }
     }
 
     wireMarkers.resetSources();
     wiresLayer.innerHTML = "";
+    const wirePaths = [];
     for (const [edge, geom] of routeEdges(edgeSubset, positions, false, spatialIndex)) {
-      appendWireElements(wiresLayer, edge, edge.id, geom, () => inspectWorkspaceEdge(edge));
+      wirePaths.push(geom.d);
+      appendWireElements(wiresLayer, edge, edgeKey(edge), geom, () => inspectWorkspaceEdge(edge));
     }
 
     danglingLayer.innerHTML = "";
@@ -2916,12 +3242,19 @@
       (uc) => (positions.has(uc.file) ? uc.file : null),
       "ws"
     );
-    renderCombinedDanglingWires(danglingLayer, danglingSpecs, unknownInfo, positions, state.contentBounds, false);
+    renderCombinedDanglingWires(danglingLayer, danglingSpecs, unknownInfo, positions, state.contentBounds, false, wirePaths);
+    applyTraceHighlight();
+    if (focused) {
+      Array.from(els.svg.querySelectorAll('[tabindex="0"]'))
+        .find((el) => ["nodeId", "edgeId", "wireId"].every((key) => el.dataset[key] === focused[key]))
+        ?.focus({ preventScroll: true });
+    }
 
     vmData.renderedNodes = renderedNodes;
     vmData.renderedWires = edgeSubset.length;
     vmData.chipsCapped = totalIntersecting > renderedNodes;
-    vmData.wiresCapped = totalMatchingEdges > maxVisibleWires || visibleEdges.length > edgeSubset.length;
+    vmData.matchingWires = totalMatchingEdges;
+    vmData.wiresCapped = totalMatchingEdges > edgeSubset.length;
     updateWorkspaceStatusSummary();
   }
 
@@ -2957,16 +3290,29 @@
     const dfCapLabel = graph.dataFlow && graph.dataFlow.truncated ? (isScalable ? "" : " · trace capped") : "";
     const ukInfo = state.unknownRenderInfo || { total: 0, rendered: 0, capped: false };
     const ukCapped = ukInfo.capped || Boolean(graph.caps && graph.caps.unknownCallsTruncated);
+    const vmData = state.virtualMap;
+    const ukScope = vmData ? " on drawn cards" : "";
     const ukLabel =
       state.wireMode === "detailed" && ukInfo.total > 0
         ? ukCapped
-          ? ` · ${ukInfo.rendered}/${ukInfo.total} unknown (?) capped`
-          : ` · ${ukInfo.total} unknown (?)`
+          ? ` · ${ukInfo.rendered}/${ukInfo.total} unknown calls (?) capped${ukScope}`
+          : ` · ${ukInfo.total} unknown call${ukInfo.total === 1 ? "" : "s"} (?)${ukScope}`
         : "";
-    const vmData = state.virtualMap;
+    const filteredNote = visibleEdges.length < state.totalLinkCount ? ` (${state.totalLinkCount} before filters)` : "";
+    const limitNote = vmData?.wiresCapped
+      ? ` · drawing limit ${vmData.maxVisibleWires} reached, zoom in for ${vmData.matchingWires - vmData.renderedWires} more`
+      : "";
     const wireSummary = vmData
-      ? `${vmData.renderedNodes}/${files.length} chips · ${vmData.renderedWires}/${visibleEdges.length} wires (viewport)`
-      : `${visibleEdges.length}/${s.workspaceEdgeCount || 0} wires`;
+      ? `${vmData.renderedNodes}/${files.length} chips · ${vmData.renderedWires}/${visibleEdges.length} wires drawn (viewport)${filteredNote}${limitNote}`
+      : `${visibleEdges.length}/${state.totalLinkCount} wires`;
+    els.statusSummary.title = [
+      limitNote
+        ? "The drawing limit keeps the map fast. The other links are still in the project data."
+        : vmData
+        ? "Only cards and wires near the viewport are drawn. Pan or zoom out for the rest."
+        : "",
+      ukLabel ? UNRESOLVED_NOTE : "",
+    ].filter(Boolean).join("\n");
     const modeNote = state.wireMode === "detailed" ? "Detailed" : "Simple";
     els.statusSummary.textContent = `${fileLabel}${profileLabel}${errLabel}${diagLabel}${dfCapLabel}${ukLabel} · ${wireSummary} · ${modeNote}`;
     els.statusSummary.classList.toggle(
@@ -2975,14 +3321,34 @@
     );
   }
 
+  /** Group the bundled links by card, as project totals and as shown under the active filters. */
+  function indexCardLinks(allLinks, shownLinks) {
+    state.totalLinkCount = allLinks.length;
+    state.cardLinks = new Map();
+    const linksOf = (id) => {
+      if (!state.cardLinks.has(id)) state.cardLinks.set(id, { in: [], out: [], shownIn: [], shownOut: [] });
+      return state.cardLinks.get(id);
+    };
+    for (const e of allLinks) {
+      linksOf(e.source).out.push(e);
+      linksOf(e.target).in.push(e);
+    }
+    for (const e of shownLinks) {
+      linksOf(e.source).shownOut.push(e);
+      linksOf(e.target).shownIn.push(e);
+    }
+  }
+
   function renderWorkspaceView(opts = {}) {
     const graph = state.graph;
     const allFiles = graph.files || [];
     const files = allFiles.filter(isFileVisibleByLanguage);
     const visibleFileSet = new Set(files.map((f) => f.id));
-    const visibleEdges = relations.bundleWorkspaceEdges(graph.workspaceEdges || []).filter(
+    const allLinks = relations.bundleWorkspaceEdges(graph.workspaceEdges || []);
+    const visibleEdges = allLinks.filter(
       (e) => edgeVisible(e) && visibleFileSet.has(e.source) && visibleFileSet.has(e.target)
     );
+    indexCardLinks(allLinks, visibleEdges);
 
     state.currentUnknownWires = [];
     state.unknownRenderInfo = { total: 0, rendered: 0, capped: false };
@@ -3092,14 +3458,16 @@
       }
       syncVirtualizedMapDom();
     } else {
+      const wirePaths = [];
       for (const [edge, geom] of routeEdges(visibleEdges, positions)) {
-        appendWireElements(wiresLayer, edge, edge.id, geom, () => inspectWorkspaceEdge(edge));
+        wirePaths.push(geom.d);
+        appendWireElements(wiresLayer, edge, edgeKey(edge), geom, () => inspectWorkspaceEdge(edge));
       }
 
       for (const file of files) {
         const pos = positions.get(file.id);
         if (!pos) continue;
-        nodesLayer.appendChild(createWorkspaceChipElement(file, pos, visibleEdges, graph.workspaceEdges || []));
+        nodesLayer.appendChild(createWorkspaceChipElement(file, pos, graph.workspaceEdges || []));
       }
 
       const danglingSpecs = buildDanglingWireSpecs(
@@ -3124,8 +3492,10 @@
         unknownInfo,
         positions,
         state.contentBounds,
-        false
+        false,
+        wirePaths
       );
+      syncSelectionHighlight();
 
       renderMinimap();
       if (opts.preserveTransform) {
@@ -3195,23 +3565,24 @@
   }
 
   function internalNodeAccent(node) {
-    if (node.kind === "syntax_error_anchor" || node.broken) return "#ef4444";
-    if (node.kind === "file_diag_anchor") return node.hasError ? "#ef4444" : "#f59e0b";
-    if (node.kind === "entrypoint" || node.kind === "output_export") return "#5eead4";
-    if (node.kind === "html_element" || node.kind === "output_nav") return "#2dd4bf";
-    if (node.kind === "style_block" || node.kind === "output_styled") return "#c084fc";
-    if (node.kind === "output_resource") return "#a3e635";
-    if (node.kind === "output_http") return "#fb923c";
-    if (node.kind === "output_sse") return "#06b6d4";
-    if (node.kind === "output_subprocess") return "#a78bfa";
-    if (node.kind === "output_native") return "#e879f9";
-    if (node.kind === "css_rule") return "#f472b6";
-    if (node.kind === "css_atrule") return "#38bdf8";
-    if (node.kind === "class" || node.kind === "interface" || node.kind === "type_alias" || node.kind === "enum" || node.kind === "declaration") return "#a78bfa";
-    if (node.kind === "input_type_import" && node.status === "resolved") return "#94a3b8";
-    if (node.kind === "input_import" && node.status === "resolved") return node.webKind === "stylesheet" ? "#f472b6" : "#60a5fa";
-    if (node.kind === "dynamic_sink" || node.status === "dynamic") return "#ff4df0";
-    if (node.kind === "unresolved_sink" || node.status === "unresolved") return "#f59e0b";
+    if (node.kind === "syntax_error_anchor" || node.broken) return PROBLEM_ERROR_COLOR;
+    if (node.kind === "file_diag_anchor") return node.hasError ? PROBLEM_ERROR_COLOR : PROBLEM_WARNING_COLOR;
+    if (node.kind === "entrypoint") return WIRE.call;
+    if (node.kind === "output_export") return WIRE.export;
+    if (node.kind === "html_element" || node.kind === "output_nav") return WIRE.navigation;
+    if (node.kind === "style_block" || node.kind === "output_styled") return WIRE["style-match"];
+    if (node.kind === "output_resource") return WIRE.resource;
+    if (node.kind === "output_http") return WIRE.http;
+    if (node.kind === "output_sse") return WIRE.sse;
+    if (node.kind === "output_subprocess") return WIRE.subprocess;
+    if (node.kind === "output_native") return WIRE.native;
+    if (node.kind === "css_rule") return WIRE.stylesheet;
+    if (node.kind === "css_atrule") return WIRE["css-import"];
+    if (node.kind === "class" || node.kind === "interface" || node.kind === "type_alias" || node.kind === "enum" || node.kind === "declaration") return WIRE.inherits;
+    if (node.kind === "input_type_import" && node.status === "resolved") return WIRE["type-import"];
+    if (node.kind === "input_import" && node.status === "resolved") return node.webKind === "stylesheet" ? WIRE.stylesheet : WIRE.import;
+    if (node.kind === "dynamic_sink" || node.status === "dynamic") return WIRE.dynamic;
+    if (node.kind === "unresolved_sink" || node.status === "unresolved") return WIRE.unknown;
     return null;
   }
 
@@ -3483,9 +3854,10 @@
     );
     state.currentVisibleEdges = visibleEdges;
 
+    const wirePaths = [];
     for (const [edge, geom] of routeEdges(visibleEdges, positions, true)) {
-      const edgeId = edge.id || `${edge.source}->${edge.target}:${edge.kind}:${edge.line || 1}:${edge.label}`;
-      appendWireElements(wiresLayer, edge, edgeId, geom, () => inspectInternalEdge(file, edge));
+      wirePaths.push(geom.d);
+      appendWireElements(wiresLayer, edge, edgeKey(edge), geom, () => inspectInternalEdge(file, edge));
     }
 
     const diagAnchorSeverity = new Map();
@@ -3534,6 +3906,9 @@
         h: pos.h,
         groupClass: state.selectedId === node.id ? "selected" : "",
         groupAttrs: {
+          tabindex: "0",
+          role: "button",
+          "aria-label": `${plainKindName(node.kind)} ${node.name}${node.line ? `, line ${node.line}` : ""}. Inspect block.`,
           "data-node-id": node.id,
           ...(isSimple ? { "data-source-color": problemOverride || srcColor } : {}),
         },
@@ -3546,7 +3921,7 @@
         titleX,
         titleY: 21,
         titleMax: Math.max(8, titleLimit),
-        badge: rightLabel ? { text: rightLabel, color: accent || "#8b98ab" } : null,
+        badge: rightLabel ? { text: rightLabel, color: accent || "#b8b8b2" } : null,
         subtitle,
         subtitleY: 40,
         subtitleMax: 25,
@@ -3555,9 +3930,7 @@
         metaMax: pos.h >= 72 ? 27 : 30,
       });
 
-      g.addEventListener("mouseenter", () => highlightNeighborhood(node.id, visibleEdges, true));
-      g.addEventListener("mouseleave", clearHighlight);
-      g.addEventListener("click", (ev) => {
+      bindItemSelect(g, (ev) => {
         ev.stopPropagation();
         state.selectedId = node.id;
         inspectInternalNode(file, node);
@@ -3569,7 +3942,7 @@
         ev.stopPropagation();
         cancelEnsureNodeVisible();
         if ((node.kind === "input_import" || node.kind === "input_type_import" || node.kind === "output_nav" || node.kind === "output_styled" || node.kind === "output_resource") && node.targetFile) {
-          animatedZoomToFile(node.targetFile, ev.clientX, ev.clientY);
+          animatedZoomToFile(node.targetFile);
         } else {
           post({ type: "openSource", filePath: file.path, line: node.line || 1, column: node.column || 1 });
         }
@@ -3637,8 +4010,10 @@
       fileUnknownInfo,
       positions,
       state.contentBounds,
-      true
+      true,
+      wirePaths
     );
+    syncSelectionHighlight();
 
     renderMinimap();
     if (opts.preserveTransform) {
@@ -3660,9 +4035,10 @@
     const ukFileNote =
       state.wireMode === "detailed" && ukFileInfo.total > 0
         ? ukFileInfo.capped
-          ? ` · ${ukFileInfo.rendered}/${ukFileInfo.total} unknown (?) capped`
-          : ` · ${ukFileInfo.total} unknown (?)`
+          ? ` · ${ukFileInfo.rendered}/${ukFileInfo.total} unknown calls (?) capped`
+          : ` · ${ukFileInfo.total} unknown call${ukFileInfo.total === 1 ? "" : "s"} (?)`
         : "";
+    els.statusSummary.title = ukFileNote ? UNRESOLVED_NOTE : "";
     const webPageNote = totalPages > 1 ? ` (showing ${pageStart + 1}–${pageEnd} of ${totalAllComponents})` : "";
     const webCapNote = webParseCapped ? " · parse cap" : "";
     els.statusSummary.textContent = `${file.path}${errNote}${ukFileNote}${webCapNote} · ${inputs.length} in · ${components.length} def${webPageNote} · ${outputs.length} out · ${visibleEdges.length} wires`;
@@ -3731,6 +4107,7 @@
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-checked", active ? "true" : "false");
       btn.setAttribute("tabindex", active ? "0" : "-1");
+      if (active && els.levelCurrent) els.levelCurrent.textContent = btn.textContent;
     });
   }
 
@@ -3978,18 +4355,13 @@
     els.svg.querySelectorAll(".wire-group").forEach((g) => {
       g.classList.toggle("selected", g.dataset.edgeId === state.selectedId);
     });
-    els.svg.querySelectorAll(".dangling-wire-group").forEach((g) => {
-      const diagMatch =
-        state.activeDiagId &&
-        (g.dataset.diagIds || "").split(",").includes(state.activeDiagId);
-      g.classList.toggle("selected", g.dataset.wireId === state.selectedId || Boolean(diagMatch));
+    els.svg.querySelectorAll(".dangling-wire-group, .unknown-wire-group").forEach((g) => {
+      const itemIds = (g.dataset.diagIds || g.dataset.unknownIds || "").split(",");
+      g.classList.toggle("selected", isMarkerSelected(g.dataset.wireId, itemIds));
     });
-    els.svg.querySelectorAll(".unknown-wire-group").forEach((g) => {
-      const ukMatch =
-        state.activeUnknownCallId &&
-        (g.dataset.unknownIds || "").split(",").includes(state.activeUnknownCallId);
-      g.classList.toggle("selected", g.dataset.wireId === state.selectedId || Boolean(ukMatch));
-    });
+    // Selecting a wire during a trace keeps the trace highlight.
+    if (!state.activeTrace) syncSelectionHighlight();
+    else syncFlowPulses();
     updateMinimapViewport();
   }
 
@@ -4081,7 +4453,7 @@
       <li class="diag-list-item severity-${sev}${isActive ? " active" : ""}" ${rowAttr}>
         <div class="diag-list-top">
           <span class="diag-list-title">${escapeHtml(title)}</span>
-          <span style="display:inline-flex;gap:4px">
+          <span class="pill-group">
             <span class="pill source-${d.originKind === "debugger" ? "debugger" : "editor"}">${escapeHtml(src)}</span>
             <span class="pill ${sev}">${sevLbl}</span>
           </span>
@@ -4127,6 +4499,7 @@
     state.activeWireGroupDiags = null;
     state.lastSelectionContext = { type: "unknownCall", callId: active.id, calls: list };
 
+    markInspectorItem(`unknown:${active.id}`);
     const lvl = state.experienceLevel;
     const colNum = active.column || 1;
     const locStr = `${active.file}:${active.line || 1}:${colNum}`;
@@ -4157,9 +4530,9 @@
               ${list
                 .map(
                   (c, idx) => `
-                  <li class="diag-list-item${c.id === active.id ? " active" : ""}" data-select-unknown="${escapeHtml(c.id)}" tabindex="0" style="border-color:rgba(255,255,255,0.28)">
+                  <li class="diag-list-item${c.id === active.id ? " active" : ""}" data-select-unknown="${escapeHtml(c.id)}" tabindex="0">
                     <div class="diag-list-top">
-                      <span class="diag-list-title" style="color:#ffffff">#${idx + 1} ${escapeHtml(c.expression || c.target)}</span>
+                      <span class="diag-list-title" style="color:var(--text-main)">#${idx + 1} ${escapeHtml(c.expression || c.target)}</span>
                       <span class="pill unknown-call">?</span>
                     </div>
                     <div class="diag-list-meta">
@@ -4175,7 +4548,7 @@
 
     els.inspectorBody.innerHTML = `
       <div class="unknown-callout">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+        <div class="callout-head">
           <span class="pill unknown-call">${escapeHtml(catLabel)}</span>
           <span class="muted" style="font-size:11px">${escapeHtml(active.language === "cpp" ? "C++" : active.language === "java" ? "Java" : active.language === "typescript" ? "TypeScript" : active.language === "javascript" ? "JavaScript" : "Python")}</span>
         </div>
@@ -4237,6 +4610,7 @@
     state.activeWireGroupDiags = list;
     state.lastSelectionContext = { type: "diagnostic", mode: "wire", diagId: activeDiag.id, diags: list };
 
+    markInspectorItem(`diagnostic:${activeDiag.id}`);
     const lvl = state.experienceLevel;
     const sev = activeDiag.severity === "warning" ? "warning" : "error";
     const sevLabel = sev === "warning" ? "Warning" : "Error";
@@ -4272,8 +4646,8 @@
     if (lvl === "beginner") {
       bodyCalloutHtml = `
         <div class="diag-callout severity-${sev}">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
-            <span style="display:inline-flex;gap:5px;align-items:center">
+          <div class="callout-head">
+            <span class="pill-group">
               <span class="pill ${sev}">${sevLabel}</span>
               <span class="pill source-${originKind}">${escapeHtml(sourceLabel)}</span>
             </span>
@@ -4299,8 +4673,8 @@
     } else if (lvl === "developer") {
       bodyCalloutHtml = `
         <div class="diag-callout severity-${sev}">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
-            <span style="display:inline-flex;gap:5px;align-items:center">
+          <div class="callout-head">
+            <span class="pill-group">
               <span class="pill ${sev}">${sevLabel}</span>
               <span class="pill source-${originKind}">${escapeHtml(sourceLabel)}</span>
             </span>
@@ -4326,8 +4700,8 @@
           : `L${activeDiag.line}:C${colNum}`;
       bodyCalloutHtml = `
         <div class="diag-callout severity-${sev}">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
-            <span style="display:inline-flex;gap:5px;align-items:center">
+          <div class="callout-head">
+            <span class="pill-group">
               <span class="pill ${sev}">${sevLabel}</span>
               <span class="pill source-${originKind}">${escapeHtml(sourceLabel)}</span>
             </span>
@@ -4431,6 +4805,7 @@
   }
 
   function renderAllIssuesInspector() {
+    markInspectorItem("issues");
     const all = state.diagnostics || [];
     state.activeTrace = null;
     clearTraceHighlight();
@@ -4691,6 +5066,7 @@
     const activeNode = activeEntry.node;
 
     const lvl = state.experienceLevel;
+    markInspectorItem(`trace:${start.id}`);
     els.inspectorTitle.textContent = lvl === "beginner" ? `Following: ${presApi.formatReadableName(start.symbol)}` : `Trace: ${start.symbol}`;
     setOpenSourceButton(activeNode.file, activeNode.line);
 
@@ -4899,6 +5275,7 @@
     state.activeTrace = null;
     clearTraceHighlight();
     state.lastSelectionContext = { type: "file", fileId: file.id };
+    markInspectorItem(`file:${file.id}`);
     const lvl = state.experienceLevel;
     els.inspectorTitle.textContent = file.name;
     setOpenSourceButton(file.opaqueResource ? null : file.path, 1);
@@ -4976,7 +5353,7 @@
       fileDiags.length > 0
         ? `<div class="detail-section">
             <h3>Errors &amp; Warnings (${fileDiags.length})</h3>
-            <button id="btn-file-inspect-diags" type="button" class="btn btn-block" style="margin-bottom:6px;border-color:rgba(239,68,68,0.5);color:#fecaca">Inspect ${fileDiags.length} Issue${fileDiags.length === 1 ? "" : "s"}</button>
+            <button id="btn-file-inspect-diags" type="button" class="btn btn-block" style="margin-bottom:6px;border-color:var(--wire-broken);color:var(--error-text)">Inspect ${fileDiags.length} Issue${fileDiags.length === 1 ? "" : "s"}</button>
           </div>`
         : "";
 
@@ -5050,8 +5427,15 @@
         : `<div class="detail-kv"><span>Rules / At-Rules</span><span>${m.rules || 0} / ${m.atRules || 0}</span></div>
            <div class="detail-kv"><span>@import / Linked HTML</span><span>${m.imports || 0} / ${m.linkedByHtml || 0}</span></div>
            <div class="detail-kv"><span>Proven Element Matches</span><span>${m.matchedElements || 0}</span></div>`
-      : `<div class="detail-kv"><span>Classes / Functions</span><span>${m.classes || 0} / ${m.functions || 0}</span></div>
-         <div class="detail-kv"><span>Unresolved / Dynamic</span><span>${(m.unresolvedRefs || 0) + (m.unresolvedImports || 0)} / ${m.dynamicRefs || 0}</span></div>`;
+      : `<div class="detail-kv"><span>Classes / Functions</span><span>${m.classes || 0} / ${m.functions || 0}</span></div>`;
+    // Web pages usually have none of these, so they list them only when there is something to explain.
+    const hasUnconfirmed = m.unresolvedRefs || m.unresolvedImports || m.dynamicRefs || file.unknownCalls?.length;
+    const unconfirmedRows = !isWeb || hasUnconfirmed
+      ? `<div class="detail-kv"><span>Unresolved refs + imports</span><span>${m.unresolvedRefs || 0} + ${m.unresolvedImports || 0}</span></div>
+         <div class="detail-kv"><span>Dynamic refs</span><span>${m.dynamicRefs || 0}</span></div>
+         ${Array.isArray(file.unknownCalls) ? `<div class="detail-kv"><span>Unknown call sites (?)</span><span>${file.unknownCalls.length}</span></div>` : ""}
+         <p class="muted detail-note">${UNRESOLVED_NOTE}</p>`
+      : "";
 
     els.inspectorBody.innerHTML = `
       <div class="plain-callout">
@@ -5073,6 +5457,7 @@
         <div class="detail-kv"><span>Path</span><code>${escapeHtml(file.path)}</code></div>
         <div class="detail-kv"><span>Lines</span><span>${file.lineCount || 0}</span></div>
         ${summaryRows}
+        ${unconfirmedRows}
       </div>
       ${file.parseError ? `<div class="detail-section"><h3>Parse Error</h3><p class="text-danger">Line ${file.parseError.line}: ${escapeHtml(file.parseError.message)}</p></div>` : ""}
     `;
@@ -5248,12 +5633,12 @@
   function requestNativePanel(key, target, mode = "relationships") {
     const requestId = ++nativeRequestId;
     rememberNativeTarget(key, target);
-    nativePanels.set(key, {requestId, loading:true, mode});
+    nativePanels.set(key, {requestId, scanGen: state.scanGeneration, loading:true, mode});
     if (nativePanels.size > 50) {
       const oldest = nativePanels.keys().next().value;
       nativePanels.delete(oldest); nativeTargets.delete(oldest);
     }
-    post({type:"nativeInspect", key, requestId, ...target, mode});
+    post({type:"nativeInspect", key, requestId, scanGeneration: state.scanGeneration, ...target, mode});
     refreshNativePanel(key);
   }
   function refreshNativePanel(key) {
@@ -5285,6 +5670,15 @@
     if (file.language === "cpp") {
       const def = state.sharedIndex ? state.sharedIndex.defById.get(callable.id) : null;
       const stepsList = Array.isArray(def?.steps) ? def.steps : [];
+      const callers = presApi.findCallersOfCallable(state.graph, callable.id, file.id, callable.qualname || callable.name);
+      const cppPartial = Boolean(
+        state.graph?.truncated ||
+        state.graph?.cppStatus?.state !== "ready" ||
+        state.graph?.cppStatus?.callHierarchyCapped
+      );
+      const callersHtml = callers.length
+        ? `<ul class="detail-list">${callers.slice(0, 12).map((c) => `<li><code>${escapeHtml(c.callerName)}</code> <span class="muted">(${escapeHtml(c.file)}:${c.line}${c.column ? `:${c.column}` : ""})</span></li>`).join("")}${callers.length > 12 ? `<li class="muted">+${callers.length - 12} more call site(s)</li>` : ""}</ul>`
+        : `<p class="muted">${cppPartial ? "No direct callers observed in traced calls (C++ scan or provider data is partial)." : "No direct callers observed in traced static/provider calls (runtime or dynamic callers are not ruled out)."}</p>`;
       const callsHtml = stepsList.length
         ? `<ol class="callable-step-list">${stepsList
             .map((s, idx) => {
@@ -5295,13 +5689,17 @@
               return `<li class="callable-step-item"><div class="callable-step-head"><span class="callable-step-num">Call ${idx + 1}</span><button type="button" class="btn-mini accent" data-callable-line="${s.line || callable.line}">L${s.line || callable.line}</button></div><div>${escapeHtml(targetNote)}</div></li>`;
             })
             .join("")}</ol>`
-        : `<p class="muted">${callable.isDeclaration ? "Header declaration — inspect definition for outgoing calls." : "No provider-backed outgoing calls recorded."}</p>`;
+        : `<p class="muted">${callable.isDeclaration ? "Header declaration — inspect definition for outgoing calls." : cppPartial ? "No outgoing calls recorded in this scan (C++ provider data is partial)." : "No outgoing calls recorded by C++ provider."}</p>`;
       return `
         <div class="plain-callout">
           <strong>${escapeHtml(callable.qualname)}</strong><br/>
           <code>${escapeHtml(callable.signature || callable.name)}</code>
         </div>
           <div class="detail-section">
+                  <h3>Incoming Callers (${callers.length})</h3>
+          ${callersHtml}
+        </div>
+        <div class="detail-section">
           <h3>Provider Outgoing Calls (${stepsList.length})</h3>
           ${callsHtml}
         </div>
@@ -5395,8 +5793,9 @@
     state.activeTrace = null;
     clearTraceHighlight();
     state.lastSelectionContext = { type: "callable", fileId: file.id, callableId: callable.id };
+    markInspectorItem(`symbol:${callable.id}`);
     els.inspectorTitle.textContent = callable.qualname;
-    setOpenSourceButton(file.path, callable.line || 1, callable.selectionColumn || 1);
+    setOpenSourceButton(file.path, callable.selectionLine || callable.line || 1, callable.selectionColumn || 1);
 
     const qualKey = `${file.id}|${callable.qualname}`;
     const scopeValues = state.dfIndex
@@ -5511,6 +5910,7 @@
     const targetFile = state.sharedIndex?.fileById.get(edge.target);
     const details = relations.workspaceEdgeDetails(edge, sourceFile, targetFile, escapeHtml);
     const { sites } = details;
+    markInspectorItem(`edge:${edgeKey(edge)}`);
     els.inspectorTitle.textContent = details.title;
     if (edge.kind === "dynamic_call" && edge.targetFile && !state.sharedIndex?.fileById.get(edge.targetFile)?.opaqueResource) {
       setOpenSourceButton(edge.targetFile, edge.targetLine || 1, edge.targetColumn || 1);
@@ -5542,8 +5942,9 @@
     }
 
     state.lastSelectionContext = { type: "node", fileId: file.id, nodeId: node.id };
+    markInspectorItem(`symbol:${node.id}`);
     els.inspectorTitle.textContent = node.name;
-    setOpenSourceButton(file.path, node.line || 1, node.column || 1);
+    setOpenSourceButton(file.path, node.selectionLine || node.line || 1, node.selectionColumn || node.column || 1);
 
     let extra = "";
     if (node.kind === "class" && node.methods && node.methods.length) {
@@ -5607,6 +6008,7 @@
   }
 
   function inspectInternalEdge(file, edge) {
+    markInspectorItem(`edge:${edgeKey(edge)}`);
     els.inspectorTitle.textContent = edge.kind === "dynamic_call" ? "Dynamic Call Candidate" : "Internal Wire";
     setOpenSourceButton(edge.kind === "dynamic_call" ? edge.targetFile : file.path,
       edge.kind === "dynamic_call" ? edge.targetLine : edge.line || 1,
@@ -5645,7 +6047,7 @@
         safe.vp.left + t.x + p.x * t.scale < safe.right &&
         safe.vp.top + t.y + (p.y + p.h) * t.scale > safe.top &&
         safe.vp.top + t.y + p.y * t.scale < safe.bottom);
-      if (resized || !visible) fitToViewport();
+      if (resized || !visible) fitToViewport({ overview: state.circuitOverview });
       else applyViewportTransform();
       if (state.virtualMap) syncVirtualizedMapDom();
     }
@@ -5682,9 +6084,12 @@
       }
       if (state.hierarchyDetailMode === "coverageLimits") {
         renderHierarchyLimitsDetail();
+      } else if (state.hierarchyDetailMode === "nativeCursor") {
+        renderNativeCursorDetail();
       } else {
         renderHierarchyDetail(state.hierarchySelectedItem);
       }
+      scheduleHierReflow();
     } else restoreCircuitViewport();
   }
 
@@ -5738,10 +6143,33 @@
     state.hierarchyExpanded.add(`lib-file:${fileId}`);
   }
 
+  /** Cards shown before "Show more" is used. Child groups start at two rows. The top-level file list keeps the full page. */
+  function hierStartLimit(pageKey) {
+    const { hierPageSize } = getRuntimeOpts();
+    const isRootList = pageKey === "__sec:library" && !(state.sharedIndex?.entrySeeds.length > 0);
+    return isRootList ? hierPageSize : Math.min(hierPageSize, Math.max(4, state.hierColumns * 2));
+  }
+
+  /** How many of `total` items a group shows. The limit is remembered, so resizing never hides a shown card. */
+  function hierGroupLimit(pageKey, total) {
+    const known = state.hierarchyPageLimits.get(pageKey);
+    if (known) return known;
+    const start = hierStartLimit(pageKey);
+    // The "Show more" card takes the last place of the second row.
+    const limit = total > start && start < getRuntimeOpts().hierPageSize ? start - 1 : start;
+    state.hierarchyPageLimits.set(pageKey, limit);
+    return limit;
+  }
+
+  /** Raise a group's limit so the item at `position` is shown. */
+  function revealHierPosition(pageKey, position) {
+    const current = state.hierarchyPageLimits.get(pageKey) || hierStartLimit(pageKey) - 1;
+    if (position + 1 > current) state.hierarchyPageLimits.set(pageKey, position + 10);
+  }
+
   function ensureHierarchyPaginationForFile(fileId, targetDefId = null) {
     if (!state.sharedIndex || !fileId) return;
     const idx = state.sharedIndex;
-    const { hierPageSize } = getRuntimeOpts();
     const parts = String(fileId).split("/").filter(Boolean);
     let curFolder = idx.folderRoot;
     let containerKey = "__sec:library";
@@ -5749,13 +6177,7 @@
     for (let i = 0; i < parts.length - 1; i += 1) {
       const seg = parts[i];
       const dirNames = Array.from(curFolder.folders.keys()).sort();
-      const dirPos = dirNames.indexOf(seg);
-      if (dirPos >= 0) {
-        const curLim = state.hierarchyPageLimits.get(containerKey) || hierPageSize;
-        if (dirPos + 1 > curLim) {
-          state.hierarchyPageLimits.set(containerKey, dirPos + 10);
-        }
-      }
+      revealHierPosition(containerKey, dirNames.indexOf(seg));
       if (!curFolder.folders.has(seg)) break;
       curFolder = curFolder.folders.get(seg);
       containerKey = `lib-dir:${curFolder.path}`;
@@ -5763,26 +6185,17 @@
 
     const files = curFolder.files || [];
     const filePos = files.findIndex((f) => f.id === fileId);
-    if (filePos >= 0) {
-      const dirCount = curFolder.folders.size;
-      const combinedPos = dirCount + filePos;
-      const curLim = state.hierarchyPageLimits.get(containerKey) || hierPageSize;
-      if (combinedPos + 1 > curLim) {
-        state.hierarchyPageLimits.set(containerKey, combinedPos + 10);
-      }
-    }
+    if (filePos >= 0) revealHierPosition(containerKey, curFolder.folders.size + filePos);
 
     if (targetDefId) {
       const fKey = `lib-file:${fileId}`;
       const defs = (idx.defsByFile.get(fileId) || []).filter((d) => !d.parentId || d.kind === "class");
       const defObj = idx.defById.get(targetDefId);
       const topId = defObj && defObj.parentId ? defObj.parentId : targetDefId;
-      const defPos = defs.findIndex((d) => d.id === topId);
-      if (defPos >= 0) {
-        const curLim = state.hierarchyPageLimits.get(fKey) || hierPageSize;
-        if (defPos + 1 > curLim) {
-          state.hierarchyPageLimits.set(fKey, defPos + 10);
-        }
+      revealHierPosition(fKey, defs.findIndex((d) => d.id === topId));
+      if (defObj && defObj.parentId) {
+        const methods = (idx.defsByFile.get(fileId) || []).filter((d) => d.parentId === defObj.parentId);
+        revealHierPosition(`lib-def:${fileId}:${defObj.parentId}`, methods.findIndex((d) => d.id === targetDefId));
       }
     }
   }
@@ -5840,12 +6253,20 @@
     return { severity, text, diags };
   }
 
+  function renderNativeCursorDetail() {
+    els.hierarchyDetail?.classList.remove("closed");
+    const body = els.hierarchyDetailBody || els.hierarchyDetail;
+    if (body) body.innerHTML = nativePanelHtml("cursor");
+  }
+
   function renderHierarchyDetail(item) {
     if (!els.hierarchyDetail) return;
     const bodyEl = els.hierarchyDetailBody || els.hierarchyDetail;
     if (!item) {
+      state.hierarchyDetailMode = null;
       els.hierarchyDetail.classList.add("closed");
       bodyEl.innerHTML = "";
+      state.hierDetailItemKey = null;
       return;
     }
     state.hierarchyDetailMode = null;
@@ -5873,7 +6294,7 @@
     const parseHtml =
       file && file.parseError
         ? `<div class="diag-callout severity-error" style="border-style:dashed">
-            <div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:4px">
+            <div class="callout-head">
               <span class="pill error">Static Parse Failure</span>
               <code>${escapeHtml(file.path)}:${file.parseError.line}</code>
             </div>
@@ -5926,6 +6347,13 @@
       }
     `;
 
+    // A different item starts at the top. Updates to the same item keep the scroll.
+    const itemKey = item.pathKey || item.label;
+    if (state.hierDetailItemKey !== itemKey) {
+      state.hierDetailItemKey = itemKey;
+      bodyEl.scrollTop = 0;
+    }
+
     document.getElementById("btn-hier-open-code")?.addEventListener("click", () => {
       post({
         type: "openSource",
@@ -5959,16 +6387,16 @@
 
   function hierAccentForSpec(r) {
     if (r.diagSummary) return r.diagSummary.severity === "error" ? PROBLEM_ERROR_COLOR : PROBLEM_WARNING_COLOR;
-    if (r.parseError) return "#ef4444";
+    if (r.parseError) return PROBLEM_ERROR_COLOR;
     switch (r.badgeClass) {
-      case "entry": return "#5eead4";
-      case "branch": return "#a78bfa";
-      case "folder": return "#38bdf8";
-      case "file": return "#94a3b8";
-      case "dynamic": return "#ff4df0";
-      case "unknown": return "#d97706";
-      case "cycle": return "#a78bfa";
-      default: return r.kindBadge === "METHOD" || r.kindBadge === "LOCAL" ? "#4ade80" : "#60a5fa";
+      case "entry": return WIRE.call;
+      case "branch": return WIRE.data;
+      case "folder": return WIRE["type-import"];
+      case "file": return "#b8b8b2";
+      case "dynamic": return WIRE.dynamic;
+      case "unknown": return WIRE.unknown;
+      case "cycle": return WIRE.navigation;
+      default: return r.kindBadge === "METHOD" || r.kindBadge === "LOCAL" ? WIRE.call : WIRE.import;
     }
   }
 
@@ -6028,8 +6456,8 @@
     const idx = state.sharedIndex;
     const { hierPageSize, hierDomCap, hierMaxDepth } = getRuntimeOpts();
     const files = (state.graph && state.graph.files) || [];
-    const HIER_CARD_W = 228;
     const HIER_CARD_H = 92;
+    const moreStep = Math.min(hierPageSize, state.hierColumns * 4);
 
     let domCapped = false;
     let depthCapped = false;
@@ -6064,6 +6492,25 @@
       return nodeSpec;
     }
 
+    function registerMore(pageKey, total, limit, depth, parentChildren) {
+      if (total <= limit) return;
+      // Short groups carry their own "Show more" card. The banner is for lists longer than a full page.
+      if (total > hierPageSize) pageCapped = true;
+      registerNode(
+        {
+          type: "more",
+          pathKey: `${pageKey}/more`,
+          depth,
+          pageKey,
+          nextLimit: limit + moreStep,
+          step: Math.min(moreStep, total - limit),
+          remaining: total - limit,
+          revealIndex: parentChildren.length,
+        },
+        parentChildren
+      );
+    }
+
     function buildDefChildren(def, parentPathKey, ancestryIds, ancestryLabels, depth, parentChildren) {
       const steps = Array.isArray(def.steps) ? def.steps : [];
       if (steps.length === 0) {
@@ -6078,25 +6525,12 @@
         );
         return;
       }
-      const limit = state.hierarchyPageLimits.get(parentPathKey) || hierPageSize;
+      const limit = hierGroupLimit(parentPathKey, steps.length);
       const slice = steps.slice(0, limit);
       for (let i = 0; i < slice.length; i += 1) {
         buildStepNode(slice[i], `${parentPathKey}/s${i}`, def.file, ancestryIds, ancestryLabels, depth + 1, parentChildren);
       }
-      if (steps.length > limit) {
-        pageCapped = true;
-        registerNode(
-          {
-            type: "more",
-            pathKey: `${parentPathKey}/more`,
-            depth: depth + 1,
-            pageKey: parentPathKey,
-            nextLimit: limit + hierPageSize,
-            remaining: steps.length - limit,
-          },
-          parentChildren
-        );
-      }
+      registerMore(parentPathKey, steps.length, limit, depth + 1, parentChildren);
     }
 
     function buildBranchChildren(branchStep, branchPathKey, srcFile, ancestryIds, ancestryLabels, depth, parentChildren) {
@@ -6128,24 +6562,11 @@
           parentChildren
         );
         if (armNode && expanded) {
-          const limit = state.hierarchyPageLimits.get(armKey) || hierPageSize;
+          const limit = hierGroupLimit(armKey, armSteps.length);
           for (let j = 0; j < Math.min(armSteps.length, limit); j += 1) {
             buildStepNode(armSteps[j], `${armKey}/s${j}`, srcFile, ancestryIds, [...ancestryLabels, arm.label], depth + 2, armNode.children);
           }
-          if (armSteps.length > limit) {
-            pageCapped = true;
-            registerNode(
-              {
-                type: "more",
-                pathKey: `${armKey}/more`,
-                depth: depth + 2,
-                pageKey: armKey,
-                nextLimit: limit + hierPageSize,
-                remaining: armSteps.length - limit,
-              },
-              armNode.children
-            );
-          }
+          registerMore(armKey, armSteps.length, limit, depth + 2, armNode.children);
         }
       }
     }
@@ -6174,7 +6595,7 @@
           parentChildren
         );
         if (cbNode && expanded) {
-          const limit = state.hierarchyPageLimits.get(stepPathKey) || hierPageSize;
+          const limit = hierGroupLimit(stepPathKey, cbSteps.length);
           for (let j = 0; j < Math.min(cbSteps.length, limit); j += 1) {
             buildStepNode(
               cbSteps[j],
@@ -6186,20 +6607,7 @@
               cbNode.children
             );
           }
-          if (cbSteps.length > limit) {
-            pageCapped = true;
-            registerNode(
-              {
-                type: "more",
-                pathKey: `${stepPathKey}/more`,
-                depth: depth + 1,
-                pageKey: stepPathKey,
-                nextLimit: limit + hierPageSize,
-                remaining: cbSteps.length - limit,
-              },
-              cbNode.children
-            );
-          }
+          registerMore(stepPathKey, cbSteps.length, limit, depth + 1, cbNode.children);
         }
         return;
       }
@@ -6450,7 +6858,7 @@
         parentChildren
       );
       if (fNode && expanded) {
-        const fLimit = state.hierarchyPageLimits.get(fKey) || hierPageSize;
+        const fLimit = hierGroupLimit(fKey, defs.length);
         const visibleDefs = defs.slice(0, fLimit);
         for (const d of visibleDefs) {
           if (d.kind === "class") {
@@ -6479,43 +6887,17 @@
               fNode.children
             );
             if (cNode && cExpanded) {
-              const mLimit = state.hierarchyPageLimits.get(cKey) || hierPageSize;
+              const mLimit = hierGroupLimit(cKey, methods.length);
               for (const m of methods.slice(0, mLimit)) {
                 buildDefNode(m, `lib-def:${f.id}:${m.id}`, depth + 2, [f.path, m.qualname], cNode.children);
               }
-              if (methods.length > mLimit) {
-                pageCapped = true;
-                registerNode(
-                  {
-                    type: "more",
-                    pathKey: `${cKey}/more`,
-                    depth: depth + 2,
-                    pageKey: cKey,
-                    nextLimit: mLimit + hierPageSize,
-                    remaining: methods.length - mLimit,
-                  },
-                  cNode.children
-                );
-              }
+              registerMore(cKey, methods.length, mLimit, depth + 2, cNode.children);
             }
           } else {
             buildDefNode(d, `lib-def:${f.id}:${d.id}`, depth + 1, [f.path, d.qualname || d.name], fNode.children);
           }
         }
-        if (defs.length > fLimit) {
-          pageCapped = true;
-          registerNode(
-            {
-              type: "more",
-              pathKey: `${fKey}/more`,
-              depth: depth + 1,
-              pageKey: fKey,
-              nextLimit: fLimit + hierPageSize,
-              remaining: defs.length - fLimit,
-            },
-            fNode.children
-          );
-        }
+        registerMore(fKey, defs.length, fLimit, depth + 1, fNode.children);
       }
     }
 
@@ -6546,7 +6928,7 @@
         ...folderFiles.map((f) => ({ kind: "file", file: f })),
       ];
       const containerKey = pathPrefix || "__sec:library";
-      const limit = state.hierarchyPageLimits.get(containerKey) || hierPageSize;
+      const limit = hierGroupLimit(containerKey, combined.length);
       const slice = combined.slice(0, limit);
 
       for (const entry of slice) {
@@ -6579,20 +6961,7 @@
         }
       }
 
-      if (combined.length > limit) {
-        pageCapped = true;
-        registerNode(
-          {
-            type: "more",
-            pathKey: `${containerKey}/more`,
-            depth,
-            pageKey: containerKey,
-            nextLimit: limit + hierPageSize,
-            remaining: combined.length - limit,
-          },
-          parentChildren
-        );
-      }
+      registerMore(containerKey, combined.length, limit, depth, parentChildren);
     }
 
     const sections = [];
@@ -6712,6 +7081,7 @@
     const idx = state.sharedIndex;
     const hasEntries = idx.entrySeeds.length > 0;
     const phases = hasEntries ? ["primary", "library"] : ["all"];
+    syncHierColumns();
     let lastModel = buildHierarchyModel();
     const maxIters = hierMaxDepth + 8;
 
@@ -6759,6 +7129,7 @@
     state.hierarchySelectedPathKey = null;
     state.hierarchySelectedItem = null;
     state.hierarchyDetailMode = "coverageLimits";
+    state.hierDetailItemKey = null;
     els.hierarchyTree?.querySelectorAll(".hier-card.selected").forEach((el) => el.classList.remove("selected"));
     els.hierarchyTree?.querySelectorAll(".hier-edge-group.active").forEach((eg) => eg.classList.remove("active"));
     els.hierarchyDetail.classList.remove("closed");
@@ -6791,6 +7162,13 @@
         : `${rootName} · ${idx.entrySeeds.length} entry seed(s)`;
     }
 
+    // The path inspector takes canvas width, so settle it before choosing the columns.
+    if (state.hierarchySelectedItem || state.hierarchyDetailMode || opts.focusPathKey) {
+      els.hierarchyDetail?.classList.remove("closed");
+    } else if (!state.hierarchySelectedPathKey) {
+      els.hierarchyDetail?.classList.add("closed");
+    }
+    syncHierColumns();
     const model = buildHierarchyModel();
     state.lastHierarchyModel = model;
     const {
@@ -6801,10 +7179,8 @@
       pageCapped,
       renderedCardCount,
       renderedOpenBranchCount,
-      hierPageSize,
       hierDomCap,
       hierMaxDepth,
-      cardW: HIER_CARD_W,
       cardH: HIER_CARD_H,
     } = model;
 
@@ -6848,7 +7224,7 @@
       }
       if (domCapped) caps.push(`Card limit reached (${renderedCardCount}/${hierDomCap} cards shown — collapse branches to narrow)`);
       if (depthCapped) caps.push(`Depth limit (${hierMaxDepth}) reached on deep branches`);
-      if (pageCapped) caps.push(`Branch items paged at ${hierPageSize} per level`);
+      if (pageCapped) caps.push("Long branches are paged. Use Show more to see the rest");
 
       if (caps.length === 0) {
         els.hierarchyCapsBanner.textContent = "";
@@ -6866,18 +7242,25 @@
       ? window.CircuitLayout.layoutHierarchyTree
       : null;
     const treeLayout = layoutTreeFn
-      ? layoutTreeFn(sections, { cardW: HIER_CARD_W, cardH: HIER_CARD_H, colGap: 78, rowGap: 22, rootGap: 34, sectionGap: 44 })
+      ? layoutTreeFn(sections, {
+          cardW: HIER_CARD_W,
+          cardH: HIER_CARD_H,
+          siblingGap: HIER_CARD_GAP,
+          padX: HIER_PAD_X,
+          maxRowW: state.hierRowW,
+        })
       : { positions: new Map(), edges: [], sectionHeaders: [], bounds: { minX: 0, minY: 0, width: 800, height: 600 } };
 
     state.hierBounds = treeLayout.bounds;
     state.hierPositions = treeLayout.positions;
+    state.hierWrapped = Boolean(treeLayout.wrapped);
 
     // Render SVG card diagram
     els.hierarchyTree.innerHTML = "";
     const defsEl = svgEl("defs");
     for (const mk of [
-      { id: "arrow-hier", color: "#4b5c78" },
-      { id: "arrow-hier-active", color: "#5eead4" },
+      { id: "arrow-hier", color: "#858580" },
+      { id: "arrow-hier-active", color: "#e4e4df" },
       ...Object.entries(relations.colors).map(([type, color]) => ({ id: "arrow-hier-" + type, color })),
     ]) {
       const marker = svgEl("marker", {
@@ -6932,12 +7315,15 @@
         "data-source": edge.sourceId,
         "data-target": edge.targetId,
       });
+      // A colored arrowhead always matches its line, selected or not.
+      const ownMarker = sourceStyle?.marker || (relation ? `url(#arrow-hier-${relation})` : "");
       eg.appendChild(
         svgEl("path", {
           d: edge.d,
-          class: `hier-edge-path${relation ? " relation-" + relation : ""}${sourceStyle ? " source-colored" : ""}`,
-          stroke: sourceStyle?.color || (relation && relations.colors[relation]) || "#4b5c78",
-          "marker-end": sourceStyle?.marker || (relation ? `url(#arrow-hier-${relation})` : isActiveEdge ? "url(#arrow-hier-active)" : "url(#arrow-hier)"),
+          class: `hier-edge-path${relation ? " relation-" + relation : " plain"}${sourceStyle ? " source-colored" : ""}`,
+          stroke: sourceStyle?.color || (relation && relations.colors[relation]) || "#858580",
+          "data-own-marker": ownMarker,
+          "marker-end": ownMarker || (isActiveEdge ? "url(#arrow-hier-active)" : "url(#arrow-hier)"),
         })
       );
       edgesLayer.appendChild(eg);
@@ -6957,19 +7343,40 @@
         return;
       }
       if (node.type === "more") {
-        const g = svgEl("g", { class: "hier-more-card", transform: `translate(${pos.x}, ${pos.y})` });
+        const label = `Show ${node.step} more (${node.remaining} left)`;
+        const g = svgEl("g", {
+          class: "hier-more-card",
+          transform: `translate(${pos.x}, ${pos.y})`,
+          role: "button",
+          tabindex: "0",
+          "aria-label": label,
+          "data-page-key": node.pageKey,
+        });
         g.appendChild(svgEl("rect", { x: 0, y: 0, width: pos.w, height: pos.h, class: "hier-notice-box" }));
         g.appendChild(
           svgEl(
             "text",
-            { x: 12, y: 28, fill: "#5eead4", class: "chip-subtitle" },
-            `Show ${Math.min(hierPageSize, node.remaining)} more (${node.remaining} left)…`
+            { x: 12, y: 28, class: "chip-subtitle hier-more-text" },
+            label
           )
         );
-        g.addEventListener("click", (ev) => {
+        const showMore = (ev) => {
           ev.stopPropagation();
           state.hierarchyPageLimits.set(node.pageKey, node.nextLimit);
           renderHierarchyView();
+          // Continue from the first card that this step revealed.
+          const siblings = state.hierNodesByPathKey.get(node.pageKey)?.children ||
+            state.lastHierarchyModel.sections.find((sec) => sec.id === "library")?.roots || [];
+          const revealed = siblings[node.revealIndex];
+          if (revealed?.type !== "node") return;
+          focusHierCard(revealed.pathKey);
+          ensureHierNodeVisible(revealed.pathKey);
+        };
+        g.addEventListener("click", showMore);
+        g.addEventListener("keydown", (ev) => {
+          if (ev.key !== "Enter" && ev.key !== " ") return;
+          ev.preventDefault();
+          showMore(ev);
         });
         nodesLayer.appendChild(g);
       }
@@ -7018,7 +7425,7 @@
           },
           bodyClass: `${bodyRoleCls}${bodyDiagCls}`.trim(),
           accent,
-          pinMode: "sides",
+          pinMode: "both",
           tooltip: `${r.label} — ${r.subtitle || ""}`,
           title: r.label,
           titleX: 13,
@@ -7027,8 +7434,8 @@
           badge: r.kindBadge
             ? {
                 text: r.kindBadge,
-                pillBg: r.isStart ? "rgba(94, 234, 212, 0.16)" : "rgba(148, 163, 184, 0.12)",
-                color: r.isStart ? "#5eead4" : accent,
+                pillBg: r.isStart ? "rgba(159, 186, 114, 0.18)" : "rgba(160, 160, 154, 0.12)",
+                color: r.isStart ? WIRE.call : accent,
               }
             : null,
           subtitle: r.subtitle || "",
@@ -7133,7 +7540,10 @@
               const act = eg.dataset.target === r.pathKey;
               eg.classList.toggle("active", act);
               const ep = eg.querySelector(".hier-edge-path");
-              if (ep) ep.setAttribute("marker-end", act ? "url(#arrow-hier-active)" : "url(#arrow-hier)");
+              if (ep) {
+                ep.setAttribute("marker-end", ep.getAttribute("data-own-marker") ||
+                  (act ? "url(#arrow-hier-active)" : "url(#arrow-hier)"));
+              }
             });
             renderHierarchyDetail(r);
             ensureHierNodeVisible(r.pathKey);
@@ -7170,17 +7580,22 @@
       renderHierarchyDetail(selectedRowObj);
     } else if (!state.hierarchySelectedPathKey) {
       state.hierarchySelectedItem = null;
-      if (state.hierarchyDetailMode !== "coverageLimits") {
+      if (state.hierarchyDetailMode === "nativeCursor") {
+        els.hierarchyDetail?.classList.remove("closed");
+      } else if (state.hierarchyDetailMode !== "coverageLimits") {
         renderHierarchyDetail(null);
       }
     } else if (state.hierarchySelectedItem) {
       renderHierarchyDetail(state.hierarchySelectedItem);
+    } else {
+      els.hierarchyDetail?.classList.add("closed");
     }
 
     if (opts.fit || !state.hierInitialFitDone) {
       fitHierarchyViewport(Boolean(opts.overviewFit));
       state.hierInitialFitDone = true;
     } else {
+      if (!state.hierUserTransformed) centerHierarchyX();
       applyHierarchyTransform();
     }
 
@@ -7235,40 +7650,46 @@
     renderWorkspaceView(opts);
   }
 
-  function animatedZoomToFile(fileId, clientX, clientY) {
+  function animatedZoomToFile(fileId) {
     if (state.sharedIndex?.fileById.get(fileId)?.opaqueResource) {
       const file = state.sharedIndex.fileById.get(fileId);
       inspectFileNode(file);
       openInspector();
       return;
     }
+    slideTo("entering-file", { type: "openFile", fileId });
+  }
+
+  /**
+   * Slide the map out, request the next view, then slide back in on a fixed timer.
+   * It never waits for file data, and plain re-renders do not animate.
+   */
+  function slideTo(className, message) {
     if (state.isTransitioning) return;
-    state.isTransitioning = true;
     if (!state.preserveTraceOnNav) {
       closeInspector();
     }
-
-    const rect = els.viewport.getBoundingClientRect();
-    const ox = typeof clientX === "number" ? clientX - rect.left : rect.width / 2;
-    const oy = typeof clientY === "number" ? clientY - rect.top : rect.height / 2;
-    els.zoomLayer.style.transformOrigin = `${ox}px ${oy}px`;
-    els.zoomLayer.classList.add("zooming-in");
-
+    const reduceMotion =
+      typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduceMotion) {
+      post(message);
+      return;
+    }
+    state.isTransitioning = true;
+    els.zoomLayer.classList.add(className);
+    const lockSeq = state.lockSeq;
     setTimeout(() => {
-      post({ type: "openFile", fileId });
-      els.zoomLayer.classList.remove("zooming-in");
-      els.zoomLayer.style.transformOrigin = "center center";
-      els.zoomLayer.classList.add("entering-file");
+      if (lockSeq === state.lockSeq) post(message);
       state.isTransitioning = false;
-      const clearEnter = () => els.zoomLayer.classList.remove("entering-file");
-      const fallbackTimer = setTimeout(clearEnter, 80);
+      const slideIn = () => els.zoomLayer.classList.remove(className);
+      const fallbackTimer = setTimeout(slideIn, 80);
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
           clearTimeout(fallbackTimer);
-          clearEnter();
+          slideIn();
         });
       });
-    }, 200);
+    }, 120);
   }
 
   function inspectRelatedFile(fileId) {
@@ -7286,63 +7707,64 @@
   }
 
   function animatedZoomOutToWorkspace() {
-    if (state.isTransitioning) return;
-    state.isTransitioning = true;
-    if (!state.preserveTraceOnNav) {
-      closeInspector();
-    }
-    els.zoomLayer.style.transformOrigin = "center center";
-    els.zoomLayer.classList.add("zooming-out");
-
-    setTimeout(() => {
-      post({ type: "goToWorkspace" });
-      els.zoomLayer.classList.remove("zooming-out");
-      state.isTransitioning = false;
-    }, 200);
+    slideTo("leaving-file", { type: "goToWorkspace" });
   }
 
   // Shared pan & zoom interaction for Circuit Map and Hierarchy
-  function bindCanvasPanZoom(vpEl, getTransform, setUserTransformed, applyFn, ignoreSelector, onEmptyClick) {
+  function bindCanvasPanZoom(vpEl, getTransform, setUserTransformed, applyFn, ignoreSelector, itemSelector, onEmptyClick) {
     if (!vpEl) return;
     let dragging = false;
     let dragMoved = false;
+    let pressedAt = { x: 0, y: 0 };
     let dragStart = { x: 0, y: 0 };
+    const onItem = (ev) => Boolean(ev.target?.closest?.(itemSelector));
 
     vpEl.addEventListener("mousedown", (ev) => {
-      if (ev.button !== 0 || (ignoreSelector && ev.target.closest(ignoreSelector))) return;
+      dragMoved = false;
+      if (state.busy || ev.button !== 0 || (ignoreSelector && ev.target.closest(ignoreSelector))) return;
       const t = getTransform();
       dragging = true;
-      dragMoved = false;
+      pressedAt = { x: ev.clientX, y: ev.clientY };
       dragStart = { x: ev.clientX - t.x, y: ev.clientY - t.y };
       vpEl.classList.add("dragging");
     });
 
     window.addEventListener("mousemove", (ev) => {
+      if (state.busy) dragging = false;
       if (!dragging) return;
-      const t = getTransform();
-      const nx = ev.clientX - dragStart.x;
-      const ny = ev.clientY - dragStart.y;
-      if (Math.hypot(nx - t.x, ny - t.y) > 4) {
+      if (!dragMoved) {
+        // The map holds still for a shaky click. Redrawing it here could lose the click.
+        if (Math.hypot(ev.clientX - pressedAt.x, ev.clientY - pressedAt.y) <= 4) return;
         dragMoved = true;
         setUserTransformed(true);
       }
-      t.x = nx;
-      t.y = ny;
+      const t = getTransform();
+      t.x = ev.clientX - dragStart.x;
+      t.y = ev.clientY - dragStart.y;
       applyFn();
     });
 
     window.addEventListener("mouseup", (ev) => {
-      if (dragging && !dragMoved && onEmptyClick) {
-        onEmptyClick(ev);
-      }
+      if (!state.busy && dragging && !dragMoved && !onItem(ev)) onEmptyClick();
       dragging = false;
       vpEl.classList.remove("dragging");
     });
 
+    // A drag that starts and ends on the same item also sends a click. It must not select the item.
+    // A key press on a button inside a card sends a click with no count, which always goes through.
+    vpEl.addEventListener(
+      "click",
+      (ev) => {
+        if (dragMoved && ev.detail > 0 && onItem(ev)) ev.stopPropagation();
+        dragMoved = false;
+      },
+      true
+    );
+
     vpEl.addEventListener(
       "wheel",
       (ev) => {
-        if (ignoreSelector && ev.target.closest(ignoreSelector)) return;
+        if (state.busy || (ignoreSelector && ev.target.closest(ignoreSelector))) return;
         ev.preventDefault();
         const rect = vpEl.getBoundingClientRect();
         const factor = ev.deltaY < 0 ? 1.12 : 0.89;
@@ -7360,10 +7782,9 @@
     (v) => { state.userTransformed = v; },
     applyViewportTransform,
     "#minimap-container, #zoom-controls, #web-page-controls, #inspector",
-    (ev) => {
-      if (state.inspectorOpen && !ev.target.closest(".chip-group, .wire-group")) {
-        closeInspector();
-      }
+    ".chip-group, .wire-group, .dangling-wire-group, .unknown-wire-group",
+    () => {
+      if (state.inspectorOpen) closeInspector();
     }
   );
 
@@ -7373,10 +7794,9 @@
     (v) => { state.hierUserTransformed = v; },
     applyHierarchyTransform,
     "#hierarchy-zoom-controls, #hierarchy-detail",
-    (ev) => {
-      const target = ev.target;
-      const inCard = target && typeof target.closest === "function" && target.closest(".hier-card, .hier-more-card");
-      if ((state.hierarchySelectedItem || state.hierarchyDetailMode === "coverageLimits") && !inCard) {
+    ".hier-card, .hier-more-card",
+    () => {
+      if (state.hierarchySelectedItem || state.hierarchyDetailMode) {
         state.hierarchySelectedPathKey = null;
         state.hierarchySelectedItem = null;
         state.hierarchyDetailMode = null;
@@ -7395,6 +7815,7 @@
     panFromMinimapEvent(ev);
   });
   window.addEventListener("mousemove", (ev) => {
+    if (state.busy) minimapDragging = false;
     if (!minimapDragging) return;
     panFromMinimapEvent(ev);
   });
@@ -7465,7 +7886,7 @@
   if (els.btnHierFit) {
     els.btnHierFit.addEventListener("click", () => {
       state.hierUserTransformed = false;
-      fitHierarchyViewport(true);
+      fitHierarchyViewport(!state.hierOverview);
     });
   }
   if (els.hierarchyTree) {
@@ -7550,26 +7971,60 @@
     });
   }
 
-  // View popover controls
-  function setViewPopoverOpen(open) {
-    els.viewPopover.classList.toggle("hidden", !open);
-    els.btnView.setAttribute("aria-expanded", open ? "true" : "false");
+  // Toolbar menus. Only one is open at a time.
+  const menus = [
+    { btn: els.btnLevel, popover: els.levelPopover },
+    { btn: els.btnView, popover: els.viewPopover },
+  ].filter((menu) => menu.btn && menu.popover);
+
+  function closeMenus(except = null) {
+    let closed = null;
+    for (const menu of menus) {
+      if (menu === except || menu.popover.classList.contains("hidden")) continue;
+      menu.popover.classList.add("hidden");
+      menu.btn.setAttribute("aria-expanded", "false");
+      closed = menu;
+    }
+    return closed;
   }
 
-  els.btnView.addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    const isHidden = els.viewPopover.classList.contains("hidden");
-    setViewPopoverOpen(isHidden);
-  });
+  /** Hang a menu from its own button and keep it inside the panel, even when the toolbar wraps. */
+  function placeMenu(menu) {
+    const EDGE = 8;
+    const panel = els.app.getBoundingClientRect();
+    const btn = menu.btn.getBoundingClientRect();
+    const width = Math.min(260, panel.width - EDGE * 2);
+    const top = btn.bottom + 4;
+    menu.popover.style.width = `${width}px`;
+    menu.popover.style.left = `${Math.max(panel.left + EDGE, Math.min(btn.left, panel.right - EDGE - width))}px`;
+    menu.popover.style.top = `${top}px`;
+    menu.popover.style.maxHeight = `${Math.max(80, panel.bottom - top - EDGE)}px`;
+  }
+
+  function placeOpenMenus() {
+    for (const menu of menus) if (!menu.popover.classList.contains("hidden")) placeMenu(menu);
+  }
+
+  for (const menu of menus) {
+    menu.btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      els.searchResults.classList.add("hidden");
+      closeMenus(menu);
+      const open = menu.popover.classList.contains("hidden");
+      menu.popover.classList.toggle("hidden", !open);
+      menu.btn.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) placeMenu(menu);
+    });
+  }
 
   // Toolbar, inspector, and search bindings
   els.btnBack.addEventListener("click", animatedZoomOutToWorkspace);
   els.btnFit.addEventListener("click", () => {
     state.userTransformed = false;
-    fitToViewport({ overview: true });
+    fitToViewport({ overview: !state.circuitOverview });
     if (state.virtualMap) syncVirtualizedMapDom();
   });
-  els.btnRefresh.addEventListener("click", () => post({ type: "refresh" }));
+  els.btnRefresh.addEventListener("click", requestRescan);
   document.getElementById("btn-workspace-folder")?.addEventListener("click", () => post({type:"selectWorkspaceFolder"}));
   els.btnZoomIn.addEventListener("click", () => zoomByFactor(1.2));
   els.btnZoomOut.addEventListener("click", () => zoomByFactor(0.83));
@@ -7592,6 +8047,8 @@
     state.flowEnabled = !state.flowEnabled;
     setTogglePill(els.btnFlow, state.flowEnabled ? "On" : "Off", state.flowEnabled);
     els.viewport.classList.toggle("flow-disabled", !state.flowEnabled);
+    // Showing the pulses restarts their animations, so set their phases again.
+    if (state.flowEnabled) syncFlowPulses(true);
   });
 
   els.btnWireMode.addEventListener("click", () => {
@@ -7662,7 +8119,7 @@
       els.searchResults.classList.add("hidden");
     }
     if (!ev.target.closest(".view-menu-wrap")) {
-      setViewPopoverOpen(false);
+      closeMenus();
     }
   });
 
@@ -7723,6 +8180,8 @@
   });
 
   window.addEventListener("keydown", (ev) => {
+    // Ignore the key without stopping it, so VS Code shortcuts keep working.
+    if (state.busy) return;
     if (ev.key === "/" && document.activeElement !== els.searchInput) {
       ev.preventDefault();
       els.searchInput.focus();
@@ -7735,13 +8194,14 @@
       return;
     }
     if (ev.key === "Escape") {
-      if (!els.viewPopover.classList.contains("hidden")) {
-        setViewPopoverOpen(false);
+      const closedMenu = closeMenus();
+      if (closedMenu) {
+        closedMenu.btn.focus();
       } else if (!els.searchResults.classList.contains("hidden") || document.activeElement === els.searchInput) {
         els.searchResults.classList.add("hidden");
         els.searchInput.blur();
       } else if (state.activeTab === "hierarchy") {
-        if (state.hierarchySelectedItem || state.hierarchyDetailMode === "coverageLimits") {
+        if (state.hierarchySelectedItem || state.hierarchyDetailMode) {
           state.hierarchySelectedPathKey = null;
           state.hierarchySelectedItem = null;
           state.hierarchyDetailMode = null;
@@ -7757,10 +8217,12 @@
   });
 
   window.addEventListener("resize", () => {
+    placeOpenMenus();
+    scheduleHierReflow();
     if (state.graph && state.activeTab === "circuit") {
       restoreCircuitViewport();
     } else if (state.graph && state.activeTab === "hierarchy" && !state.hierUserTransformed) {
-      fitHierarchyViewport();
+      fitHierarchyViewport(state.hierOverview);
       if (state.hierarchySelectedPathKey) {
         ensureHierNodeVisible(state.hierarchySelectedPathKey);
       }
@@ -7771,39 +8233,98 @@
     new ResizeObserver(() => {
       if (state.graph && state.activeTab === "circuit") restoreCircuitViewport();
     }).observe(els.viewport);
+    // The path inspector opening or closing also changes the hierarchy width.
+    if (els.hierarchyTreeScroll) new ResizeObserver(scheduleHierReflow).observe(els.hierarchyTreeScroll);
   }
 
   document.getElementById("btn-native-cursor")?.addEventListener("click", () => {
     state.hierarchyDetailMode = "nativeCursor";
+    state.hierDetailItemKey = null;
     state.hierarchySelectedItem = null;
     state.hierarchySelectedPathKey = null;
-    els.hierarchyDetail?.classList.remove("closed");
-    const body = els.hierarchyDetailBody || els.hierarchyDetail;
-    if (body) body.innerHTML = nativePanelHtml("cursor");
+    renderNativeCursorDetail();
     requestNativePanel("cursor", {cursor:true});
   });
 
   window.addEventListener("message", (event) => {
     const msg = event.data;
+    // An obsolete scan may not report progress, replace the map or unlock the panel.
+    if (msg && msg.scanId < state.activeScanId) return;
+    try {
+      handleHostMessage(event);
+    } finally {
+      if (msg && (msg.type === "graphData" || msg.type === "error")) setBusy(false);
+    }
+  });
+
+  function handleHostMessage(event) {
+    const msg = event.data;
     if (!msg || typeof msg.type !== "string") return;
 
     if (msg.type === "nativeContextData") {
+      if (msg.scanGeneration != null && msg.scanGeneration !== state.scanGeneration) return;
       const pending = nativePanels.get(msg.key);
-      if (!pending || pending.requestId !== msg.requestId) return;
-      nativePanels.set(msg.key, {requestId:msg.requestId, mode:pending.mode, sections:msg.sections, error:msg.error});
+      if (!pending || pending.requestId !== msg.requestId || pending.scanGen !== state.scanGeneration) return;
+      nativePanels.set(msg.key, {requestId:msg.requestId, scanGen:state.scanGeneration, mode:pending.mode, sections:msg.sections, error:msg.error});
+      if (Array.isArray(msg.reconcileOps) && msg.reconcileOps.length > 0 && state.graph && typeof relations.applyNativeReconcileOps === "function") {
+        const recRes = relations.applyNativeReconcileOps(state.graph, msg.reconcileOps);
+        if (recRes.changed) {
+          if (typeof presApi.invalidateCallerIndex === "function") presApi.invalidateCallerIndex(state.graph);
+          state.sharedIndex = buildSharedIndex(state.graph);
+          rebuildSearchIndex();
+          if (state.activeTab === "circuit") {
+            renderCurrentView({ preserveTransform: true });
+          } else {
+            state.circuitNeedsPreserveTransform = true;
+            state.circuitNeedsRender = true;
+          }
+          if (state.activeTab === "hierarchy") {
+            renderHierarchyView({ preserveTransform: true });
+            if (state.hierarchySelectedPathKey && state.hierNodesByPathKey.has(state.hierarchySelectedPathKey)) {
+              const updatedItem = state.hierNodesByPathKey.get(state.hierarchySelectedPathKey);
+              state.hierarchySelectedItem = updatedItem;
+              renderHierarchyDetail(updatedItem);
+            }
+          } else {
+            state.hierarchyNeedsRender = true;
+          }
+          if (state.inspectorOpen && state.lastSelectionContext) {
+            const ctx = state.lastSelectionContext;
+            if (ctx.type === "callable" || ctx.type === "node") {
+              const f = state.sharedIndex.fileById.get(ctx.fileId);
+              const cid = ctx.callableId || ctx.nodeId;
+              const c = f ? (f.callables || []).find((x) => x.id === cid) : null;
+              if (f && c) {
+                inspectCallable(f, c);
+                if (ctx.type === "node") state.lastSelectionContext = { type: "node", fileId: f.id, nodeId: cid };
+              }
+            } else if (ctx.type === "file") {
+              const f = state.sharedIndex.fileById.get(ctx.fileId);
+              if (f) inspectFileNode(f);
+            }
+          }
+        }
+      }
       refreshNativePanel(msg.key);
+
+
     } else if (msg.type === "sourceInvalidated") {
-      if (document.body) document.body.inert = true;
+      state.activeScanId += 1; // The host retires the current scan too.
+      setBusy(true, "invalidated");
       els.statusSummary.textContent = "Source changed. Updating map...";
     } else if (msg.type === "loading") {
+      state.activeScanId = msg.scanId ?? state.activeScanId;
+      setBusy(true);
       els.statusSummary.textContent = msg.message || "Scanning...";
+    } else if (msg.type === "scanProgress") {
+      if (state.busy) showScanProgress(msg);
     } else if (msg.type === "error") {
-      if (document.body) document.body.inert = false;
+      clearStaleMap();
+      els.locationHeading.textContent = "Scan failed. Click Rescan to try again.";
       els.emptyState.textContent = msg.message || "An error occurred.";
       els.emptyState.classList.remove("hidden");
       els.statusSummary.textContent = "Scan failed";
     } else if (msg.type === "graphData") {
-      if (document.body) document.body.inert = false;
       document.getElementById("btn-workspace-folder")?.classList.toggle("hidden", !(msg.workspaceFolderCount > 1));
       const folderButton = document.getElementById("btn-workspace-folder");
       if (folderButton) folderButton.title = "Choose workspace folder - " + (msg.graph?.workspaceRoot || "");
@@ -7814,7 +8335,6 @@
       state.pendingExpandFiles.clear();
       state.hierarchyDetailMode = null;
       closeInspector();
-      clearHighlight();
       state.selectedId = null;
       state.lastSelectionContext = null;
       state.cachedWorkspaceLayout = null;
@@ -8130,7 +8650,7 @@
       refreshCurrentContextForLevel();
 
     }
-  });
+  }
 
   syncLevelButtons(state.experienceLevel);
   syncWireModeUi();

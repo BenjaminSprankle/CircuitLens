@@ -1,5 +1,6 @@
 const fs = require("fs");
 const path = require("path");
+const { fileURLToPath } = require("node:url");
 
 const CPP_EXPLICIT_EXTS = new Set([".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"]);
 const JS_EXTS = new Set([".js", ".mjs", ".cjs", ".jsx"]);
@@ -29,7 +30,17 @@ function isIgnoredDirName(name) {
 
 function uriToFsPath(uri) {
   if (!uri) return "";
-  if (typeof uri === "string") return uri;
+  if (typeof uri === "string") {
+    if (/^file:\/\//i.test(uri)) {
+      try {
+        return fileURLToPath(uri);
+      } catch (_) {
+        return "";
+      }
+    }
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(uri)) return "";
+    return uri;
+  }
   if (uri.scheme && uri.scheme !== "file") return "";
   if (typeof uri.fsPath === "string" && uri.fsPath) return uri.fsPath;
   if (typeof uri.path === "string" && uri.path) {
@@ -475,6 +486,173 @@ function discoverWorkspaceFiles(workspaceRoot, options = {}) {
   };
 }
 
+function findStronglyConnectedComponents(nodes, getTargets) {
+  let nextIndex = 0;
+  const indices = new Map();
+  const lowlink = new Map();
+  const onStack = new Set();
+  const tarjanStack = [];
+  const sccs = [];
+  for (const root of nodes) {
+    if (indices.has(root)) continue;
+    const dfsStack = [{ node: root, edgeIdx: 0, edges: getTargets(root) || [] }];
+    indices.set(root, nextIndex);
+    lowlink.set(root, nextIndex);
+    nextIndex += 1;
+    tarjanStack.push(root);
+    onStack.add(root);
+    while (dfsStack.length > 0) {
+      const frame = dfsStack[dfsStack.length - 1];
+      const u = frame.node;
+      if (frame.edgeIdx < frame.edges.length) {
+        const v = frame.edges[frame.edgeIdx];
+        frame.edgeIdx += 1;
+        if (!indices.has(v)) {
+          indices.set(v, nextIndex);
+          lowlink.set(v, nextIndex);
+          nextIndex += 1;
+          tarjanStack.push(v);
+          onStack.add(v);
+          dfsStack.push({ node: v, edgeIdx: 0, edges: getTargets(v) || [] });
+        } else if (onStack.has(v)) {
+          const vIdx = indices.get(v);
+          if (vIdx < lowlink.get(u)) lowlink.set(u, vIdx);
+        }
+      } else {
+        dfsStack.pop();
+        if (dfsStack.length > 0) {
+          const parent = dfsStack[dfsStack.length - 1].node;
+          if (lowlink.get(u) < lowlink.get(parent)) lowlink.set(parent, lowlink.get(u));
+        }
+        if (lowlink.get(u) === indices.get(u)) {
+          const scc = [];
+          while (tarjanStack.length > 0) {
+            const w = tarjanStack.pop();
+            onStack.delete(w);
+            scc.push(w);
+            if (w === u) break;
+          }
+          sccs.push(scc);
+        }
+      }
+    }
+  }
+  return sccs;
+}
+
+function collectImportCycles(nodes, resolvedAdj, options = {}) {
+  const maxCycles = options.maxCyclesPerFile || 4;
+  const maxBfsSteps = options.maxBfsSteps || 50000;
+  const maxRotatedLen = options.maxRotatedLen || 32;
+  const cyclesByFile = new Map();
+  for (const f of nodes) cyclesByFile.set(f, []);
+  const sccs = findStronglyConnectedComponents(nodes, (u) => (resolvedAdj.get(u) || []).map((e) => e.to));
+  const pushCycle = (targetFile, rec) => {
+    const arr = cyclesByFile.get(targetFile);
+    if (!arr || arr.length >= maxCycles) return;
+    if (arr.some((c) => c.from === rec.from && c.to === rec.to && c.line === rec.line)) return;
+    arr.push(rec);
+  };
+  for (const scc of sccs) {
+    for (const u of scc) {
+      for (const e of resolvedAdj.get(u) || []) {
+        if (e.to === u) pushCycle(u, { from: u, to: u, line: e.line, chain: [u, u] });
+      }
+    }
+    if (scc.length === 1) continue;
+    const sccSet = new Set(scc);
+    const uncovered = new Set(scc);
+    let steps = 0;
+    while (uncovered.size > 0 && steps < maxBfsSteps) {
+      const start = uncovered.values().next().value;
+      const parent = new Map();
+      const queue = [];
+      let qHead = 0;
+      let closingFrom = null;
+      let closingLine = 1;
+      for (const e of resolvedAdj.get(start) || []) {
+        if (!sccSet.has(e.to) || e.to === start || parent.has(e.to)) continue;
+        parent.set(e.to, { prev: start, line: e.line });
+        queue.push(e.to);
+      }
+      while (qHead < queue.length && !closingFrom && steps < maxBfsSteps) {
+        const cur = queue[qHead++];
+        steps += 1;
+        for (const e of resolvedAdj.get(cur) || []) {
+          if (!sccSet.has(e.to)) continue;
+          if (e.to === start) { closingFrom = cur; closingLine = e.line; break; }
+          if (!parent.has(e.to)) { parent.set(e.to, { prev: cur, line: e.line }); queue.push(e.to); }
+        }
+      }
+      if (!closingFrom) { uncovered.delete(start); continue; }
+      const revNodes = [closingFrom];
+      const revLines = [closingLine];
+      let walk = closingFrom;
+      let guard = 0;
+      while (walk && walk !== start && guard++ <= scc.length) {
+        const p = parent.get(walk);
+        if (!p) break;
+        revNodes.push(p.prev);
+        revLines.push(p.line);
+        walk = p.prev;
+      }
+      const cycleNodes = revNodes.reverse();
+      const cycleLines = revLines.reverse();
+      const k = cycleNodes.length;
+      const sharedClosed = k > maxRotatedLen ? [...cycleNodes, cycleNodes[0]] : null;
+      for (let j = 0; j < k; j += 1) {
+        const node = cycleNodes[j];
+        uncovered.delete(node);
+        const prevIdx = (j - 1 + k) % k;
+        const chain = sharedClosed || [...cycleNodes.slice(j), ...cycleNodes.slice(0, j), node];
+        pushCycle(node, { from: cycleNodes[prevIdx], to: node, line: cycleLines[prevIdx], chain });
+      }
+    }
+    if (options.includeSccFallback && uncovered.size > 0) {
+      for (const fromNode of scc) {
+        if (uncovered.size === 0) break;
+        for (const e of resolvedAdj.get(fromNode) || []) {
+          if (uncovered.has(e.to)) {
+            uncovered.delete(e.to);
+            pushCycle(e.to, { from: fromNode, to: e.to, line: e.line, sccSize: scc.length });
+          }
+        }
+      }
+    }
+  }
+  return cyclesByFile;
+}
+
+function createWsBucketAdder(wsEdgeBuckets, incomingByFile, idPrefix) {
+  return (source, target, kind, status, symbol, line, detail, site = null) => {
+    if (!source || !target || source === target) return;
+    if (!incomingByFile.has(target)) incomingByFile.set(target, new Set());
+    incomingByFile.get(target).add(source);
+    const key = `${kind}:${source}->${target}`;
+    if (!wsEdgeBuckets.has(key)) {
+      wsEdgeBuckets.set(key, {
+        id: `${idPrefix}:${kind}:${source}->${target}`,
+        source,
+        target,
+        kind,
+        status: status || "resolved",
+        symbols: [],
+        lines: [],
+        detail: detail || `${kind} from ${source} to ${target}`,
+      });
+    }
+    const b = wsEdgeBuckets.get(key);
+    if (symbol && !b.symbols.includes(symbol)) b.symbols.push(symbol);
+    if (Number.isInteger(line) && !b.lines.includes(line)) b.lines.push(line);
+    if (site) {
+      if (!b.sites) b.sites = [];
+      if (!b.sites.some((s) => s.line === site.line && s.column === site.column && s.ownerId === site.ownerId)) {
+        b.sites.push(site);
+      }
+    }
+  };
+}
+
 module.exports = {
   CPP_EXPLICIT_EXTS,
   JS_EXTS,
@@ -484,6 +662,9 @@ module.exports = {
   CSS_EXTS,
   CANONICAL_LANGUAGES,
   IGNORED_DIRS,
+  collectImportCycles,
+  createWsBucketAdder,
+  findStronglyConnectedComponents,
   isIgnoredDirName,
   detectFileLanguage,
   discoverWorkspaceFiles,

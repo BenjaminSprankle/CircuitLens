@@ -966,11 +966,146 @@
     );
   }
 
+  /** Rectangles in a coarse grid, so a lookup only checks what is close by. */
+  function createRectGrid() {
+    const CELL = 96;
+    const cells = new Map();
+    let query = 0;
+    const cellOf = (value) => Math.floor(value / CELL);
+    const keyOf = (cx, cy) => cx * 100003 + cy;
+    return {
+      add({ x, y, w, h }, owner = null) {
+        const rect = { x, y, w, h, owner, query: 0 };
+        for (let cx = cellOf(x); cx <= cellOf(x + w); cx += 1) {
+          for (let cy = cellOf(y); cy <= cellOf(y + h); cy += 1) {
+            const key = keyOf(cx, cy);
+            if (!cells.has(key)) cells.set(key, []);
+            cells.get(key).push(rect);
+          }
+        }
+      },
+      /** Count the rectangles closer to `box` than `pad`. Stops at `limit`. */
+      near(box, pad, limit = 1, skipOwner = null) {
+        query += 1;
+        let found = 0;
+        for (let cx = cellOf(box.x - pad); cx <= cellOf(box.x + box.w + pad); cx += 1) {
+          for (let cy = cellOf(box.y - pad); cy <= cellOf(box.y + box.h + pad); cy += 1) {
+            const cell = cells.get(keyOf(cx, cy));
+            if (!cell) continue;
+            for (const rect of cell) {
+              if (rect.query === query || (skipOwner !== null && rect.owner === skipOwner)) continue;
+              if (!rectsOverlap(box, rect, pad)) continue;
+              rect.query = query;
+              found += 1;
+              if (found >= limit) return found;
+            }
+          }
+        }
+        return found;
+      },
+    };
+  }
+
+  const cardGrids = new WeakMap();
+
+  /** A layout is reused between redraws, so its cards are indexed once. */
+  function cardGridOf(positions) {
+    const known = cardGrids.get(positions);
+    if (known && known.size === positions.size) return known.grid;
+    const grid = createRectGrid();
+    // The extra width covers the pins on the sides of a card.
+    for (const [id, { x, y, w, h }] of positions) grid.add({ x: x - 3, y, w: w + 6, h }, id);
+    cardGrids.set(positions, { grid, size: positions.size });
+    return grid;
+  }
+
+  function spanRect(a, b) {
+    return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) };
+  }
+
+  /** Index the segments and arrowheads of drawn wire paths. */
+  function wireGridOf(wirePaths) {
+    const grid = createRectGrid();
+    for (const d of Array.isArray(wirePaths) ? wirePaths : []) {
+      const nums = (String(d).match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+      for (let i = 2; i + 1 < nums.length; i += 2) {
+        grid.add(spanRect({ x: nums[i - 2], y: nums[i - 1] }, { x: nums[i], y: nums[i + 1] }));
+      }
+      if (nums.length >= 4) grid.add({ x: nums[nums.length - 2] - 7, y: nums[nums.length - 1] - 7, w: 14, h: 14 });
+    }
+    return grid;
+  }
+
+  /** Spots to try for a marker, cheapest first. `tip` is the distance from the card to the marker. */
+  function listMarkerSpots(sides) {
+    const spots = [];
+    sides.forEach((side, sideRank) => {
+      const beside = side === "right" || side === "left";
+      [0, 1, -1, 2, -2].forEach((lane, laneRank) => {
+        // 22 centers a marker between two rows of cards. 13 fits the smaller gap between unlinked files.
+        for (const tip of beside ? [34, 58, 82, 130] : [22, 13, 46, 70, 118]) {
+          for (const flip of beside ? [false] : [false, true]) {
+            const detour = Math.abs(tip - (beside ? 34 : 22)) / 60;
+            spots.push({ side, beside, lane, tip, flip, cost: sideRank * 0.05 + laneRank * 0.12 + detour + (flip ? 0.03 : 0) });
+          }
+        }
+      });
+    });
+    return spots.sort((a, b) => a.cost - b.cost);
+  }
+
+  const WORKSPACE_MARKER_SPOTS = listMarkerSpots(["right", "bottom", "top", "left"]);
+  const FILE_MARKER_SPOTS = listMarkerSpots(["right", "left", "bottom", "top"]);
+
+  /** Label texts for a marker, longest first. An empty text means the marker stands alone. */
+  function markerLabels(spec) {
+    if (Array.isArray(spec.labels) && spec.labels.length > 0) return spec.labels;
+    const full = String(spec.label || "error");
+    if (spec.wireKind !== "unknown_call") return [full];
+    return [full, spec.count > 1 ? String(spec.count) : ""];
+  }
+
+  /** The line, loose tip and label of marker `index` of `count` on a card, when it hangs at `spot`. */
+  function markerGeometry(card, spot, index, count, labelW, labelGap) {
+    const dir = spot.side === "right" || spot.side === "bottom" ? 1 : -1;
+    let points;
+    if (spot.beside) {
+      const edgeX = dir > 0 ? card.x + card.w : card.x;
+      const at = index - (count - 1) / 2 + spot.lane;
+      const portY = clamp(card.y + card.h * 0.56 + at * 18, card.y + 16, card.y + card.h - 14);
+      const tipY = portY + at * 24 + (count === 1 ? 12 : 4);
+      const bendX = edgeX + dir * Math.min(30, 16 + index * 5);
+      points = [
+        { x: edgeX, y: portY },
+        { x: bendX, y: portY },
+        { x: bendX, y: tipY },
+        { x: edgeX + dir * (spot.tip + (index % 2) * 6), y: tipY },
+      ];
+    } else {
+      const x = card.x + card.w * (0.5 + spot.lane * 0.2);
+      const edgeY = dir > 0 ? card.y + card.h : card.y;
+      points = [{ x, y: edgeY }, { x, y: edgeY + dir * spot.tip }];
+    }
+    const tip = points[points.length - 1];
+    const labelOnLeft = spot.beside ? dir < 0 : spot.flip;
+    return {
+      points,
+      tip,
+      tipBox: { x: tip.x - 9, y: tip.y - 9, w: 18, h: 18 },
+      labelBox: labelW > 0
+        ? { x: labelOnLeft ? tip.x - labelGap - labelW : tip.x + labelGap, y: tip.y - 9, w: labelW, h: 18 }
+        : null,
+      stub: points.slice(1).map((point, i) => spanRect(points[i], point)),
+    };
+  }
+
   /**
-   * Route short dangling red broken-link wires starting at an anchor chip and stopping
-   * visibly in empty space with a loose tip and non-overlapping label box.
+   * Hang problem and unknown-call markers from their cards: a short line, a loose tip and a label beside it.
+   * A marker keeps clear of cards, of the drawn wires in `wirePaths` and of every marker, label and line
+   * placed before it. `spec.labels` lists its texts from longest to shortest. A crowded spot takes a shorter
+   * one and reports `compact`. Every marker gets a place, even when no spot is free.
    */
-  function routeDanglingWires(specs, positions, baseBounds = null, insideFile = false) {
+  function routeDanglingWires(specs, positions, baseBounds = null, insideFile = false, wirePaths = null) {
     const list = Array.isArray(specs) ? specs : [];
     let minX = baseBounds && Number.isFinite(baseBounds.minX) ? baseBounds.minX : 0;
     let minY = baseBounds && Number.isFinite(baseBounds.minY) ? baseBounds.minY : 0;
@@ -991,176 +1126,97 @@
       byAnchor.get(spec.anchorId).push(spec);
     }
 
-    const allChipRects = Array.from(positions.entries()).map(([id, r]) => ({ id, ...r }));
-    allChipRects.sort((r1, r2) => r1.x - r2.x || r1.y - r2.y);
-    let maxDanglingW = CHIP_W;
-    for (const r of allChipRects) {
-      if (r.w > maxDanglingW) maxDanglingW = r.w;
-    }
-    const occupiedBadges = [];
+    const cards = cardGridOf(positions);
+    const wires = wireGridOf(wirePaths);
+    const createLayer = () => ({ marks: createRectGrid(), stubs: createRectGrid() });
+    const addMarker = (layer, { tipBox, labelBox, stub }) => {
+      layer.marks.add(tipBox);
+      if (labelBox) layer.marks.add(labelBox);
+      for (const line of stub) layer.stubs.add(line);
+    };
+    const placed = createLayer();
+    const spots = insideFile ? FILE_MARKER_SPOTS : WORKSPACE_MARKER_SPOTS;
     const routed = [];
 
-    const buildFanForSide = (anchorId, anchorRect, group, side, extension = 0) => {
-      const k = group.length;
-      const obstacles = queryLocalObstacles(allChipRects, maxDanglingW, anchorRect, anchorRect, 360).filter(
-        (r) => r.id !== anchorId
-      );
-      const items = [];
-      let hits = 0;
-
-      for (let i = 0; i < k; i += 1) {
-        const spec = group[i];
-        const centered = k > 1 ? i - (k - 1) / 2 : 0;
-        const labelStr = String(spec.label || "error");
-        const badgeW = Math.min(112, Math.max(54, labelStr.length * 6.0 + 20));
-        const badgeH = 18;
-        let pts;
-        let tipX;
-        let tipY;
-        let badgeX;
-        let badgeY;
-        let dirX = 1;
-        let dirY = 0;
-
-        const isUnknownCall = spec.wireKind === "unknown_call";
-        const badgeSideGap = isUnknownCall ? 13 : 7;
-        const badgeVertGap = isUnknownCall ? 11 : 6;
-
-        if (side === "right") {
-          dirX = 1;
-          dirY = 0;
-          const startY = clamp(anchorRect.y + anchorRect.h * 0.56 + centered * 18, anchorRect.y + 16, anchorRect.y + anchorRect.h - 14);
-          const stubX = anchorRect.x + anchorRect.w;
-          const bendX = stubX + 16 + i * 5;
-          tipY = startY + (k === 1 ? 12 : centered * 24 + 4);
-          tipX = stubX + 34 + (i % 2) * 6 + extension;
-          pts = [
-            { x: stubX, y: startY },
-            { x: bendX, y: startY },
-            { x: bendX, y: tipY },
-            { x: tipX, y: tipY },
-          ];
-          badgeX = tipX + badgeSideGap;
-          badgeY = tipY - badgeH / 2;
-        } else if (side === "bottom") {
-          dirX = 0;
-          dirY = 1;
-          const startX = clamp(anchorRect.x + anchorRect.w * 0.5 + centered * 26, anchorRect.x + 24, anchorRect.x + anchorRect.w - 24);
-          const stubY = anchorRect.y + anchorRect.h;
-          const bendY = stubY + 14 + i * 4;
-          tipX = startX + (k === 1 ? 12 : centered * 22);
-          tipY = stubY + 30 + i * 22 + extension;
-          pts = [
-            { x: startX, y: stubY },
-            { x: startX, y: bendY },
-            { x: tipX, y: bendY },
-            { x: tipX, y: tipY },
-          ];
-          badgeX = tipX - badgeW / 2;
-          badgeY = tipY + badgeVertGap;
-        } else if (side === "left") {
-          dirX = -1;
-          dirY = 0;
-          const startY = clamp(anchorRect.y + anchorRect.h * 0.56 + centered * 18, anchorRect.y + 16, anchorRect.y + anchorRect.h - 14);
-          const stubX = anchorRect.x;
-          const bendX = stubX - 16 - i * 5;
-          tipY = startY + (k === 1 ? 12 : centered * 24 + 4);
-          tipX = stubX - 34 - (i % 2) * 6 - extension;
-          pts = [
-            { x: stubX, y: startY },
-            { x: bendX, y: startY },
-            { x: bendX, y: tipY },
-            { x: tipX, y: tipY },
-          ];
-          badgeX = tipX - badgeSideGap - badgeW;
-          badgeY = tipY - badgeH / 2;
-        } else {
-          // top
-          dirX = 0;
-          dirY = -1;
-          const startX = clamp(anchorRect.x + anchorRect.w * 0.5 + centered * 26, anchorRect.x + 24, anchorRect.x + anchorRect.w - 24);
-          const stubY = anchorRect.y;
-          const bendY = stubY - 14 - i * 4;
-          tipX = startX + (k === 1 ? 12 : centered * 22);
-          tipY = stubY - 30 - i * 22 - extension;
-          pts = [
-            { x: startX, y: stubY },
-            { x: startX, y: bendY },
-            { x: tipX, y: bendY },
-            { x: tipX, y: tipY },
-          ];
-          badgeX = tipX - badgeW / 2;
-          badgeY = tipY - badgeVertGap - badgeH;
-        }
-
-        const wireEnv = {
-          x: Math.min(...pts.map((p) => p.x)) - 4,
-          y: Math.min(...pts.map((p) => p.y)) - 4,
-          w: Math.max(...pts.map((p) => p.x)) - Math.min(...pts.map((p) => p.x)) + 8,
-          h: Math.max(...pts.map((p) => p.y)) - Math.min(...pts.map((p) => p.y)) + 8,
-        };
-        const badgeBox = { x: badgeX, y: badgeY, w: badgeW, h: badgeH };
-
-        for (const obs of obstacles) {
-          if (rectsOverlap(wireEnv, obs, 6)) hits += 1;
-          // Keep labels clear of cards even when a wire must pass nearby.
-          if (rectsOverlap(badgeBox, obs, 4)) hits += 10;
-        }
-        for (const prev of occupiedBadges) {
-          if (rectsOverlap(badgeBox, prev, 3)) {
-            hits += 10;
-          }
-        }
-        for (const prev of items) {
-          if (rectsOverlap(badgeBox, prev.badgeBox, 3)) hits += 10;
-        }
-        if (rectsOverlap(badgeBox, anchorRect, 2)) {
-          hits += 10;
-        }
-
-        items.push({
-          spec,
-          d: buildRoundedOrthogonalPath(pts, 7),
-          tipX: roundCoord(tipX),
-          tipY: roundCoord(tipY),
-          dirX,
-          dirY,
-          side,
-          badgeX: roundCoord(badgeX),
-          badgeY: roundCoord(badgeY),
-          badgeW: roundCoord(badgeW),
-          badgeH,
-          wireEnv,
-          badgeBox,
-        });
+    // Covering a card or another marker costs more than any detour. Crossing drawn wires costs less, so
+    // nothing moves onto a card to clear a wire. Stops counting once the spot costs `limit`.
+    const collisionCost = ({ tipBox, labelBox, stub }, anchorId, own, limit) => {
+      const taken = (kind, box, pad) => placed[kind].near(box, pad) + own[kind].near(box, pad);
+      let cost = 0;
+      for (const box of labelBox ? [labelBox, tipBox] : [tipBox]) {
+        cost += 20 * (cards.near(box, 3.5) + taken("marks", box, 3) + taken("stubs", box, 2));
+        if (cost >= limit) return cost;
       }
-
-      return { items, hits };
+      for (const line of stub) {
+        cost += 10 * (cards.near(line, 3, 1, anchorId) + taken("marks", line, 2)) + taken("stubs", line, 1);
+        if (cost >= limit) return cost;
+      }
+      cost += 2 * wires.near(labelBox || tipBox, 3, 4);
+      return labelBox ? cost + wires.near(tipBox, 2, 4) : cost;
     };
 
-    const sideOrder = insideFile ? ["right", "left", "bottom", "top"] : ["right", "bottom", "top", "left"];
-
-    for (const [anchorId, group] of byAnchor.entries()) {
-      const anchorRect = positions.get(anchorId);
-      let best = null;
-      for (const extension of [0, 24, 48, 72, 96, 144]) {
-        for (const side of sideOrder) {
-          const candidate = buildFanForSide(anchorId, anchorRect, group, side, extension);
-          if (!best || candidate.hits < best.hits) best = candidate;
-          if (best.hits === 0) break;
+    // Place the markers of one card in turn. `shorten` skips that many of the longest texts.
+    const placeGroup = ({ id, group, card }, shorten) => {
+      const own = createLayer();
+      const markers = group.map((spec, index) => {
+        const labelGap = spec.wireKind === "unknown_call" ? 13 : 8;
+        const labels = markerLabels(spec);
+        let best = null;
+        for (let tier = Math.min(shorten, labels.length - 1); tier < labels.length; tier += 1) {
+          const label = labels[tier];
+          // 11px text in the widest font of the monospace stack, plus padding.
+          const labelW = label ? Math.max(24, label.length * 6.7 + 14) : 0;
+          const labelCost = label ? tier * 0.8 : 3;
+          for (const spot of spots) {
+            const limit = best ? best.cost - labelCost - spot.cost : Infinity;
+            if (limit <= 0) break;
+            const geometry = markerGeometry(card, spot, index, group.length, labelW, labelGap);
+            const cost = collisionCost(geometry, id, own, limit);
+            if (cost < limit) best = { ...geometry, spec, label, compact: tier > 0, cost: cost + labelCost + spot.cost };
+          }
         }
-        if (best.hits === 0) break;
+        addMarker(own, best);
+        return best;
+      });
+      return { markers, cost: markers.reduce((sum, marker) => sum + marker.cost, 0) };
+    };
+
+    // Reading order, so the result does not depend on which card is selected or drawn first.
+    const anchors = Array.from(byAnchor, ([id, group]) => ({ id, group, card: positions.get(id) }))
+      .sort((a, b) => a.card.y - b.card.y || a.card.x - b.card.x);
+
+    for (const anchor of anchors) {
+      let result = placeGroup(anchor, 0);
+      // A long label can take the last free spot of the next marker on its card. Shorter ones then make room.
+      for (let shorten = 1; shorten < 3 && anchor.group.length > 1 && result.cost >= 10; shorten += 1) {
+        const shorter = placeGroup(anchor, shorten);
+        if (shorter.cost < result.cost) result = shorter;
       }
 
-      if (best) {
-        for (const item of best.items) {
-          occupiedBadges.push(item.badgeBox);
-          minX = Math.min(minX, item.wireEnv.x - 16, item.badgeBox.x - 16);
-          minY = Math.min(minY, item.wireEnv.y - 16, item.badgeBox.y - 16);
-          maxX = Math.max(maxX, item.wireEnv.x + item.wireEnv.w + 16, item.badgeBox.x + item.badgeBox.w + 16);
-          maxY = Math.max(maxY, item.wireEnv.y + item.wireEnv.h + 16, item.badgeBox.y + item.badgeBox.h + 16);
-          routed.push(item);
+      for (const best of result.markers) {
+        const badgeBox = best.labelBox || best.tipBox;
+        addMarker(placed, best);
+        for (const box of [best.tipBox, badgeBox, ...best.stub]) {
+          minX = Math.min(minX, box.x - 16);
+          minY = Math.min(minY, box.y - 16);
+          maxX = Math.max(maxX, box.x + box.w + 16);
+          maxY = Math.max(maxY, box.y + box.h + 16);
         }
+        routed.push({
+          spec: best.spec,
+          label: best.label,
+          compact: best.compact,
+          d: buildRoundedOrthogonalPath(best.points, 7),
+          tipX: roundCoord(best.tip.x),
+          tipY: roundCoord(best.tip.y),
+          badgeX: roundCoord(badgeBox.x),
+          badgeY: roundCoord(badgeBox.y),
+          badgeW: best.labelBox ? roundCoord(badgeBox.w) : 0,
+          badgeH: badgeBox.h,
+          tipBox: best.tipBox,
+          badgeBox,
+          stub: best.stub,
+        });
       }
     }
 
@@ -1176,86 +1232,158 @@
   }
 
   /**
-   * Lay out one or more hierarchy sections as a clean left-to-right orthogonal tree diagram.
-   * Siblings occupy distinct non-overlapping vertical bands and connectors route purely inside
-   * the empty column gutters so arrows never cross unrelated cards.
+   * Lay out hierarchy sections as top-down trees: every parent sits above its children.
+   * Sibling subtrees own separate horizontal bands and connectors turn only in the empty
+   * gutter between levels, so arrows never cross unrelated cards. Roots flow left to right
+   * and wrap onto a new shelf when a row gets too wide.
+   *
+   * With `maxRowW`, children that do not fit wrap into rows in source order. A rail on the
+   * left feeds the later rows. Descendants open below their own row and push later rows down.
    */
   function layoutHierarchyTree(sections, options = {}) {
     const cardW = options.cardW || 228;
     const cardH = options.cardH || 92;
-    const colGap = options.colGap || 78;
-    const rowGap = options.rowGap || 22;
-    const rootGap = options.rootGap || 34;
-    const sectionGap = options.sectionGap || 44;
+    const levelGap = options.levelGap || 64;
+    const siblingGap = options.siblingGap || 28;
+    const rootGap = options.rootGap || 44;
+    const sectionGap = options.sectionGap || 52;
     const padX = options.padX || 36;
     const padY = options.padY || 32;
+    const maxRowW = options.maxRowW > 0 ? Math.max(cardW, options.maxRowW) : Infinity;
+    const shelfW = options.shelfW || (maxRowW < Infinity ? maxRowW : 4 * cardW + 3 * rootGap);
+    const RAIL_W = 24;
+    const LANE = 10;
+    let wrapped = false;
 
     const positions = new Map();
     const edges = [];
     const sectionHeaders = [];
 
-    function measureSubtree(node) {
-      const w = node.w || cardW;
-      const h = node.h || cardH;
-      const kids = Array.isArray(node.children) ? node.children : [];
-      if (kids.length === 0) {
-        node._w = w;
-        node._h = h;
-        node._subH = h;
-        return h;
+    const childrenOf = (node) => (Array.isArray(node.children) ? node.children : []);
+
+    const spanOf = (list, width) => list.reduce((sum, item) => sum + width(item), 0) + Math.max(0, list.length - 1) * siblingGap;
+    const rowHeight = (node) => Math.max(cardH, node._h);
+
+    // Width of the subtree when nothing wraps.
+    function measureNatural(node) {
+      node._w = node.w || cardW;
+      node._h = node.h || cardH;
+      const kids = childrenOf(node);
+      kids.forEach(measureNatural);
+      node._natural = Math.max(node._w, spanOf(kids, (k) => k._natural));
+    }
+
+    // Records the size of the whole subtree and how its children split into rows.
+    function measureSubtree(node, avail) {
+      const kids = childrenOf(node);
+      node._reserve = 0;
+      node._rows = [];
+      if (kids.length > 0) {
+        let columns = kids.length;
+        let inner = avail;
+        if (kids.length > 1 && spanOf(kids, (k) => k._natural) > avail) {
+          wrapped = true;
+          const widest = Math.max(...kids.map((k) => k._w));
+          const columnsIn = (w) => Math.max(1, Math.floor((w + siblingGap) / (widest + siblingGap)));
+          const stacked = Math.min(columnsIn(avail - RAIL_W), kids.filter((k) => childrenOf(k).length > 0).length);
+          node._reserve = RAIL_W + (stacked > 1 ? stacked * LANE : 0);
+          inner = Math.max(widest, avail - node._reserve);
+          columns = columnsIn(inner);
+        }
+        for (const kid of kids) measureSubtree(kid, inner);
+        for (let i = 0; i < kids.length; i += columns) {
+          const row = { kids: kids.slice(i, i + columns), stacked: null };
+          const open = row.kids.filter((k) => k._rows.length > 0);
+          row.w = spanOf(row.kids, (k) => k._subW);
+          row.h = Math.max(...row.kids.map((k) => k._subH));
+          if (row.kids.length > 1 && open.length > 0 && row.w > inner) {
+            // Keep the cards on their columns and stack each open branch below the row.
+            row.stacked = open;
+            row.w = Math.max(spanOf(row.kids, (k) => k._w), ...open.map((k) => k._kidsW));
+            row.h = Math.max(...row.kids.map(rowHeight)) + (open.length - 1) * LANE +
+              open.reduce((sum, k) => sum + k._kidsH, 0);
+          }
+          node._rows.push(row);
+        }
       }
-      let total = 0;
-      for (let i = 0; i < kids.length; i += 1) {
-        if (i > 0) total += rowGap;
-        total += measureSubtree(kids[i]);
-      }
-      node._w = w;
-      node._h = h;
-      node._subH = Math.max(h, total);
-      return node._subH;
+      node._kidsW = node._rows.length ? node._reserve + Math.max(...node._rows.map((r) => r.w)) : 0;
+      node._kidsH = node._rows.reduce((sum, r) => sum + levelGap + r.h, 0);
+      node._subW = Math.max(node._w, node._kidsW);
+      node._subH = rowHeight(node) + node._kidsH;
     }
 
     let maxX = padX + cardW;
     let cursorY = padY;
 
-    function placeNode(node, depth, topY) {
-      const x = roundCoord(padX + depth * (cardW + colGap));
-      const y = roundCoord(topY + (node._subH - node._h) / 2);
-      const rect = { x, y, w: node._w, h: node._h, depth };
-      positions.set(node.id, rect);
-      if (x + node._w > maxX) maxX = x + node._w;
+    // Places one card and returns its bottom port.
+    function placeCard(node, depth, left, top) {
+      const x = roundCoord(left);
+      const y = roundCoord(top);
+      positions.set(node.id, { x, y, w: node._w, h: node._h, depth });
+      return { x: roundCoord(x + node._w / 2), y: roundCoord(y + node._h) };
+    }
 
-      const kids = Array.isArray(node.children) ? node.children : [];
-      if (kids.length === 0) return;
+    function placeNode(node, depth, left, top) {
+      const port = placeCard(node, depth, left + (node._subW - node._w) / 2, top);
+      placeKids(node, depth, left + (node._subW - node._kidsW) / 2, top + rowHeight(node), [port]);
+    }
 
-      let totalKidsH = 0;
-      for (let i = 0; i < kids.length; i += 1) {
-        if (i > 0) totalKidsH += rowGap;
-        totalKidsH += kids[i]._subH;
-      }
-      let childTop = topY + Math.max(0, (node._subH - totalKidsH) / 2);
-      const px = x + node._w;
-      const py = roundCoord(y + node._h / 2);
-      const midX = roundCoord(x + cardW + colGap * 0.45);
+    // `trunk` is the route from the parent's port to the empty space above its first row.
+    function placeKids(node, depth, left, rowBottom, trunk) {
+      const railX = roundCoord(left + RAIL_W / 2);
+      const contentLeft = left + node._reserve;
+      const entryX = trunk[trunk.length - 1].x;
+      const firstMidY = roundCoord(rowBottom + levelGap * 0.45);
 
-      for (let i = 0; i < kids.length; i += 1) {
-        const kid = kids[i];
-        placeNode(kid, depth + 1, childTop);
-        const kr = positions.get(kid.id);
-        const cx = kr.x;
-        const cy = roundCoord(kr.y + kr.h / 2);
-        const rawPts =
-          Math.abs(py - cy) < 1
-            ? [{ x: px, y: py }, { x: cx, y: cy }]
-            : [{ x: px, y: py }, { x: midX, y: py }, { x: midX, y: cy }, { x: cx, y: cy }];
-        edges.push({
-          id: `${node.id}=>${kid.id}`,
-          sourceId: node.id,
-          targetId: kid.id,
-          d: buildRoundedOrthogonalPath(rawPts, 8),
-        });
-        childTop += kid._subH + rowGap;
-      }
+      node._rows.forEach((row, rowIdx) => {
+        const top = rowBottom + levelGap;
+        const midY = roundCoord(rowBottom + levelGap * 0.45);
+        const lead = rowIdx === 0 ? trunk : [...trunk, { x: entryX, y: firstMidY }, { x: railX, y: firstMidY }];
+        const leadX = lead[lead.length - 1].x;
+        const connect = (kid) => {
+          const kr = positions.get(kid.id);
+          const cx = roundCoord(kr.x + kr.w / 2);
+          const rawPts =
+            Math.abs(leadX - cx) < 1
+              ? [...lead, { x: cx, y: kr.y }]
+              : [...lead, { x: leadX, y: midY }, { x: cx, y: midY }, { x: cx, y: kr.y }];
+          edges.push({
+            id: `${node.id}=>${kid.id}`,
+            sourceId: node.id,
+            targetId: kid.id,
+            d: buildRoundedOrthogonalPath(rawPts, 8),
+          });
+        };
+
+        let kidLeft = contentLeft;
+        if (!row.stacked) {
+          for (const kid of row.kids) {
+            placeNode(kid, depth + 1, kidLeft, top);
+            connect(kid);
+            kidLeft += kid._subW + siblingGap;
+          }
+        } else {
+          const ports = new Map();
+          for (const kid of row.kids) {
+            ports.set(kid, placeCard(kid, depth + 1, kidLeft, top));
+            connect(kid);
+            kidLeft += kid._w + siblingGap;
+          }
+          const cardsBottom = top + Math.max(...row.kids.map(rowHeight));
+          let blockBottom = cardsBottom + (row.stacked.length - 1) * LANE;
+          row.stacked.forEach((kid, i) => {
+            const port = ports.get(kid);
+            const blockLeft = clamp(port.x - kid._kidsW / 2, contentLeft, contentLeft + row.w - kid._kidsW);
+            // The first branch drops straight down. Later ones pass it in the left margin.
+            const laneY = roundCoord(cardsBottom + 12 + (i - 1) * LANE);
+            const laneX = roundCoord(left + RAIL_W + 4 + (i - 1) * LANE);
+            const kidTrunk = i === 0 ? [port] : [port, { x: port.x, y: laneY }, { x: laneX, y: laneY }];
+            placeKids(kid, depth + 1, blockLeft, blockBottom, kidTrunk);
+            blockBottom += kid._kidsH;
+          });
+        }
+        rowBottom = top + row.h;
+      });
     }
 
     const list = Array.isArray(sections) ? sections : [];
@@ -1272,20 +1400,31 @@
         });
         cursorY += 28;
       }
-      const roots = Array.isArray(sec.roots) ? sec.roots : [];
-      for (let rIdx = 0; rIdx < roots.length; rIdx += 1) {
-        if (rIdx > 0) cursorY += rootGap;
-        const root = roots[rIdx];
-        const subH = measureSubtree(root);
-        placeNode(root, 0, cursorY);
-        cursorY += subH;
+      let cursorX = padX;
+      let shelfH = 0;
+      for (const root of Array.isArray(sec.roots) ? sec.roots : []) {
+        measureNatural(root);
+        measureSubtree(root, maxRowW);
+        const size = { w: root._subW, h: root._subH };
+        if (cursorX > padX && cursorX + size.w > padX + shelfW) {
+          wrapped = true;
+          cursorX = padX;
+          cursorY += shelfH + rootGap;
+          shelfH = 0;
+        }
+        placeNode(root, 0, cursorX, cursorY);
+        maxX = Math.max(maxX, cursorX + size.w);
+        cursorX += size.w + rootGap;
+        shelfH = Math.max(shelfH, size.h);
       }
+      cursorY += shelfH;
     }
 
     return {
       positions,
       edges,
       sectionHeaders,
+      wrapped,
       bounds: {
         minX: 0,
         minY: 0,

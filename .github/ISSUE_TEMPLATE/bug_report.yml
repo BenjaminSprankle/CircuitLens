@@ -1,0 +1,24 @@
+name: Bug report
+description: Report a missing connection, incorrect result or interface problem
+body:
+  - type: markdown
+    attributes:
+      value: This report is public. Remove credentials, private source and personal paths.
+  - type: input
+    attributes:
+      label: Environment
+      placeholder: CircuitLens version, VS Code version, OS and languages
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What did you expect and what happened?
+      description: Include the source and target if a connection is missing or incorrect.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: How can we reproduce it?
+      description: Share steps, a small example or a redacted screenshot. Include any partial scan notices.
+    validations:
+      required: true

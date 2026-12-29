@@ -18,10 +18,19 @@ from typing import Any
 from python_type_helpers import (
     AMBIGUOUS_TYPE as _HELPER_AMBIGUOUS_TYPE,
     UNTYPED_FIELD,
+    attr_chain as _attr_chain_tuple,
+    clip_text as _clip,
     collect_class_field_info,
+    collect_fn_container_elem_chains,
     collect_fn_return_chains,
+    extract_container_elem_chain,
+    extract_def_selection,
     extract_type_chain,
+    has_store_target,
     is_property_method,
+    unparse_clip as _unparse_clip,
+    utf8_offset_to_utf16_col1,
+    walk_calls_with_var_types,
 )
 
 BUILTINS_SET = set(dir(builtins)) | {"super"}
@@ -57,33 +66,13 @@ MAX_STEPS_PER_DEF = 80
 MAX_REEXPORT_HOPS = 8
 
 
-def _clip(text: str | None, limit: int = 72) -> str:
-    cleaned = " ".join((text or "").split())
-    if len(cleaned) <= limit:
-        return cleaned
-    return cleaned[: limit - 3] + "..."
-
-
 def _unparse(node: ast.AST | None, limit: int = 64) -> str:
-    if node is None:
-        return ""
-    try:
-        return _clip(ast.unparse(node), limit)
-    except Exception:
-        return ""
+    return _unparse_clip(node, limit)
 
 
 def _attr_chain(node: ast.AST | None) -> list[str] | None:
-    parts: list[str] = []
-    cur = node
-    while isinstance(cur, ast.Attribute):
-        parts.append(cur.attr)
-        cur = cur.value
-    if isinstance(cur, ast.Name):
-        parts.append(cur.id)
-        parts.reverse()
-        return parts
-    return None
+    ch = _attr_chain_tuple(node)
+    return list(ch) if ch else None
 
 
 def _is_main_guard(stmt: ast.If) -> bool:
@@ -157,35 +146,6 @@ def _collect_local_vars(node: ast.AST) -> set[str]:
     return names
 
 
-def _walk_calls_in_expr_order(node: ast.AST) -> list[ast.Call]:
-    """Collect Call nodes inside an expression/statement without descending into nested defs/classes."""
-    calls: list[ast.Call] = []
-
-    def visit(n: ast.AST) -> None:
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return
-        if isinstance(n, ast.Call):
-            for arg in n.args:
-                visit(arg)
-            for kw in n.keywords:
-                visit(kw.value)
-            if isinstance(n.func, ast.Call):
-                visit(n.func)
-            elif isinstance(n.func, ast.Attribute):
-                visit(n.func.value)
-            elif isinstance(n.func, ast.Subscript):
-                visit(n.func.value)
-                visit(n.func.slice)
-            calls.append(n)
-            return
-        for child in ast.iter_child_nodes(n):
-            visit(child)
-
-    visit(node)
-    calls.sort(key=lambda c: (getattr(c, "lineno", 1), getattr(c, "col_offset", 0)))
-    return calls
-
-
 def _merge_var_types(base: dict[str, str], branch_maps: list[dict[str, str]]) -> dict[str, str]:
     merged = dict(base)
     all_keys: set[str] = set()
@@ -214,9 +174,11 @@ def _build_raw_call_record(
     top_classes: dict[str, Any],
     bindings: dict[str, Any],
     class_fields: dict[str, Any] | None = None,
+    source_lines: list[str] | None = None,
 ) -> dict[str, Any] | None:
     line = getattr(call, "lineno", 1)
-    col = (getattr(call, "col_offset", 0) or 0) + 1
+    raw_col = getattr(call, "col_offset", 0) or 0
+    col = utf8_offset_to_utf16_col1(source_lines[line - 1], raw_col) if source_lines and 1 <= line <= len(source_lines) else raw_col + 1
     func = call.func
 
     if isinstance(func, (ast.Subscript, ast.Call, ast.Lambda)):
@@ -381,6 +343,17 @@ def _build_raw_call_record(
         }
     if root in var_types:
         vtype = var_types[root]
+        if isinstance(vtype, tuple) and len(vtype) == 2 and vtype[0] == "elem":
+            if chain[-1] in COMMON_VALUE_METHODS:
+                return None
+            return {
+                "kind": "call",
+                "line": line,
+                "column": col,
+                "label": f"{full}()",
+                "resolution": "unresolved",
+                "detail": f"Instance/local method call '{full}()' cannot be safely typed statically",
+            }
         if vtype == AMBIGUOUS_TYPE:
             if chain[-1] in COMMON_VALUE_METHODS:
                 return None
@@ -485,6 +458,8 @@ def _extract_steps_from_stmts(
     used_def_ids: set[str],
     class_fields: dict[str, Any] | None = None,
     fn_returns: dict[str, tuple[str, ...]] | None = None,
+    fn_elem_returns: dict[str, tuple[str, ...]] | None = None,
+    source_lines: list[str] | None = None,
     depth: int = 0,
 ) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
@@ -527,7 +502,7 @@ def _extract_steps_from_stmts(
             local_nested_nodes[id(st)] = (st, nid)
 
     def add_calls_from_node(expr_or_stmt: ast.AST) -> None:
-        for call in _walk_calls_in_expr_order(expr_or_stmt):
+        for call, call_vt in walk_calls_with_var_types(expr_or_stmt, var_types):
             if len(steps) >= MAX_STEPS_PER_DEF:
                 break
             rec = _build_raw_call_record(
@@ -536,11 +511,12 @@ def _extract_steps_from_stmts(
                 owner_class=owner_class,
                 local_vars=local_vars,
                 nested_defs=nested_defs,
-                var_types=var_types,
+                var_types=call_vt,
                 top_functions=top_functions,
                 top_classes=top_classes,
                 bindings=bindings,
                 class_fields=class_fields,
+                source_lines=source_lines,
             )
             if rec is not None:
                 steps.append(rec)
@@ -596,14 +572,29 @@ def _extract_steps_from_stmts(
     def update_var_types_from_assign(stmt: ast.stmt) -> None:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
             var_name = stmt.targets[0].id
-            assign_var_type(var_types, var_name, infer_rhs_type_expr(stmt.value))
+            rhs_type = infer_rhs_type_expr(stmt.value)
+            if (
+                rhs_type is None
+                and fn_elem_returns
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+                and stmt.value.func.id in fn_elem_returns
+                and stmt.value.func.id not in local_vars
+            ):
+                rhs_type = ("elem", ("type",) + fn_elem_returns[stmt.value.func.id])
+            assign_var_type(var_types, var_name, rhs_type)
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             var_name = stmt.target.id
             tc = extract_type_chain(stmt.annotation)
+            ec = extract_container_elem_chain(stmt.annotation)
             if tc and tc[0] not in local_vars and (tc[0] in top_classes or tc[0] in bindings):
                 assign_var_type(var_types, var_name, ("type",) + tc)
+            elif ec and ec[0] not in local_vars and (ec[0] in top_classes or ec[0] in bindings):
+                assign_var_type(var_types, var_name, ("elem", ("type",) + ec))
             else:
                 var_types[var_name] = AMBIGUOUS_TYPE
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+            var_types[stmt.target.id] = AMBIGUOUS_TYPE
 
     for idx, st in enumerate(stmts):
         if (
@@ -658,6 +649,7 @@ def _extract_steps_from_stmts(
                     used_def_ids=used_def_ids,
                     class_fields=class_fields,
                     fn_returns=fn_returns,
+                    source_lines=source_lines,
                     depth=depth + 1,
                 )
             continue
@@ -694,6 +686,8 @@ def _extract_steps_from_stmts(
                     used_def_ids=used_def_ids,
                     class_fields=class_fields,
                     fn_returns=fn_returns,
+                    fn_elem_returns=fn_elem_returns,
+                    source_lines=source_lines,
                     depth=depth,
                 )
                 branches.append({
@@ -732,6 +726,8 @@ def _extract_steps_from_stmts(
                             used_def_ids=used_def_ids,
                             class_fields=class_fields,
                             fn_returns=fn_returns,
+                            fn_elem_returns=fn_elem_returns,
+                            source_lines=source_lines,
                             depth=depth,
                         )
                         branches.append({
@@ -780,6 +776,8 @@ def _extract_steps_from_stmts(
                 used_def_ids=used_def_ids,
                 class_fields=class_fields,
                 fn_returns=fn_returns,
+                fn_elem_returns=fn_elem_returns,
+                source_lines=source_lines,
                 depth=depth,
             )
             t_branches.append({"label": "try", "line": st.lineno, "steps": body_steps})
@@ -802,6 +800,8 @@ def _extract_steps_from_stmts(
                     used_def_ids=used_def_ids,
                     class_fields=class_fields,
                     fn_returns=fn_returns,
+                    fn_elem_returns=fn_elem_returns,
+                    source_lines=source_lines,
                     depth=depth,
                 )
                 t_branches.append({"label": hlbl, "line": h.lineno, "steps": h_steps})
@@ -822,6 +822,8 @@ def _extract_steps_from_stmts(
                     used_def_ids=used_def_ids,
                     class_fields=class_fields,
                     fn_returns=fn_returns,
+                    fn_elem_returns=fn_elem_returns,
+                    source_lines=source_lines,
                     depth=depth,
                 )
                 t_branches.append({"label": "else", "line": st.orelse[0].lineno, "steps": o_steps})
@@ -842,6 +844,8 @@ def _extract_steps_from_stmts(
                     used_def_ids=used_def_ids,
                     class_fields=class_fields,
                     fn_returns=fn_returns,
+                    fn_elem_returns=fn_elem_returns,
+                    source_lines=source_lines,
                     depth=depth,
                 )
                 t_branches.append({"label": "finally", "line": st.finalbody[0].lineno, "steps": f_steps})
@@ -882,6 +886,8 @@ def _extract_steps_from_stmts(
                     used_def_ids=used_def_ids,
                     class_fields=class_fields,
                     fn_returns=fn_returns,
+                    fn_elem_returns=fn_elem_returns,
+                    source_lines=source_lines,
                     depth=depth,
                 )
                 c_line = mc.body[0].lineno if mc.body else st.lineno
@@ -903,8 +909,18 @@ def _extract_steps_from_stmts(
 
         if isinstance(st, (ast.For, ast.AsyncFor)):
             add_calls_from_node(st.iter)
+            loop_vt = dict(var_types)
             if isinstance(st.target, ast.Name):
-                var_types[st.target.id] = AMBIGUOUS_TYPE
+                iter_t = var_types.get(st.iter.id) if isinstance(st.iter, ast.Name) else None
+                if (
+                    isinstance(iter_t, tuple)
+                    and len(iter_t) == 2
+                    and iter_t[0] == "elem"
+                    and not has_store_target(st.body, st.target.id)
+                ):
+                    loop_vt[st.target.id] = iter_t[1]
+                else:
+                    loop_vt[st.target.id] = AMBIGUOUS_TYPE
             sub_steps = _extract_steps_from_stmts(
                 st.body + st.orelse,
                 rel=rel,
@@ -913,7 +929,7 @@ def _extract_steps_from_stmts(
                 parent_def_id=parent_def_id,
                 local_vars=local_vars,
                 outer_nested=nested_defs,
-                initial_var_types=var_types,
+                initial_var_types=loop_vt,
                 top_functions=top_functions,
                 top_classes=top_classes,
                 bindings=bindings,
@@ -921,8 +937,12 @@ def _extract_steps_from_stmts(
                 used_def_ids=used_def_ids,
                 class_fields=class_fields,
                 fn_returns=fn_returns,
+                fn_elem_returns=fn_elem_returns,
+                source_lines=source_lines,
                 depth=depth,
             )
+            if isinstance(st.target, ast.Name):
+                var_types[st.target.id] = AMBIGUOUS_TYPE
             steps.extend(sub_steps[: max(0, MAX_STEPS_PER_DEF - len(steps))])
             continue
 
@@ -944,6 +964,8 @@ def _extract_steps_from_stmts(
                 used_def_ids=used_def_ids,
                 class_fields=class_fields,
                 fn_returns=fn_returns,
+                fn_elem_returns=fn_elem_returns,
+                source_lines=source_lines,
                 depth=depth,
             )
             steps.extend(sub_steps[: max(0, MAX_STEPS_PER_DEF - len(steps))])
@@ -970,6 +992,8 @@ def _extract_steps_from_stmts(
                 used_def_ids=used_def_ids,
                 class_fields=class_fields,
                 fn_returns=fn_returns,
+                fn_elem_returns=fn_elem_returns,
+                source_lines=source_lines,
                 depth=depth,
             )
             steps.extend(sub_steps[: max(0, MAX_STEPS_PER_DEF - len(steps))])
@@ -999,14 +1023,22 @@ def _extract_callable_def(
     used_def_ids: set[str],
     class_fields: dict[str, Any] | None = None,
     fn_returns: dict[str, tuple[str, ...]] | None = None,
+    fn_elem_returns: dict[str, tuple[str, ...]] | None = None,
+    source_lines: list[str] | None = None,
     depth: int = 0,
 ) -> None:
     local_vars = _collect_local_vars(fn_node)
     var_types = dict(outer_var_types)
     for arg in fn_node.args.posonlyargs + fn_node.args.args + fn_node.args.kwonlyargs:
-        tc = extract_type_chain(arg.annotation) if arg.annotation else None
+        if not arg.annotation:
+            continue
+        tc = extract_type_chain(arg.annotation)
         if tc and tc[0] not in local_vars and (tc[0] in top_classes or tc[0] in bindings):
             var_types[arg.arg] = ("type",) + tc
+        else:
+            ec = extract_container_elem_chain(arg.annotation)
+            if ec and ec[0] not in local_vars and (ec[0] in top_classes or ec[0] in bindings):
+                var_types[arg.arg] = ("elem", ("type",) + ec)
 
     steps = _extract_steps_from_stmts(
         fn_node.body,
@@ -1024,9 +1056,12 @@ def _extract_callable_def(
         used_def_ids=used_def_ids,
         class_fields=class_fields,
         fn_returns=fn_returns,
+        fn_elem_returns=fn_elem_returns,
+        source_lines=source_lines,
         depth=depth,
     )
 
+    sel_line, sel_col = extract_def_selection(fn_node, source_lines)
     args = [a.arg for a in fn_node.args.args if a.arg not in ("self", "cls")] if owner_class else [a.arg for a in fn_node.args.args]
     rec: dict[str, Any] = {
         "id": def_id,
@@ -1036,9 +1071,12 @@ def _extract_callable_def(
         "qualname": qualname,
         "line": fn_node.lineno,
         "endLine": getattr(fn_node, "end_lineno", fn_node.lineno) or fn_node.lineno,
+        "selectionColumn": sel_col,
         "args": args[:8],
         "steps": steps,
     }
+    if sel_line != fn_node.lineno:
+        rec["selectionLine"] = sel_line
     if isinstance(fn_node, ast.AsyncFunctionDef):
         rec["isAsync"] = True
     if owner_class:
@@ -1060,6 +1098,7 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
     tree = file_info.get("tree")
     if tree is None:
         return {"definitions": [], "entrySeeds": [], "topLevelCallEdges": []}
+    source_lines = file_info.get("sourceLines")
 
     top_functions = file_info.get("functions", {})
     top_classes = file_info.get("classes", {})
@@ -1072,6 +1111,7 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
     used_def_ids: set[str] = set()
 
     fn_returns = collect_fn_return_chains(tree)
+    fn_elem_returns = collect_fn_container_elem_chains(tree)
     class_fields: dict[str, Any] = {}
     class_fields_json: dict[str, Any] = {}
     for stmt in tree.body:
@@ -1114,17 +1154,20 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
                 used_def_ids=used_def_ids,
                 class_fields=class_fields,
                 fn_returns=fn_returns,
+                fn_elem_returns=fn_elem_returns,
+                source_lines=source_lines,
             )
         elif isinstance(stmt, ast.ClassDef):
             cls_id = f"cls:{rel}:{stmt.name}"
             used_def_ids.add(cls_id)
             cls_info = top_classes.get(stmt.name, {})
+            cls_sel_line, cls_sel_col = extract_def_selection(stmt, source_lines)
             bases_raw: list[str] = []
             for b in stmt.bases:
                 ch = _attr_chain(b)
                 if ch:
                     bases_raw.append(".".join(ch))
-            out_defs.append({
+            cls_def_rec = {
                 "id": cls_id,
                 "file": rel,
                 "kind": "class",
@@ -1132,9 +1175,13 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
                 "qualname": stmt.name,
                 "line": stmt.lineno,
                 "endLine": getattr(stmt, "end_lineno", stmt.lineno) or stmt.lineno,
+                "selectionColumn": cls_sel_col,
                 "basesRaw": bases_raw,
                 "steps": [],
-            })
+            }
+            if cls_sel_line != stmt.lineno:
+                cls_def_rec["selectionLine"] = cls_sel_line
+            out_defs.append(cls_def_rec)
             for item in stmt.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     qual = f"{stmt.name}.{item.name}"
@@ -1159,6 +1206,7 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
                         used_def_ids=used_def_ids,
                         class_fields=class_fields,
                         fn_returns=fn_returns,
+                        source_lines=source_lines,
                     )
                     if is_property_method(item):
                         out_defs[-1]["isProperty"] = True
@@ -1190,6 +1238,8 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
                 used_def_ids=used_def_ids,
                 class_fields=class_fields,
                 fn_returns=fn_returns,
+                fn_elem_returns=fn_elem_returns,
+                source_lines=source_lines,
             )
             entry_rec = {
                 "id": entry_id,
@@ -1243,6 +1293,7 @@ def extract_hierarchy_raw_for_file(file_info: dict[str, Any]) -> dict[str, Any]:
             used_def_ids=used_def_ids,
             class_fields=class_fields,
             fn_returns=fn_returns,
+            source_lines=source_lines,
         )
         if m_steps or (is_main_module and main_guard_idx == 0):
             mod_entry_id = f"entry:{rel}:__module__"
@@ -2059,6 +2110,10 @@ def link_hierarchy_definitions(
             "endLine": d["endLine"],
             "steps": r_steps,
         }
+        if d.get("selectionColumn"):
+            rec["selectionColumn"] = d["selectionColumn"]
+        if d.get("selectionLine"):
+            rec["selectionLine"] = d["selectionLine"]
         if d.get("args"):
             rec["args"] = d["args"]
         if d.get("isAsync"):

@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const { createRequire } = require("module");
 const { isTypeDeclarationFile } = require("./languageRouter");
+const { nodeStaticValues } = require("./nodeStaticEvidence");
 
 const MAX_AST_NODES = 250000;
 const MAX_TS_NESTED_DEPTH = 6;
@@ -122,7 +123,25 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
   const topLevelVars = new Map();
   const pendingOverloads = new Map();
   const webNavRefs = [];
+  const domEvents = [];
+  const domSelectorHelpers = new Map();
+  const httpWrapperClasses = new Map();
+  const wrapperHttpCalls = [];
   const servedMounts = [];
+  let valueEvidence = null;
+  const getValueEvidence = () => {
+    if (parseError || astNodesCapped) return null;
+    if (!valueEvidence) {
+      const bindings = lexicalBindings(ts, fileRel, text, sf, true);
+      valueEvidence = {
+        ...nodeStaticValues(ts, sf, bindings),
+        isUnbound: (identifier) => bindings.declaration(identifier, false) === undefined,
+      };
+    }
+    return valueEvidence;
+  };
+  let joinsRuntimePath = false;
+  let readsFiles = false;
   const handledStaticMountExprs = new WeakSet();
   const integrationRefs = {
     routes: [],
@@ -359,6 +378,437 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
     if (!u) return null;
     if (ts.isStringLiteralLike(u) || ts.isNoSubstitutionTemplateLiteral(u)) {
       return u.text;
+    }
+    return null;
+  }
+
+  function provenString(node) {
+    const lit = extractStaticString(node);
+    if (lit !== null) return lit;
+    const value = getValueEvidence()?.valueOf(node);
+    return typeof value === "string" ? value : null;
+  }
+
+  function extractUrlPattern(node) {
+    const lit = extractStaticString(node);
+    if (lit !== null) return lit;
+    const u = unwrapExpr(node);
+    if (!u || !ts.isTemplateExpression(u)) return null;
+    const head = String(u.head?.text || "");
+    if (!head.startsWith("/") && !/^https?:\/\/[^/\s]+/i.test(head)) return null;
+    let out = head;
+    for (const sp of u.templateSpans || []) {
+      // Query values never change the route.
+      if (out.includes("?")) return out.split("?", 1)[0];
+      const spLit = String(sp.literal?.text || "");
+      const prevSlash = out.endsWith("/");
+      const nextSlashOrEnd = spLit === "" || spLit.startsWith("/") || spLit.startsWith("?");
+      if (!prevSlash || !nextSlashOrEnd) return null;
+      out += `{param}${spLit}`;
+    }
+    return out;
+  }
+
+  // Literal constructor arguments by position. null marks a runtime value.
+  function literalArgs(newExpr) {
+    const args = newExpr.arguments || [];
+    return args.some((a) => ts.isSpreadElement(a)) ? null : args.slice(0, 8).map((a) => extractStaticString(a));
+  }
+
+  // The HTTP method set by a fetch init argument. A missing init means GET.
+  function initMethodOf(node, params) {
+    if (!node) return { fixedMethod: "GET" };
+    const init = unwrapExpr(node);
+    if (init && ts.isIdentifier(init)) {
+      const idx = params.indexOf(init.text);
+      return idx === -1 ? null : { initParamIdx: idx };
+    }
+    if (!init || !ts.isObjectLiteralExpression(init)) return null;
+    let out = { fixedMethod: "GET" };
+    for (const prop of init.properties || []) {
+      if (ts.isSpreadAssignment(prop)) {
+        const from = unwrapExpr(prop.expression);
+        const idx = from && ts.isIdentifier(from) ? params.indexOf(from.text) : -1;
+        out = idx === -1 ? null : { initParamIdx: idx };
+      } else if (!prop.name || ts.isComputedPropertyName(prop.name)) {
+        out = null;
+      } else if (prop.name.text === "method") {
+        const value = ts.isShorthandPropertyAssignment(prop) ? prop.name : ts.isPropertyAssignment(prop) ? unwrapExpr(prop.initializer) : null;
+        const lit = value ? extractStaticString(value) : null;
+        const idx = value && ts.isIdentifier(value) ? params.indexOf(value.text) : -1;
+        out = lit && /^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)$/i.test(lit)
+          ? { fixedMethod: lit.toUpperCase() }
+          : idx !== -1 ? { methodParamIdx: idx } : null;
+      }
+    }
+    return out;
+  }
+
+  // Where a wrapper's base-URL field comes from: one constructor parameter, one literal, or unknown.
+  function wrapperBaseField(clsNode, fieldName) {
+    const unknown = { paramIdx: -1, value: null };
+    const ctor = (clsNode.members || []).find((m) => ts.isConstructorDeclaration(m) && m.body);
+    const paramSource = (name) => {
+      const idx = (ctor?.parameters || []).findIndex((p) => ts.isIdentifier(p.name) && p.name.text === name);
+      const def = idx === -1 ? null : ctor.parameters[idx].initializer;
+      return idx === -1 ? null : { paramIdx: idx, value: def ? extractStaticString(def) : null };
+    };
+    const sources = [];
+    for (const m of clsNode.members || []) {
+      if (ts.isPropertyDeclaration(m) && m.name?.text === fieldName && m.initializer) {
+        sources.push({ paramIdx: -1, value: extractStaticString(m.initializer) });
+      }
+    }
+    if ((ctor?.parameters || []).some((p) => p.modifiers?.length && ts.isIdentifier(p.name) && p.name.text === fieldName)) {
+      sources.push(paramSource(fieldName));
+    }
+    const visit = (n) => {
+      if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+        const lhs = unwrapExpr(n.left);
+        if (lhs && ts.isPropertyAccessExpression(lhs) && lhs.expression.kind === ts.SyntaxKind.ThisKeyword && lhs.name.text === fieldName) {
+          const rhs = unwrapExpr(n.right);
+          const plain = n.operatorToken.kind === ts.SyntaxKind.EqualsToken && n.parent?.parent?.parent === ctor;
+          sources.push(!plain ? unknown : rhs && ts.isIdentifier(rhs)
+            ? paramSource(rhs.text) || unknown
+            : { paramIdx: -1, value: extractStaticString(rhs) });
+        }
+      }
+      ts.forEachChild(n, visit);
+    };
+    ts.forEachChild(clsNode, visit);
+    return sources.length === 1 ? sources[0] : unknown;
+  }
+
+  function analyzeClassHttpWrappers(clsNode, clsScope) {
+    const fieldInstances = new Map();
+    const fieldBaseDefaults = new Map();
+    const methodBodies = new Map();
+    const ctorParamDefaults = new Map();
+
+    // Find constructor defaults and `this.<field> = new Cls(args)` assignments
+    for (const member of clsNode.members || []) {
+      if (ts.isPropertyDeclaration(member) && member.name && ts.isIdentifier(member.name) && member.initializer) {
+        const initU = unwrapExpr(member.initializer);
+        const fLit = extractStaticString(initU);
+        if (fLit !== null) fieldBaseDefaults.set(member.name.text, fLit);
+        if (initU && ts.isNewExpression(initU)) {
+          const ch = extractMemberChain(initU.expression);
+          if (ch.parts.length === 1) {
+            const rb = resolveInScope(clsScope, ch.parts[0]);
+            const a0 = (initU.arguments || [])[0];
+            const bUrl = a0 ? extractStaticString(a0) : "";
+            fieldInstances.set(member.name.text, {
+              className: ch.parts[0],
+              importId: rb?.kind === "import" ? rb.importId : null,
+              importedName: rb?.kind === "import" ? rb.importedName : null,
+              baseUrl: bUrl,
+              ctorArgs: literalArgs(initU),
+            });
+          }
+        }
+      } else if (ts.isConstructorDeclaration(member) && member.body) {
+        for (const prm of member.parameters || []) {
+          if (ts.isIdentifier(prm.name)) {
+            const dVal = prm.initializer ? extractStaticString(prm.initializer) : null;
+            if (dVal !== null) ctorParamDefaults.set(prm.name.text, dVal);
+            else ctorParamDefaults.set(prm.name.text, null);
+          }
+        }
+        const scanCtor = (st) => {
+          if (!st) return;
+          if (
+            ts.isExpressionStatement(st) &&
+            ts.isBinaryExpression(st.expression) &&
+            st.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
+          ) {
+            const lhs = unwrapExpr(st.expression.left);
+            const rhs = unwrapExpr(st.expression.right);
+            if (
+              lhs &&
+              ts.isPropertyAccessExpression(lhs) &&
+              lhs.expression.kind === ts.SyntaxKind.ThisKeyword
+            ) {
+              const fName = lhs.name.text;
+              if (rhs && ts.isIdentifier(rhs) && ctorParamDefaults.has(rhs.text)) {
+                const dv = ctorParamDefaults.get(rhs.text);
+                if (dv !== null) fieldBaseDefaults.set(fName, dv);
+              } else if (rhs && ts.isNewExpression(rhs)) {
+                const ch = extractMemberChain(rhs.expression);
+                if (ch.parts.length === 1) {
+                  const rb = resolveInScope(clsScope, ch.parts[0]);
+                  let bUrl = null;
+                  const args = rhs.arguments || [];
+                  if (args.length === 0) {
+                    bUrl = "";
+                  } else {
+                    const a0 = unwrapExpr(args[0]);
+                    const sLit = extractStaticString(a0);
+                    if (sLit !== null) bUrl = sLit;
+                    else if (a0 && ts.isIdentifier(a0) && ctorParamDefaults.has(a0.text)) {
+                      bUrl = ctorParamDefaults.get(a0.text);
+                    }
+                  }
+                  const ctorArgs = literalArgs(rhs);
+                  if (ctorArgs?.length && ctorArgs[0] === null) ctorArgs[0] = bUrl;
+                  fieldInstances.set(fName, {
+                    className: ch.parts[0],
+                    importId: rb?.kind === "import" ? rb.importId : null,
+                    importedName: rb?.kind === "import" ? rb.importedName : null,
+                    baseUrl: bUrl,
+                    ctorArgs,
+                  });
+                }
+              }
+            }
+          }
+        };
+        for (const st of member.body.statements || []) scanCtor(st);
+      } else if (ts.isMethodDeclaration(member) && member.name && ts.isIdentifier(member.name) && member.body) {
+        methodBodies.set(member.name.text, member);
+      }
+    }
+
+    const validMethods = new Set(["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]);
+    const wrappers = new Map();
+
+    // Helper: check if helper method returns template starting with `this.<field>` and containing param0
+    const isUrlBuilderMethod = (mName, pParamName) => {
+      const mNode = methodBodies.get(mName);
+      if (!mNode || !mNode.body || !mNode.parameters?.length) return false;
+      const mp0 = ts.isIdentifier(mNode.parameters[0].name) ? mNode.parameters[0].name.text : null;
+      if (!mp0) return false;
+      const txt = mNode.body.getText(sf);
+      return txt.includes(`this.`) && txt.includes(mp0);
+    };
+
+    // Pass 1: find direct fetch(...) wrappers in class methods
+    for (const [mName, mNode] of methodBodies.entries()) {
+      const params = (mNode.parameters || []).map((pm) => (ts.isIdentifier(pm.name) ? pm.name.text : null));
+      let detected = null;
+      const walk = (n) => {
+        if (!n || detected) return;
+        if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "fetch" && (n.arguments || []).length >= 1 &&
+            getValueEvidence()?.isUnbound(n.expression) !== false) {
+          const urlArg = unwrapExpr(n.arguments[0]);
+          const initArg = n.arguments.length >= 2 ? unwrapExpr(n.arguments[1]) : null;
+          // Inline template: exactly one `this` field followed by one path parameter.
+          const spans = urlArg && ts.isTemplateExpression(urlArg) && urlArg.head.text === "" ? urlArg.templateSpans : [];
+          if (spans.length === 2 && spans.every((s) => s.literal.text === "")) {
+            const baseExpr = unwrapExpr(spans[0].expression);
+            const pathExpr = unwrapExpr(spans[1].expression);
+            const idx = pathExpr && ts.isIdentifier(pathExpr) ? params.indexOf(pathExpr.text) : -1;
+            const verb = initMethodOf(n.arguments[1], params);
+            if (idx !== -1 && verb && baseExpr && ts.isPropertyAccessExpression(baseExpr) &&
+                baseExpr.expression.kind === ts.SyntaxKind.ThisKeyword) {
+              detected = {
+                pathParamIdx: idx, methodParamIdx: -1, fixedMethod: null, ...verb,
+                base: wrapperBaseField(clsNode, baseExpr.name.text),
+              };
+              return;
+            }
+          }
+          let pathParamIdx = -1;
+          if (urlArg && ts.isIdentifier(urlArg)) {
+            pathParamIdx = params.indexOf(urlArg.text);
+          } else if (
+            urlArg &&
+            ts.isCallExpression(urlArg) &&
+            ts.isPropertyAccessExpression(urlArg.expression) &&
+            urlArg.expression.expression.kind === ts.SyntaxKind.ThisKeyword &&
+            (urlArg.arguments || []).length >= 1
+          ) {
+            const p0 = unwrapExpr(urlArg.arguments[0]);
+            if (p0 && ts.isIdentifier(p0) && isUrlBuilderMethod(urlArg.expression.name.text, p0.text)) {
+              pathParamIdx = params.indexOf(p0.text);
+            }
+          }
+          if (pathParamIdx !== -1 && initArg && ts.isObjectLiteralExpression(initArg)) {
+            let fixedMethod = null;
+            let methodParamIdx = -1;
+            for (const prop of initArg.properties || []) {
+              if (ts.isShorthandPropertyAssignment(prop) && prop.name?.text === "method") {
+                methodParamIdx = params.indexOf("method");
+              } else if (ts.isPropertyAssignment(prop) && prop.name && (prop.name.text || prop.name.value) === "method") {
+                const ml = extractStaticString(prop.initializer);
+                if (ml && validMethods.has(ml.toUpperCase())) fixedMethod = ml.toUpperCase();
+                else if (ts.isIdentifier(unwrapExpr(prop.initializer))) {
+                  methodParamIdx = params.indexOf(unwrapExpr(prop.initializer).text);
+                }
+              }
+            }
+            if (fixedMethod || methodParamIdx !== -1) {
+              detected = { pathParamIdx, methodParamIdx, fixedMethod };
+            }
+          }
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(mNode.body);
+      if (detected) wrappers.set(mName, detected);
+    }
+
+    // Pass 2: 1-hop forwarding e.g. get(path) -> this.request("GET", path, ...)
+    for (const [mName, mNode] of methodBodies.entries()) {
+      if (wrappers.has(mName)) continue;
+      const params = (mNode.parameters || []).map((pm) => (ts.isIdentifier(pm.name) ? pm.name.text : null));
+      let forwarded = null;
+      const walk = (n) => {
+        if (!n || forwarded) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          n.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+        ) {
+          const targetWrap = wrappers.get(n.expression.name.text);
+          if (targetWrap) {
+            const cArgs = n.arguments || [];
+            const pArg = cArgs[targetWrap.pathParamIdx] ? unwrapExpr(cArgs[targetWrap.pathParamIdx]) : null;
+            const localPathIdx = pArg && ts.isIdentifier(pArg) ? params.indexOf(pArg.text) : -1;
+            let fixedM = targetWrap.fixedMethod;
+            if (!fixedM && targetWrap.methodParamIdx >= 0 && cArgs[targetWrap.methodParamIdx]) {
+              const ml = extractStaticString(cArgs[targetWrap.methodParamIdx]);
+              if (ml && validMethods.has(ml.toUpperCase())) fixedM = ml.toUpperCase();
+            }
+            const viaInit = targetWrap.initParamIdx >= 0 ? initMethodOf(cArgs[targetWrap.initParamIdx], params) : null;
+            if (localPathIdx !== -1 && (fixedM || viaInit)) {
+              forwarded = {
+                pathParamIdx: localPathIdx, methodParamIdx: -1, fixedMethod: fixedM || null, ...viaInit,
+                ...(targetWrap.base ? { base: targetWrap.base } : {}),
+              };
+            }
+          }
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(mNode.body);
+      if (forwarded) wrappers.set(mName, forwarded);
+    }
+
+    return { fieldInstances, fieldBaseDefaults, wrappers };
+  }
+
+  function isDocumentExpr(node, scope) {
+    const u = unwrapExpr(node);
+    if (!u) return false;
+    if (ts.isIdentifier(u) && u.text === "document" && !resolveInScope(scope, "document")) return true;
+    if (
+      ts.isPropertyAccessExpression(u) &&
+      u.name.text === "document" &&
+      ts.isIdentifier(u.expression) &&
+      (u.expression.text === "window" || u.expression.text === "globalThis") &&
+      !resolveInScope(scope, u.expression.text)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function detectDomSelectorHelperFn(paramsNodeList, bodyNode) {
+    if (!bodyNode || !Array.isArray(paramsNodeList) || paramsNodeList.length < 1 || paramsNodeList.length > 2) return null;
+    const p0 = paramsNodeList[0];
+    if (!p0 || p0.dotDotDotToken || !ts.isIdentifier(p0.name)) return null;
+    const selParam = p0.name.text;
+    let parentParam = null;
+    if (paramsNodeList.length === 2) {
+      const p1 = paramsNodeList[1];
+      if (!p1 || !ts.isIdentifier(p1.name)) return null;
+      if (p1.initializer) {
+        const uInit = unwrapExpr(p1.initializer);
+        const isDoc =
+          uInit &&
+          ((ts.isIdentifier(uInit) && uInit.text === "document") ||
+            (ts.isPropertyAccessExpression(uInit) &&
+              uInit.name.text === "document" &&
+              ts.isIdentifier(uInit.expression) &&
+              (uInit.expression.text === "window" || uInit.expression.text === "globalThis")));
+        if (!isDoc) return null;
+      }
+      parentParam = p1.name.text;
+    }
+
+    let retExpr = null;
+    if (ts.isBlock(bodyNode)) {
+      const stmts = (bodyNode.statements || []).filter((s) => !ts.isEmptyStatement(s));
+      if (stmts.length !== 1 || !ts.isReturnStatement(stmts[0]) || !stmts[0].expression) return null;
+      retExpr = unwrapExpr(stmts[0].expression);
+    } else {
+      retExpr = unwrapExpr(bodyNode);
+    }
+    if (!retExpr) return null;
+
+    if (
+      ts.isCallExpression(retExpr) &&
+      ts.isPropertyAccessExpression(retExpr.expression) &&
+      ts.isIdentifier(retExpr.expression.expression) &&
+      retExpr.expression.expression.text === "Array" &&
+      retExpr.expression.name.text === "from" &&
+      (retExpr.arguments || []).length === 1
+    ) {
+      retExpr = unwrapExpr(retExpr.arguments[0]);
+    }
+    if (!retExpr || !ts.isCallExpression(retExpr) || !ts.isPropertyAccessExpression(retExpr.expression)) return null;
+    const mName = retExpr.expression.name.text;
+    if ((retExpr.arguments || []).length !== 1) return null;
+    const arg0 = unwrapExpr(retExpr.arguments[0]);
+    if (!arg0 || !ts.isIdentifier(arg0) || arg0.text !== selParam) return null;
+
+    const recv = unwrapExpr(retExpr.expression.expression);
+    const okRecv =
+      recv &&
+      ((ts.isIdentifier(recv) && (recv.text === "document" || (parentParam && recv.text === parentParam))) ||
+        (ts.isPropertyAccessExpression(recv) &&
+          recv.name.text === "document" &&
+          ts.isIdentifier(recv.expression) &&
+          (recv.expression.text === "window" || recv.expression.text === "globalThis")));
+    if (!okRecv) return null;
+
+    if (mName === "querySelector" || mName === "querySelectorAll") return { kind: "css_selector" };
+    if (mName === "getElementById") return { kind: "id_lookup" };
+    return null;
+  }
+
+  function extractDomQueryFromExpr(expr, scope) {
+    const u = unwrapExpr(expr);
+    if (!u || !ts.isCallExpression(u)) return null;
+    const args = u.arguments || [];
+    if (args.length < 1 || args.length > 2) return null;
+    const rawLit = extractStaticString(args[0]);
+    if (!rawLit || !rawLit.trim()) return null;
+    const lit = rawLit.trim();
+    const callee = unwrapExpr(u.expression);
+    if (!callee) return null;
+
+    if (ts.isPropertyAccessExpression(callee)) {
+      const meth = callee.name.text;
+      if ((meth === "querySelector" || meth === "querySelectorAll" || meth === "getElementById") && isDocumentExpr(callee.expression, scope)) {
+        if (args.length !== 1) return null;
+        if (meth === "getElementById") {
+          if (!/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(lit)) return null;
+          return { verifiedDirect: true, kind: "id_lookup", rawSelector: lit, selector: `#${lit}` };
+        }
+        return { verifiedDirect: true, kind: "css_selector", rawSelector: lit, selector: lit };
+      }
+      return null;
+    }
+
+    if (ts.isIdentifier(callee)) {
+      if (args.length === 2 && !isDocumentExpr(args[1], scope)) return null;
+      const b = resolveInScope(scope, callee.text);
+      if (b && b.kind === "import" && b.importId) {
+        return {
+          verifiedDirect: false,
+          importId: b.importId,
+          importedName: b.importedName || "*",
+          rawSelector: lit,
+        };
+      }
+      if (domSelectorHelpers.has(callee.text) && (!b || b.kind === "local_def")) {
+        const h = domSelectorHelpers.get(callee.text);
+        const sel = h.kind === "id_lookup" ? (/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(lit) ? `#${lit}` : null) : lit;
+        if (!sel) return null;
+        return { verifiedDirect: true, kind: h.kind, rawSelector: lit, selector: sel, localHelper: callee.text };
+      }
     }
     return null;
   }
@@ -801,6 +1251,33 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
         const isDynGlobal = parts.length === 1 && DYNAMIC_CALL_GLOBALS.has(rootName);
         const isDynReflect = fullTarget === "Reflect.apply" || fullTarget === "Reflect.construct";
         const isDynMethod = parts.length >= 2 && (lastName === "call" || lastName === "apply") && rootName !== "Promise";
+        if (
+          ts.isPropertyAccessExpression(callee) &&
+          callee.name.text === "addEventListener" &&
+          (expr.arguments || []).length >= 2 &&
+          domEvents.length < 128
+        ) {
+          const evtName = extractStaticString(expr.arguments[0]);
+          if (evtName && /^[A-Za-z][A-Za-z0-9:._-]*$/.test(evtName.trim())) {
+            const recv = unwrapExpr(callee.expression);
+            let domQ = extractDomQueryFromExpr(recv, scope);
+            if (!domQ && recv && ts.isIdentifier(recv)) {
+              const rb = resolveInScope(scope, recv.text);
+              if (rb && rb.kind === "dom_query" && rb.domQuery) domQ = rb.domQuery;
+            }
+            if (domQ) {
+              domEvents.push({
+                ...domQ,
+                eventName: evtName.trim(),
+                line: p.line,
+                column: p.column,
+                ownerId: scope.ownerDef ? scope.ownerDef.id : `entry:${fileRel}:__module__`,
+                ownerName: scope.ownerDef ? scope.ownerDef.qualname : "__module__",
+                queryText: nodeText(recv, 64),
+              });
+            }
+          }
+        }
         const rootBinding = chain.chainedFromCall ? null : resolveInScope(scope, rootName);
 
         // Scan inner receiver if chained call (e.g. `getService().run()`)
@@ -942,10 +1419,12 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
           const httpMethodsSet = new Set(["get", "post", "put", "delete", "patch", "head", "options"]);
           if (parts.length === 2 && httpMethodsSet.has(lastName.toLowerCase()) && args.length >= 2) {
             const b0 = resolveInScope(scope, rootName);
-            const routeStr = extractStaticString(args[0]);
             const lastArg = unwrapExpr(args[args.length - 1]);
             const looksLikeHandler = lastArg && (ts.isArrowFunction(lastArg) || ts.isFunctionExpression(lastArg) || ts.isIdentifier(lastArg));
             const looksLikeAxios = isFromModuleBinding(b0, ["axios"]);
+            let routeStr = extractStaticString(args[0]);
+            if (routeStr === null && looksLikeHandler && ts.isPropertyAccessExpression(callee) &&
+                getValueEvidence()?.valueOf(callee.expression)?.kind === "http-app") routeStr = provenString(args[0]);
             if (routeStr && routeStr.startsWith("/") && looksLikeHandler && !looksLikeAxios && integrationRefs.routes.length < 128) {
               const mountedPfx = ambiguousRouterMountVars.has(rootName) ? "" : routerMountPrefixes.get(rootName) || "";
               const fullRoute = joinRoutePrefix(mountedPfx, routeStr);
@@ -986,7 +1465,7 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
             }
           }
           if (fullTarget === "fetch" && !resolveInScope(scope, "fetch") && args.length >= 1 && integrationRefs.httpRequests.length < 128) {
-            const urlStr = extractStaticString(args[0]);
+            const urlStr = provenString(args[0]);
             if (urlStr && urlStr.trim()) {
               let method = "GET";
               let methodValid = true;
@@ -995,13 +1474,14 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
               if (initArg && !ts.isObjectLiteralExpression(initArg)) methodValid = false;
               if (initArg && ts.isObjectLiteralExpression(initArg)) {
                 for (const prop of initArg.properties || []) {
-                  if (!ts.isPropertyAssignment(prop) || !prop.name || ts.isComputedPropertyName(prop.name)) {
+                  if ((!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) ||
+                      !prop.name || ts.isComputedPropertyName(prop.name)) {
                     methodValid = false;
                     continue;
                   }
                   const k = prop.name.text || prop.name.value;
                   if (k === "method") {
-                    const m = extractStaticString(prop.initializer);
+                    const m = provenString(ts.isShorthandPropertyAssignment(prop) ? prop.name : prop.initializer);
                     if (m && httpMethodsSet.has(m.toLowerCase())) method = m.toUpperCase();
                     else methodValid = false;
                   } else if (k === "headers" && ts.isObjectLiteralExpression(unwrapExpr(prop.initializer))) {
@@ -1047,6 +1527,58 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
             }
           }
           // Subprocess: child_process fork/spawn/execFile
+          // Track HTTP wrapper calls: this.<field>.<method>(...) or <instanceVar>.<method>(...)
+          if (
+            wrapperHttpCalls.length < 256 &&
+            ts.isPropertyAccessExpression(callee) &&
+            (expr.arguments || []).length >= 1
+          ) {
+            const mName = callee.name.text;
+            const recv = unwrapExpr(callee.expression);
+            let recvInfo = null;
+            if (
+              recv &&
+              ts.isPropertyAccessExpression(recv) &&
+              recv.expression.kind === ts.SyntaxKind.ThisKeyword &&
+              scope.classDef?._fieldInstances?.has(recv.name.text)
+            ) {
+              recvInfo = scope.classDef._fieldInstances.get(recv.name.text);
+            } else if (recv && ts.isIdentifier(recv)) {
+              const rb = resolveInScope(scope, recv.text);
+              if (rb?.kind === "class_instance" && Array.isArray(rb.classParts) && rb.classParts.length === 1) {
+                recvInfo = {
+                  className: rb.classParts[0],
+                  importId: rb.rootBinding?.kind === "import" ? rb.rootBinding.importId : null,
+                  importedName: rb.rootBinding?.kind === "import" ? rb.rootBinding.importedName : null,
+                  baseUrl: rb.baseUrl !== undefined ? rb.baseUrl : null,
+                  ctorArgs: rb.ctorArgs || null,
+                };
+              }
+            }
+            if (recvInfo) {
+              const argPatterns = (expr.arguments || []).slice(0, 3).map((a) => extractUrlPattern(a));
+              if (argPatterns.some((pat) => pat !== null)) {
+                wrapperHttpCalls.push({
+                  ...recvInfo,
+                  methodName: mName,
+                  argPatterns,
+                  argMethods: [0, 1, 2, 3].map((i) => initMethodOf((expr.arguments || [])[i], [])?.fixedMethod || null),
+                  line: p.line,
+                  col: p.column,
+                  ownerId: scope.ownerDef ? scope.ownerDef.id : `entry:${fileRel}:__module__`,
+                  ownerName: scope.ownerDef ? scope.ownerDef.qualname : "__module__",
+                });
+              }
+            }
+          }
+          // A handler that joins a runtime path onto its own root field is a static server.
+          // The root resolver proves that root elsewhere. Until then it is a competing root.
+          const moduleFn = parts.length === 1 && rootBinding?.kind === "import" ? rootBinding.importedName : lastName;
+          if (args.length >= 2 && (moduleFn === "resolve" || moduleFn === "join") &&
+              isFromModuleBinding(rootBinding, ["path", "node:path"]) && extractMemberChain(args[0]).parts[0] === "this" &&
+              args.slice(1).some((a) => extractStaticString(a) === null)) joinsRuntimePath = true;
+          if (["readFile", "readFileSync", "createReadStream"].includes(moduleFn) &&
+              isFromModuleBinding(rootBinding, ["fs", "node:fs", "fs/promises", "node:fs/promises"])) readsFiles = true;
           if (args.length >= 1 && integrationRefs.subprocesses.length < 64) {
             const b0 = resolveInScope(scope, rootName);
             const isCpMod = isFromModuleBinding(b0, ["child_process", "node:child_process"]);
@@ -1155,7 +1687,12 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
           }
         }
 
+        // Provider lookups must land on the final member name, not the first call in the chain.
+        const calleeName = ts.isPropertyAccessExpression(callee) ? posOf(callee.name) : null;
+        const calleeSite = calleeName ? { calleeLine: calleeName.line, calleeColumn: calleeName.column } : {};
         if (isDynGlobal || isDynReflect || isDynMethod || chain.chainedFromCall) {
+          const made = chain.chainedFromCall && parts.length === 1 ? unwrapExpr(callee.expression) : null;
+          const madeClass = made && ts.isNewExpression(made) && ts.isIdentifier(made.expression) ? made.expression.text : null;
           stepSink.push({
             kind: "call",
             line: p.line,
@@ -1167,6 +1704,11 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
             reason: chain.chainedFromCall
               ? `Chained call on dynamic return value (${fullTarget})`
               : `Dynamic invocation via ${fullTarget}()`,
+            ...calleeSite,
+            memberToken: chain.chainedFromCall && Boolean(calleeName) && lastName !== "call" && lastName !== "apply",
+            ...(madeClass ? {
+              newInstance: { kind: "class_instance", classParts: [madeClass], rootBinding: resolveInScope(scope, madeClass) },
+            } : {}),
           });
         } else {
           stepSink.push({
@@ -1178,6 +1720,7 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
             expr: nodeText(expr),
             resolvedBinding: rootBinding,
             classContext: scope.classDef ? scope.classDef.name : null,
+            ...calleeSite,
           });
         }
         for (const a of expr.arguments || []) scanExpression(a, scope, stepSink, nestedDepth, fullTarget);
@@ -1268,6 +1811,14 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
     // Navigation assignment expression (`window.location.href = "/app.html"`, `location = "./next.html"`)
     if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
       tryRecordNavAssignment(expr, scope);
+      const lhsU = unwrapExpr(expr.left);
+      if (lhsU && ts.isIdentifier(lhsU)) {
+        const existingB = resolveInScope(scope, lhsU.text);
+        if (existingB && existingB.kind === "dom_query") {
+          existingB.kind = "local_var";
+          delete existingB.domQuery;
+        }
+      }
     }
 
     // Recurse into runtime child expressions (skipping type nodes)
@@ -1352,6 +1903,10 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
 
     const overloads = pendingOverloads.get(overloadKey) || [];
     if (overloads.length > 0) pendingOverloads.delete(overloadKey);
+    if (!scope.ownerDef && fnName !== "default" && fnName !== "<anonymous>") {
+      const domHelper = detectDomSelectorHelperFn(node.parameters, node.body);
+      if (domHelper) domSelectorHelpers.set(fnName, { ...domHelper, exported: Boolean(isExported), line: p.line });
+    }
 
     const kind = scope.ownerDef ? "nested_function" : "function";
     const defId = `fn:${fileRel}:${qual}@L${p.line}`;
@@ -1445,6 +2000,17 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
     }
 
     const methodOverloads = new Map();
+    {
+      const clsHttp = analyzeClassHttpWrappers(node, scope);
+      if (clsDef) clsDef._fieldInstances = clsHttp.fieldInstances;
+      if (clsHttp.wrappers.size > 0 && clsName !== "<default>") {
+        httpWrapperClasses.set(clsName, {
+          name: clsName,
+          exported: Boolean(isExported || isDefaultExport),
+          methods: Object.fromEntries(clsHttp.wrappers.entries()),
+        });
+      }
+    }
     for (const member of node.members || []) {
       if (astNodesCapped) break;
       const mp = posOf(member);
@@ -1567,6 +2133,9 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
             for (const bn of boundNames) mScope.bindings.set(bn, { kind: "param" });
             scanBlockOrExprBody(init.body, mScope, mDef.steps, nestedDepth + 1);
           }
+        } else if (clsDef && !hasModifier(ts, member, ts.SyntaxKind.StaticKeyword)) {
+          // Instance fields run on construction, never when the module loads.
+          scanExpression(member.initializer, makeScope(scope, clsDef, clsDef), clsDef.steps, nestedDepth + 1);
         } else {
           scanExpression(member.initializer, scope, stepSink, nestedDepth);
         }
@@ -1725,6 +2294,8 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
             scope.bindings.set(varName, {
               kind: "class_instance",
               classParts: chain.parts,
+              baseUrl: (init.arguments || []).length === 0 ? "" : extractStaticString(init.arguments[0]),
+              ctorArgs: literalArgs(init),
               rootBinding: rootB,
               line: np.line,
             });
@@ -1740,6 +2311,10 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
 
         scope.bindings.set(varName, { kind: "local_var", line: np.line });
         const beforeCalls = stepSink.length;
+        {
+          const dq = extractDomQueryFromExpr(init, scope);
+          if (dq) scope.bindings.set(varName, { kind: "dom_query", domQuery: dq, line: np.line });
+        }
         scanExpression(decl.initializer, scope, stepSink, nestedDepth);
         if (isTopLevel && stepSink.length > beforeCalls) hasTopLevelEffects = true;
         if (isTopLevel) {
@@ -2422,7 +2997,15 @@ function parseWithTypeScriptAst(ts, fileRel, text, options = {}) {
     hasDynamicExports,
     usedTypeScriptAst: true,
     webNavRefs,
+    domEvents,
+    domSelectorHelpers: Array.from(domSelectorHelpers.entries()).map(([name, info]) => ({ name, ...info })),
+    httpWrapperClasses: Array.from(httpWrapperClasses.values()),
+    wrapperHttpCalls,
     servedMounts,
+    servesFilesFromField: joinsRuntimePath && readsFiles,
+    nodeStaticEvidence: /\bnew\b|\bend\s*\(/.test(srcText)
+      ? getValueEvidence()?.collect()
+      : null,
     integrationRefs,
   };
 }
@@ -2503,26 +3086,32 @@ function readOnlyTableAliases(ts, file, text, sourceFile) {
 
 // Lexical bindings at identifier sites. Property names and shorthand reads
 // never introduce bindings. Keep this independent of type-checker resolution.
-function lexicalBindings(ts, file, text, sourceFile) {
+function lexicalBindings(ts, file, text, sourceFile, collectValues = false) {
   if (!ts) return null;
   const sf = sourceFile || ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, getScriptKind(ts, file));
   if (sf.parseDiagnostics?.length) return null;
-  const root = { parent: null, names: new Set() };
+  const makeScope = (parent) => ({ parent, names: new Set(), ...(collectValues ? { declarations: new Map() } : {}) });
+  const root = makeScope(null);
   const sites = new Map(), writes = [];
+  const nodeScopes = collectValues ? new WeakMap() : null;
+  const propertyWrites = collectValues ? [] : null;
   function bind(name, scope) {
     if (!name) return;
-    if (ts.isIdentifier(name)) scope.names.add(name.text);
+    if (ts.isIdentifier(name)) {
+      scope.names.add(name.text);
+      if (collectValues) scope.declarations.set(name.text, scope.declarations.has(name.text) ? null : name.parent);
+    }
     else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name))
       for (const e of name.elements) if (ts.isBindingElement(e)) bind(e.name, scope);
   }
   function walk(n, scope) {
     if (ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n)) bind(n.name, scope);
     if (ts.isFunctionLike(n)) {
-      scope = { parent: scope, names: new Set() };
+      scope = makeScope(scope);
       if (ts.isFunctionExpression(n)) bind(n.name, scope);
       for (const p of n.parameters) bind(p.name, scope);
     } else if (ts.isBlock(n) || ts.isCatchClause(n)) {
-      scope = { parent: scope, names: new Set() };
+      scope = makeScope(scope);
       if (ts.isCatchClause(n)) bind(n.variableDeclaration?.name, scope);
     }
     if (ts.isVariableDeclaration(n) && !ts.isCatchClause(n.parent)) {
@@ -2532,6 +3121,7 @@ function lexicalBindings(ts, file, text, sourceFile) {
       bind(n.name, dest);
     }
     if (ts.isFunctionLike(n)) scope.functionScope = true;
+    if (collectValues) nodeScopes.set(n, scope);
     if (ts.isImportClause(n)) bind(n.name, scope);
     if (ts.isImportSpecifier(n) || ts.isNamespaceImport(n)) bind(n.name, scope);
     if (ts.isIdentifier(n) || ts.isParenthesizedExpression(n)) {
@@ -2545,6 +3135,26 @@ function lexicalBindings(ts, file, text, sourceFile) {
           ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
           [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(parent.operator))) writes.push([n.text, scope]);
     }
+    if (collectValues) {
+      let mutTarget = null;
+      if (ts.isBinaryExpression(n) &&
+          n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+        mutTarget = n.left;
+      } else if (ts.isDeleteExpression(n)) {
+        mutTarget = n.expression;
+      } else if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+          [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(n.operator)) {
+        mutTarget = n.operand;
+      }
+      if (mutTarget) {
+        let target = mutTarget;
+        while (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target) ||
+               ts.isParenthesizedExpression(target) || ts.isAsExpression(target) || ts.isNonNullExpression(target)) {
+          target = target.expression;
+        }
+        if (target !== mutTarget && ts.isIdentifier(target)) propertyWrites.push(target);
+      }
+    }
     ts.forEachChild(n, child => walk(child, scope));
   }
   walk(sf, root);
@@ -2556,6 +3166,20 @@ function lexicalBindings(ts, file, text, sourceFile) {
     const b = binding(name, scope);
     return !b || b === root;
   }).map(([name]) => name));
+  const changed = new Set();
+  if (collectValues) {
+    for (const [name, scope] of writes) changed.add(binding(name, scope)?.declarations.get(name));
+    for (let target of propertyWrites) {
+      for (let hops = 0; hops < 6 && ts.isIdentifier(target); hops += 1) {
+        const decl = binding(target.text, nodeScopes.get(target))?.declarations.get(target.text);
+        if (!decl || changed.has(decl)) break;
+        changed.add(decl);
+        if (!ts.isVariableDeclaration(decl) || !decl.initializer) break;
+        target = decl.initializer;
+        while (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) target = target.expression;
+      }
+    }
+  }
   return {
     local(name, line, column) {
       const scope = sites.get(line + ":" + column);
@@ -2563,7 +3187,15 @@ function lexicalBindings(ts, file, text, sourceFile) {
       const b = binding(name, scope);
       return Boolean(b && b !== root);
     },
-    rootWrites
+    rootWrites,
+    ...(collectValues ? {
+      declaration(node, checkWrites = true) {
+        const scope = binding(node.text, nodeScopes.get(node));
+        if (!scope) return undefined;
+        const decl = scope.declarations.get(node.text);
+        return checkWrites && changed.has(decl) ? null : decl;
+      },
+    } : {}),
   };
 }
 

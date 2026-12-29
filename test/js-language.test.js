@@ -502,6 +502,19 @@ window.addEventListener("load", () => setTimeout(() => {
 
   document.getElementById("tab-hierarchy").click();
   document.getElementById("btn-hier-collapse-all").click();
+  // Explode All leaves paged cards behind Show more, so reveal and open the cycle fixture.
+  const tree = document.getElementById("hierarchy-tree");
+  for (let i = 0; i < 12 && !tree.textContent.includes("CYCLE"); i += 1) {
+    const more = tree.querySelector(".hier-more-card");
+    if (!more) break;
+    more.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  }
+  for (let i = 0; i < 6 && !tree.textContent.includes("CYCLE"); i += 1) {
+    const item = [...tree.querySelectorAll('[role=treeitem][aria-expanded=false]')].find((x) => /cycle_a[.]mjs|stepA|stepB/i.test(x.textContent));
+    if (!item) break;
+    item.focus();
+    item.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+  }
   out.hierText = document.getElementById("hierarchy-tree")?.textContent || "";
 
   const el = document.createElement("pre");

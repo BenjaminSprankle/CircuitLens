@@ -86,8 +86,7 @@ test(
               return !!w.getAttribute("data-source-color") || ["call","data","dynamic_call"].includes(w.getAttribute("data-wire-kind"));
             }).length;
 
-            // Enable Flow motion and verify computed colors of wire-path, wire-pulse, marker, and hidden legend in Simple
-            clickEl(document.getElementById("btn-flow"));
+            // Flow is on by default. Verify computed colors of wire-path, wire-pulse, marker, and hidden legend in Simple
             var legendSimpleDisplay = getComputedStyle(document.querySelector(".legend")).display;
             var firstWire = wires[0];
             var firstWirePath = firstWire.querySelector(".wire-path");

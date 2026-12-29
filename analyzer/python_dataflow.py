@@ -16,9 +16,11 @@ from dataflow_model import DataFlowGraph
 from python_type_helpers import (
     AMBIGUOUS_TYPE,
     UNTYPED_FIELD,
+    attr_chain as _attr_chain_tuple,
     collect_class_field_info,
     collect_fn_return_chains,
     is_property_method,
+    unparse_clip as _unparse_short,
 )
 
 MUTATING_METHODS = {"append", "extend", "insert", "add", "update", "setdefault"}
@@ -37,27 +39,9 @@ COMMON_NON_TRACKED_METHODS = {
 }
 
 
-def _unparse_short(node: ast.AST | None, limit: int = 72) -> str:
-    if node is None:
-        return ""
-    try:
-        text = " ".join(ast.unparse(node).split())
-        return text if len(text) <= limit else text[: limit - 3] + "..."
-    except Exception:
-        return ""
-
-
 def _attr_chain(node: ast.AST) -> list[str] | None:
-    parts: list[str] = []
-    cur = node
-    while isinstance(cur, ast.Attribute):
-        parts.append(cur.attr)
-        cur = cur.value
-    if isinstance(cur, ast.Name):
-        parts.append(cur.id)
-        parts.reverse()
-        return parts
-    return None
+    ch = _attr_chain_tuple(node)
+    return list(ch) if ch else None
 
 
 def _is_main_guard(stmt: ast.If) -> bool:

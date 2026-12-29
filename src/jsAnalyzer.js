@@ -2,7 +2,9 @@ const { matchProviderSymbol, selectPreparedSymbol, sameProviderSite, providerSit
 const fs = require("fs");
 const { groupProviderCallRanges } = require("./providerCallRanges");
 const path = require("path");
-const { toPosixRel, uriToFsPath, isSafeWorkspaceRegularFile, detectFileLanguage, isTypeDeclarationFile } = require("./languageRouter");
+const { toPosixRel, uriToFsPath, isSafeWorkspaceRegularFile, detectFileLanguage, isTypeDeclarationFile, collectImportCycles, createWsBucketAdder } = require("./languageRouter");
+const { execWithWait, flattenProviderSymbols, makePos, makeUri, safeExec, stripInternalStepRefs, syncCallableCalls } = require("./providerRuntime");
+const { trackFileQueue } = require("./scanProgress");
 const {
   MAX_JS_READ_BYTES,
   MAX_JS_TOKENS,
@@ -23,243 +25,16 @@ const MAX_REEXPORT_DEPTH = 16;
 const MAX_CYCLES_PER_JS_FILE = 4;
 const MAX_SCC_BFS_STEPS = 50000;
 
-const makePos = (vscode, l, c) => (vscode?.Position ? new vscode.Position(l, c) : { line: l, character: c });
-const makeUri = (vscode, fsPath) =>
-  vscode?.Uri?.file ? vscode.Uri.file(fsPath) : { scheme: "file", fsPath, path: fsPath.replace(/\\/g, "/") };
-
-async function safeExec(vscode, command, ...args) {
-  const optArg = args.length > 0 && args[args.length - 1] && args[args.length - 1].__providerRuntime
-    ? args.pop()
-    : null;
-  const runtime = optArg ? optArg.__providerRuntime : null;
-  const skipCache = Boolean(optArg && optArg.skipCache);
-  if (runtime) {
-    if (command === "vscode.executeDocumentSymbolProvider" && args[0]) {
-      return runtime.getDocumentSymbols(uriToFsPath(args[0]), { uri: args[0], skipCache });
-    }
-    if (command === "vscode.executeDefinitionProvider" && args[0] && args[1]) {
-      return runtime.getDefinitionLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
-    }
-    if (command === "vscode.executeTypeDefinitionProvider" && args[0] && args[1]) {
-      return runtime.getTypeDefinitionLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
-    }
-    if (command === "vscode.executeImplementationProvider" && args[0] && args[1]) {
-      return runtime.getImplementationLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
-    }
-    if (command === "vscode.executeReferenceProvider" && args[0] && args[1]) {
-      return runtime.getReferenceLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
-    }
-    if (command === "vscode.prepareCallHierarchy" && args[0] && args[1]) {
-      return runtime.prepareCallHierarchy(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0] });
-    }
-    if (command === "vscode.provideOutgoingCalls" && args[0]) {
-      return runtime.provideOutgoingCalls(args[0]);
-    }
-  }
-  if (!vscode?.commands?.executeCommand) return { ok: false, result: null };
-  try {
-    return { ok: true, result: await vscode.commands.executeCommand(command, ...args) };
-  } catch (err) {
-    return { ok: false, result: null, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
 /**
  * Iterative Tarjan SCC to detect JS import/re-export cycles safely without recursion blowup.
  */
 function detectJsImportCycles(jsFiles, resolvedAdj) {
-  const cyclesByFile = new Map();
-  for (const f of jsFiles) cyclesByFile.set(f, []);
-
-  let nextIndex = 0;
-  const indices = new Map();
-  const lowlink = new Map();
-  const onStack = new Set();
-  const tarjanStack = [];
-  const sccs = [];
-
-  for (const root of jsFiles) {
-    if (indices.has(root)) continue;
-    const dfsStack = [{ node: root, edgeIdx: 0, edges: resolvedAdj.get(root) || [] }];
-    indices.set(root, nextIndex);
-    lowlink.set(root, nextIndex);
-    nextIndex += 1;
-    tarjanStack.push(root);
-    onStack.add(root);
-
-    while (dfsStack.length > 0) {
-      const frame = dfsStack[dfsStack.length - 1];
-      const u = frame.node;
-      if (frame.edgeIdx < frame.edges.length) {
-        const v = frame.edges[frame.edgeIdx].to;
-        frame.edgeIdx += 1;
-        if (!indices.has(v)) {
-          indices.set(v, nextIndex);
-          lowlink.set(v, nextIndex);
-          nextIndex += 1;
-          tarjanStack.push(v);
-          onStack.add(v);
-          dfsStack.push({ node: v, edgeIdx: 0, edges: resolvedAdj.get(v) || [] });
-        } else if (onStack.has(v)) {
-          const vIdx = indices.get(v);
-          if (vIdx < lowlink.get(u)) lowlink.set(u, vIdx);
-        }
-      } else {
-        dfsStack.pop();
-        if (dfsStack.length > 0) {
-          const parent = dfsStack[dfsStack.length - 1].node;
-          if (lowlink.get(u) < lowlink.get(parent)) lowlink.set(parent, lowlink.get(u));
-        }
-        if (lowlink.get(u) === indices.get(u)) {
-          const scc = [];
-          while (tarjanStack.length > 0) {
-            const w = tarjanStack.pop();
-            onStack.delete(w);
-            scc.push(w);
-            if (w === u) break;
-          }
-          sccs.push(scc);
-        }
-      }
-    }
-  }
-
-  const pushCycle = (targetFile, rec) => {
-    const arr = cyclesByFile.get(targetFile);
-    if (!arr || arr.length >= MAX_CYCLES_PER_JS_FILE) return;
-    if (arr.some((c) => c.from === rec.from && c.to === rec.to && c.line === rec.line)) return;
-    arr.push(rec);
-  };
-
-  for (const scc of sccs) {
-    if (scc.length === 1) {
-      const u = scc[0];
-      for (const e of resolvedAdj.get(u) || []) {
-        if (e.to === u) pushCycle(u, { from: u, to: u, line: e.line, chain: [u, u] });
-      }
-      continue;
-    }
-
-    const sccSet = new Set(scc);
-    for (const u of scc) {
-      for (const e of resolvedAdj.get(u) || []) {
-        if (e.to === u) pushCycle(u, { from: u, to: u, line: e.line, chain: [u, u] });
-      }
-    }
-
-    const uncovered = new Set(scc);
-    let steps = 0;
-    while (uncovered.size > 0 && steps < MAX_SCC_BFS_STEPS) {
-      const start = uncovered.values().next().value;
-      const parent = new Map();
-      const queue = [];
-      let qHead = 0;
-      let closingFrom = null;
-      let closingLine = 1;
-
-      for (const e of resolvedAdj.get(start) || []) {
-        if (!sccSet.has(e.to) || e.to === start) continue;
-        if (!parent.has(e.to)) {
-          parent.set(e.to, { prev: start, line: e.line });
-          queue.push(e.to);
-        }
-      }
-      while (qHead < queue.length && !closingFrom && steps < MAX_SCC_BFS_STEPS) {
-        const cur = queue[qHead++];
-        steps += 1;
-        for (const e of resolvedAdj.get(cur) || []) {
-          if (!sccSet.has(e.to)) continue;
-          if (e.to === start) {
-            closingFrom = cur;
-            closingLine = e.line;
-            break;
-          }
-          if (!parent.has(e.to)) {
-            parent.set(e.to, { prev: cur, line: e.line });
-            queue.push(e.to);
-          }
-        }
-      }
-      if (!closingFrom) {
-        uncovered.delete(start);
-        continue;
-      }
-      const chain = [start];
-      const rev = [];
-      let cur = closingFrom;
-      let guard = 0;
-      while (cur && cur !== start && guard++ < scc.length + 2) {
-        rev.push(cur);
-        cur = parent.get(cur)?.prev || null;
-      }
-      rev.reverse();
-      chain.push(...rev, start);
-      for (const member of chain) uncovered.delete(member);
-      for (let i = 0; i < chain.length - 1; i += 1) {
-        const u = chain[i];
-        const v = chain[i + 1];
-        const edgeObj = (resolvedAdj.get(u) || []).find((e) => e.to === v);
-        pushCycle(u, { from: u, to: v, line: edgeObj ? edgeObj.line : closingLine, chain });
-      }
-    }
-  }
-
-  return cyclesByFile;
+  return collectImportCycles(jsFiles, resolvedAdj, {
+    maxCyclesPerFile: MAX_CYCLES_PER_JS_FILE,
+    maxBfsSteps: MAX_SCC_BFS_STEPS,
+  });
 }
 
-function flattenProviderSymbols(rawSyms, vscode) {
-  const sk = (vscode && vscode.SymbolKind) || {};
-  const fnKinds = new Set([sk.Function ?? 11, sk.Method ?? 5, sk.Constructor ?? 8]);
-  const clsKinds = new Set([sk.Class ?? 4, sk.Struct ?? 22, sk.Interface ?? 10, sk.Enum ?? 9]);
-  const typeKinds = new Set([sk.Interface ?? 10, sk.Enum ?? 9, sk.TypeParameter ?? 25]);
-  const out = [];
-
-  function walk(list, parentName = null) {
-    if (!Array.isArray(list)) return;
-    for (const sym of list) {
-      if (!sym) continue;
-      const range = sym.range || sym.location?.range;
-      const sel = sym.selectionRange || range;
-      if (range?.start) {
-        const line = range.start.line + 1;
-        const endLine = range.end ? Math.max(line, range.end.line + 1) : line;
-        const selLine = sel?.start ? sel.start.line + 1 : line;
-        const selCol = sel?.start ? sel.start.character + 1 : 1;
-        const name = String(sym.name || "").replace(/\(\)$/, "").trim();
-        if (name && (fnKinds.has(sym.kind) || clsKinds.has(sym.kind) || typeKinds.has(sym.kind))) {
-          out.push({
-            name,
-            kind: sym.kind === (sk.Interface ?? 10)
-              ? "interface"
-              : sym.kind === (sk.Enum ?? 9)
-              ? "enum"
-              : clsKinds.has(sym.kind)
-              ? "class"
-              : sym.kind === (sk.Method ?? 5) || sym.kind === (sk.Constructor ?? 8)
-              ? "method"
-              : "function",
-            line,
-            endLine,
-            selectionLine: selLine,
-            selectionColumn: selCol,
-            containerName: parentName || sym.containerName || null,
-          });
-        }
-        if (Array.isArray(sym.children) && sym.children.length > 0) {
-          walk(sym.children, clsKinds.has(sym.kind) ? name : parentName);
-        }
-      }
-    }
-  }
-  walk(rawSyms);
-  return out;
-}
-
-/**
- * Analyze a JavaScript and/or TypeScript workspace using bounded local static analysis
- * (plus TypeScript pure syntax AST when safely available) and adaptive VS Code JS/TS provider
- * symbols, definitions, implementations, references, and calls.
- */
 async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}) {
   const root = path.resolve(workspaceRoot);
   const vscode = options.vscode || null;
@@ -521,11 +296,75 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
     return null;
   }
 
+  const staticArgumentsByClass = new Map();
+  for (const [rel, info] of fileInfos) {
+    for (const instance of info.parsed.nodeStaticEvidence?.instances || []) {
+      const { target, args } = instance;
+      let key;
+      if (target.kind === "class") {
+        key = `${rel}:${target.name}:${target.line}`;
+      } else {
+        const imp = info.resolvedImports.find((i) => i.line === target.line && i.rawSpec === target.module &&
+          i.status === "resolved" && !i.isTypeOnly && i.bindings.some((b) => b.local === target.local));
+        const cell = imp?.bindings.find((b) => b.local === target.local && !b.isTypeOnly);
+        const exp = cell && resolveExportedTarget(imp.targetFile, cell.kind === "namespace" ? target.name : cell.imported);
+        if (exp?.def?.kind === "class") key = `${exp.file}:${exp.def.name}:${exp.def.selectionLine || exp.def.line}`;
+      }
+      if (!key) continue;
+      if (!staticArgumentsByClass.has(key)) staticArgumentsByClass.set(key, []);
+      staticArgumentsByClass.get(key).push(args);
+    }
+  }
+  const staticReadRoots = [];
+  for (const [rel, info] of fileInfos) {
+    for (const read of info.parsed.nodeStaticEvidence?.reads || []) {
+      const constructions = staticArgumentsByClass.get(`${rel}:${read.className}:${read.classLine}`);
+      if (!constructions?.length) continue;
+      const candidates = new Set(constructions.map((args) => read.keys.reduce(
+        (current, key) => current && typeof current === "object" && Object.hasOwn(current, key) ? current[key] : null,
+        args[read.slot]
+      )));
+      if (candidates.size !== 1) continue;
+      const [dir] = candidates;
+      if (typeof dir === "string") staticReadRoots.push({ path: dir, file: rel, line: read.line });
+    }
+  }
+
+  // `new C().run()` has one receiver class. Accept it only when that class itself
+  // declares exactly one plain instance method with the name.
+  function resolveNewInstanceMethod(rawCall, info) {
+    const name = rawCall.parts?.length === 1 ? rawCall.parts[0] : null;
+    const rb = rawCall.newInstance.rootBinding;
+    let cls = null;
+    if (rb?.kind === "local_def" && rb.defId) cls = info.parsed.defsById.get(rb.defId);
+    else if (rb?.kind === "import" && !rb.isTypeOnly) {
+      const imp = info.importById.get(rb.importId);
+      if (imp?.status === "resolved" && imp.targetFile) {
+        cls = resolveExportedTarget(imp.targetFile, rb.importedName === "*" ? "default" : rb.importedName)?.def;
+      }
+    }
+    if (!name || cls?.kind !== "class" || cls.isDeclaration) return null;
+    const hits = fileInfos.get(cls.file).parsed.defs.filter((d) => d.parentId === cls.id && d.name === name);
+    const m = hits[0];
+    if (hits.length !== 1 || m.kind !== "method" || m.isStatic || m.prefixKind || m.isDeclaration) return null;
+    return {
+      status: "resolved",
+      label: m.qualname,
+      targetDefId: m.id,
+      targetFile: m.file,
+      targetLine: m.line,
+      targetName: m.qualname,
+      detail: `Calls ${m.qualname} on a new ${cls.name} instance`,
+    };
+  }
+
   function resolveStaticCall(rawCall, fromFileRel, ownerDef) {
     const info = fileInfos.get(fromFileRel);
     if (!info) return { status: "unresolved", label: rawCall.target || "unknown" };
 
     if (rawCall.forceDynamic) {
+      const made = rawCall.newInstance ? resolveNewInstanceMethod(rawCall, info) : null;
+      if (made) return made;
       return {
         status: "dynamic",
         label: rawCall.target || "dynamic()",
@@ -877,6 +716,7 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
           call: {
             target: res.targetName || res.label || st.target,
             status: res.status,
+            column: st.column || 1,
             targetCallableId: res.targetDefId || null,
             targetFile: res.targetFile || null,
             targetLine: res.targetLine || null,
@@ -890,10 +730,89 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
     return { hierSteps, callableSteps };
   }
 
+  // Precompute exported HTTP client wrapper classes (e.g. HttpClient.get/post) and resolve wrapper calls
+  const httpWrappersByFile = new Map();
+  for (const [rel, info] of fileInfos.entries()) {
+    const clsList = Array.isArray(info.parsed?.httpWrapperClasses) ? info.parsed.httpWrapperClasses : [];
+    if (clsList.length > 0) {
+      const m = new Map();
+      for (const hc of clsList) {
+        if (hc.name) m.set(hc.name, hc);
+      }
+      if (m.size > 0) httpWrappersByFile.set(rel, m);
+    }
+  }
+  for (const [rel, info] of fileInfos.entries()) {
+    const wCalls = Array.isArray(info.parsed?.wrapperHttpCalls) ? info.parsed.wrapperHttpCalls : [];
+    if (wCalls.length === 0 || !info.parsed?.integrationRefs) continue;
+    const reqs = info.parsed.integrationRefs.httpRequests || (info.parsed.integrationRefs.httpRequests = []);
+    const localWrappers = httpWrappersByFile.get(rel);
+    for (const wc of wCalls) {
+      if (reqs.length >= 256) break;
+      let clsMeta = null;
+      const imp = wc.importId
+        ? info.importById.get(wc.importId)
+        : wc.importSpec
+        ? info.resolvedImports.find((x) => x.rawSpec === wc.importSpec && (!wc.importLine || x.line === wc.importLine))
+        : null;
+      if (imp) {
+        if (imp.status === "resolved" && imp.targetFile) {
+          const lookupName = wc.importedName && wc.importedName !== "*" ? wc.importedName : wc.className;
+          const targetMap = httpWrappersByFile.get(imp.targetFile);
+          clsMeta = targetMap ? targetMap.get(lookupName) || null : null;
+          if (!clsMeta) {
+            const expTgt = resolveExportedTarget(imp.targetFile, lookupName);
+            if (expTgt?.def?.name && expTgt.file) {
+              clsMeta = httpWrappersByFile.get(expTgt.file)?.get(expTgt.def.name) || null;
+            }
+          }
+        }
+      } else if (localWrappers) {
+        clsMeta = localWrappers.get(wc.className) || null;
+      }
+      const mSpec = clsMeta?.methods?.[wc.methodName];
+      if (!mSpec) continue;
+      let httpMethod = mSpec.fixedMethod || null;
+      if (!httpMethod && mSpec.methodParamIdx >= 0) {
+        const rawM = wc.argPatterns?.[mSpec.methodParamIdx];
+        if (typeof rawM === "string" && /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)$/i.test(rawM)) {
+          httpMethod = rawM.toUpperCase();
+        }
+      }
+      if (!httpMethod && mSpec.initParamIdx >= 0) httpMethod = wc.argMethods?.[mSpec.initParamIdx] || null;
+      const rawPath = wc.argPatterns?.[mSpec.pathParamIdx];
+      if (!httpMethod || typeof rawPath !== "string" || !rawPath.trim()) continue;
+      let origin = wc.baseUrl;
+      if (mSpec.base) {
+        const { paramIdx, value } = mSpec.base;
+        origin = paramIdx < 0 ? value : !wc.ctorArgs ? null : paramIdx < wc.ctorArgs.length ? wc.ctorArgs[paramIdx] : value;
+      }
+      // A runtime base leaves only the path known, so the request can never be a confirmed link.
+      const originUnknown = typeof origin !== "string";
+      const base = originUnknown ? "" : origin.replace(/\/+$/, "");
+      if (base && !/^https?:\/\//i.test(base) && !(mSpec.base && /^\/[^/]/.test(base))) continue;
+      if (originUnknown && !rawPath.startsWith("/")) continue;
+      const cleanPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+      const rawUrl = base ? `${base}${cleanPath}` : cleanPath;
+      reqs.push({
+        kind: "http",
+        method: httpMethod,
+        rawUrl,
+        line: wc.line,
+        col: wc.col,
+        ownerId: wc.ownerId,
+        ownerName: wc.ownerName,
+        sse: false,
+        framework: "http-wrapper",
+        ...(originUnknown ? { originUnknown: true } : {}),
+      });
+    }
+  }
+
   for (const rel of activeJsFiles) {
     const info = fileInfos.get(rel);
     for (const def of info.parsed.defs) {
-      if (def.kind === "class") continue;
+      if (def.kind === "class" && !def.steps?.length) continue;
       resolvedStepsByDefId.set(def.id, convertStepTree(def.steps, rel, def));
     }
     topStepsByFile.set(rel, convertStepTree(info.parsed.topLevelCalls, rel, null));
@@ -915,12 +834,6 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
     : 0;
 
   let providerSymbolsFiles = 0;
-  let providerDefUpgrades = 0;
-  let providerChUpgrades = 0;
-  let providerCallbackUpgrades = 0;
-  let providerAliasUpgrades = 0;
-  let providerImplUpgrades = 0;
-  let providerRefUpgrades = 0;
   let providerDefBudgetHit = false;
   let providerChBudgetHit = false;
   const providerStatsByLang = {
@@ -950,20 +863,17 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
     for (const rel of orderedBaseJs.slice(0, providerFileBudget)) {
       if (shouldCancel()) throw new Error("Scan cancelled");
       const info = fileInfos.get(rel);
-      let symRes = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime });
-      if (!checkedWait && symRes.ok && (!Array.isArray(symRes.result) || symRes.result.length === 0) && providerWaitMs > 0 && info.parsed.lineCount > 0) {
-        const deadline = Date.now() + providerWaitMs;
-        while (Date.now() < deadline && !shouldCancel()) {
-          await new Promise((r) => setTimeout(r, 250));
-          symRes = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime, skipCache: true });
-          if (symRes.ok && Array.isArray(symRes.result) && symRes.result.length > 0) break;
-        }
-      }
+      let symRes = await execWithWait(
+        !checkedWait && info.parsed.lineCount > 0 ? providerWaitMs : 0,
+        shouldCancel,
+        (skip) => safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime, skipCache: skip }),
+        (r) => Array.isArray(r.result) && r.result.length > 0
+      );
       checkedWait = true;
       if (symRes.ok && Array.isArray(symRes.result) && symRes.result.length > 0) {
         providerSymbolsFiles += 1;
         if (providerStatsByLang[info.language]) providerStatsByLang[info.language].symbolsFiles += 1;
-        const flat = flattenProviderSymbols(symRes.result, vscode);
+        const flat = flattenProviderSymbols(symRes.result, vscode, { includeTypes: true });
         for (const ps of flat) {
           const hit = (info.parsed.defs || []).find(
             (d) => (d.name === ps.name || d.qualname.endsWith(`.${ps.name}`)) && Math.abs(d.line - ps.line) <= 1
@@ -976,6 +886,28 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
       }
     }
 
+    // Names of scanned callables decide only which sites to look up first. They never resolve a call.
+    const callableNames = new Map();
+    const projectNames = new Set();
+    for (const [rel, info] of fileInfos) {
+      const names = new Set(info.parsed.defs.filter((d) => ["function", "method"].includes(d.kind)).map((d) => d.name));
+      callableNames.set(rel, names);
+      for (const name of names) projectNames.add(name);
+    }
+    const importedNames = new Map();
+    const projectMemberTier = (step, rel) => {
+      const raw = step._rawCall;
+      if (!raw || (!raw.memberToken && !(raw.parts?.length >= 2))) return null;
+      const info = fileInfos.get(rel);
+      const token = raw.calleeColumn && (info.lines?.[raw.calleeLine - 1] || "").slice(raw.calleeColumn - 1).match(/^#?[\p{ID_Start}$_][\p{ID_Continue}$]*/u);
+      const name = token ? token[0] : raw.parts?.[raw.parts.length - 1];
+      if (!projectNames.has(name)) return null;
+      if (!importedNames.has(rel)) {
+        importedNames.set(rel, Array.from(info.importById.values(), (imp) => callableNames.get(imp.targetFile)).filter(Boolean));
+      }
+      return importedNames.get(rel).some((names) => names.has(name)) ? 0 : 1;
+    };
+
     // 2. Prioritized bounded enrichment of unresolved aliases/members, interface calls, JSX components, AND callback invocations
     const collectEnrichCandidates = (stepList, ownerDef, rel, out = [], inCallback = false) => {
       for (const s of stepList || []) {
@@ -986,11 +918,18 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
         } else if (s.kind === "call") {
           const isUnresolved = s.status === "unresolved";
           const isCallbackParam = s.status === "dynamic" && s._rawCall?.resolvedBinding?.kind === "param";
-          if (isUnresolved || isCallbackParam) {
+          const isLocallyResolved = s.status === "resolved" && !s.ambiguous;
+          const isMemberToken = s.status === "dynamic" && s._rawCall?.memberToken === true;
+          if (isUnresolved || isCallbackParam || isLocallyResolved || isMemberToken) {
             const isActive = activeFileRel && rel === activeFileRel ? 0 : 1;
-            const isAliasOrMember = isUnresolved && /\./.test(s.expression || s.label || "") ? 0 : 1;
-            const priority = isActive * 10 + (inCallback ? 0 : isCallbackParam ? 1 : isAliasOrMember ? 2 : 3);
-            out.push({ step: s, ownerDef, rel, isCallbackParam, inCallback, priority });
+            const isAliasOrMember = isMemberToken || (isUnresolved && /\./.test(s.expression || s.label || ""));
+            const tier = isLocallyResolved ? null : projectMemberTier(s, rel);
+            const priority = isLocallyResolved
+              ? 20 + isActive * 10
+              : tier !== null
+              ? tier * 2 + isActive
+              : 4 + isActive * 10 + (inCallback ? 0 : isCallbackParam ? 1 : isAliasOrMember ? 2 : 3);
+            out.push({ step: s, ownerDef, rel, isCallbackParam, isMemberToken, inCallback, priority });
           }
         }
       }
@@ -1007,7 +946,14 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
       const topConv = topStepsByFile.get(rel);
       if (topConv) collectEnrichCandidates(topConv.hierSteps, null, rel, allCandidates, false);
     }
-    allCandidates.sort((a, b) => a.priority - b.priority);
+    // Within a priority, take one site per file in turn so a large file cannot use the whole budget.
+    const turns = new Map();
+    for (const cand of allCandidates) {
+      const key = `${cand.priority}|${cand.rel}`;
+      cand.turn = turns.get(key) || 0;
+      turns.set(key, cand.turn + 1);
+    }
+    allCandidates.sort((a, b) => a.priority - b.priority || a.turn - b.turn);
 
     const resolveLocsToTarget = (locs, allowTypeDecl = false) => {
       let exactStartTarget = null;
@@ -1077,6 +1023,7 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
     };
 
     const probeColForStep = (info, st) => {
+      if (st._rawCall?.calleeColumn) return st._rawCall.calleeColumn - 1;
       const line0 = Math.max(0, st.line - 1);
       const expr = String(st.expression || st.label || "");
       const m = expr.match(/([A-Za-z_$][A-Za-z0-9_$]*)(?:<[^>()]*>)?\s*\(/);
@@ -1094,27 +1041,28 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
 
     let defQueries = 0;
     let checkedDefWait = false;
+    const probed = new Map();
     for (const cand of allCandidates) {
       if (shouldCancel()) throw new Error("Scan cancelled");
-      if (defQueries >= defBudget) {
+      const { step: st, ownerDef, rel, isCallbackParam, isMemberToken, inCallback } = cand;
+      const info = fileInfos.get(rel);
+      const probeLine0 = (st._rawCall?.calleeLine || st.line) - 1;
+      const probeCol0 = probeColForStep(info, st);
+      const probeKey = `${rel}|${probeLine0}|${probeCol0}`;
+      const known = probed.get(probeKey);
+      if (!known && defQueries >= defBudget) {
         providerDefBudgetHit = true;
         break;
       }
-      const { step: st, ownerDef, rel, isCallbackParam, inCallback } = cand;
-      const info = fileInfos.get(rel);
-      defQueries += 1;
-      const probeLine0 = st.line - 1;
-      const probeCol0 = probeColForStep(info, st);
-      let res = await safeExec(vscode, "vscode.executeDefinitionProvider", info.uri, makePos(vscode, probeLine0, probeCol0), { __providerRuntime: runtime });
-      if (!checkedDefWait && res.ok && (!res.result || (Array.isArray(res.result) && res.result.length === 0)) && providerWaitMs > 0) {
-        const deadline = Date.now() + Math.min(providerWaitMs, 2500);
-        while (Date.now() < deadline && !shouldCancel()) {
-          await new Promise((r) => setTimeout(r, 250));
-          res = await safeExec(vscode, "vscode.executeDefinitionProvider", info.uri, makePos(vscode, probeLine0, probeCol0), { __providerRuntime: runtime, skipCache: true });
-          if (res.ok && ((Array.isArray(res.result) && res.result.length > 0) || (!Array.isArray(res.result) && res.result))) break;
-        }
-      }
+      if (!known) defQueries += 1;
+      const res = known || await execWithWait(
+        !checkedDefWait ? Math.min(providerWaitMs, 2500) : 0,
+        shouldCancel,
+        (skip) => safeExec(vscode, "vscode.executeDefinitionProvider", info.uri, makePos(vscode, probeLine0, probeCol0), { __providerRuntime: runtime, skipCache: skip }),
+        (r) => Boolean(r.result && (!Array.isArray(r.result) || r.result.length > 0))
+      );
       checkedDefWait = true;
+      probed.set(probeKey, res);
       if (!res.ok || !res.result) continue;
       const locs = Array.isArray(res.result) ? res.result : [res.result];
       let resolved = resolveLocsToTarget(locs);
@@ -1132,7 +1080,6 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
             resolved = implResolved;
           } else if (implResolved.matchedTarget) {
             resolved = implResolved;
-            providerImplUpgrades += 1;
             if (providerStatsByLang[info.language]) providerStatsByLang[info.language].implUpgrades += 1;
           }
         }
@@ -1157,7 +1104,7 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
               resolved = tResolved;
             }
           }
-        } else if (resolved.aliasTarget && !resolved.hasExactStart && !resolved.aliasTarget.isDeclaration) {
+        } else if (!isMemberToken && resolved.aliasTarget && !resolved.hasExactStart && !resolved.aliasTarget.isDeclaration) {
           const aliasInfo = fileInfos.get(resolved.aliasTarget.file);
           const aliasLineText = aliasInfo?.lines?.[resolved.aliasTarget.line - 1] || "";
           const eqIdx = aliasLineText.indexOf("=");
@@ -1182,7 +1129,6 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
                   if (hopResolved.ambiguous || hopResolved.matchedTarget) {
                     resolved = hopResolved;
                     if (hopResolved.matchedTarget && !hopResolved.ambiguous) {
-                      providerAliasUpgrades += 1;
                       if (providerStatsByLang[info.language]) providerStatsByLang[info.language].aliasUpgrades += 1;
                     }
                   }
@@ -1193,8 +1139,12 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
         }
       }
 
+      // A chained member stays runtime-dependent unless the provider names a callable declaration.
+      if (isMemberToken && (resolved.ambiguous ? directDefinitionTargets.length < 2 : resolved.matchedTarget && !resolved.hasExactStart)) continue;
+
       if (resolved.ambiguous) {
         st.ambiguous = true;
+        st.targetDefId = st.targetFile = st.targetLine = st.targetColumn = st.targetName = null;
         // Only direct definition results at concrete callable declarations
         // establish candidates. Implementation lists alone do not.
         if (directDefinitionTargets.length > 1) {
@@ -1212,6 +1162,9 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
         if (ownerDef && resolved.matchedTarget.id === ownerDef.id && (isCallbackParam || (st._rawCall?.parts?.length || 0) >= 2)) {
           continue;
         }
+        if (st.status === "resolved" && st.targetDefId === resolved.matchedTarget.id) {
+          continue;
+        }
         st.status = "resolved";
         st.targetDefId = resolved.matchedTarget.id;
         st.targetFile = resolved.matchedTarget.file;
@@ -1222,41 +1175,19 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
         st.detail = isCallbackParam
           ? `VS Code ${langLabel} provider callback target -> ${resolved.matchedTarget.file}:L${resolved.matchedTarget.line}`
           : `VS Code ${langLabel} provider definition -> ${resolved.matchedTarget.file}:L${resolved.matchedTarget.line}`;
-        providerDefUpgrades += 1;
         if (providerStatsByLang[info.language]) providerStatsByLang[info.language].defUpgrades += 1;
         if (isCallbackParam || inCallback) {
-          providerCallbackUpgrades += 1;
           if (providerStatsByLang[info.language]) providerStatsByLang[info.language].callbackUpgrades += 1;
         }
-      } else if (!isCallbackParam && resolved.sawExternal && !resolved.matchedTarget && !resolved.ambiguous) {
+      } else if (!isCallbackParam && resolved.sawExternal && !resolved.matchedTarget && !resolved.ambiguous && (st.status !== "resolved" || (!resolved.sawTypeOrDeclOnly && !resolved.aliasTarget))) {
         st.status = "external";
+        st.targetDefId = st.targetFile = st.targetLine = st.targetColumn = st.targetName = null;
         st.detail = `External library / runtime type definition (VS Code ${langLabel} provider)`;
-        providerDefUpgrades += 1;
         if (providerStatsByLang[info.language]) providerStatsByLang[info.language].defUpgrades += 1;
       }
     }
 
     // Re-sync callableSteps call metadata from upgraded hierSteps
-    const syncCallableCalls = (conv) => {
-      if (!conv) return;
-      const walkSync = (list) => {
-        for (const cs of list || []) {
-          if (cs.kind === "branch") {
-            for (const arm of cs.branches || []) walkSync(arm.steps);
-          } else if (cs.kind === "callback") {
-            walkSync(cs.steps);
-          } else if (cs._hStepRef && cs.call) {
-            cs.call.status = cs._hStepRef.status;
-            cs.call.target = cs._hStepRef.targetName || cs._hStepRef.label || cs.call.target;
-            cs.call.targetCallableId = cs._hStepRef.targetDefId || null;
-            cs.call.targetFile = cs._hStepRef.targetFile || null;
-            cs.call.targetLine = cs._hStepRef.targetLine || null;
-            cs.call.targetColumn = cs._hStepRef.targetColumn || null;
-          }
-        }
-      };
-      walkSync(conv.callableSteps);
-    };
     for (const conv of resolvedStepsByDefId.values()) syncCallableCalls(conv);
     for (const conv of topStepsByFile.values()) syncCallableCalls(conv);
 
@@ -1265,8 +1196,19 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
       fileInfos.get(rel).parsed.defs.filter((d) => d.kind !== "class" && !d.isTypeDeclaration && !d.isDeclaration)
     );
     if (allCallDefs.length > chBudget) providerChBudgetHit = true;
+    // The reference pass below can still resolve open calls in any file. Files that
+    // have some finish with the whole group. All others finish here.
+    const hasOpenCalls = (rel) =>
+      [topStepsByFile.get(rel), ...fileInfos.get(rel).parsed.defs.map((d) => resolvedStepsByDefId.get(d.id))]
+        .some((conv) => conv?.hierSteps.some((s) => s.kind === "call" && s.status === "unresolved" && !s.ambiguous));
+    const fileQueue = trackFileQueue(
+      options.onFilesDone && ((files) => options.onFilesDone(files.filter((rel) => !hasOpenCalls(rel)))),
+      orderedBaseJs,
+      allCallDefs.slice(0, chBudget).map((d) => d.file)
+    );
     for (const def of allCallDefs.slice(0, chBudget)) {
       if (shouldCancel()) throw new Error("Scan cancelled");
+      fileQueue.start(def.file);
       const info = fileInfos.get(def.file);
       const prep = await safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, makePos(vscode, def.line - 1, (def.selectionColumn || 1) - 1), { __providerRuntime: runtime });
       if (!prep.ok || !Array.isArray(prep.result) || prep.result.length === 0) continue;
@@ -1357,11 +1299,11 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
           step.targetName = step.label = targetDef.qualname;
           step.detail = `VS Code Call Hierarchy -> ${targetDef.file}:L${targetDef.line}`;
         }
-        providerChUpgrades += 1;
         if (providerStatsByLang[info.language]) providerStatsByLang[info.language].chUpgrades += 1;
       }
       syncCallableCalls(conv);
     }
+    fileQueue.finish();
 
     // 4. Bounded ReferenceProvider verification for exported runtime callables that have matching unresolved call sites
     const hasRemainingUnresolved = Array.from(resolvedStepsByDefId.values())
@@ -1424,7 +1366,6 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
               matchCall.label = targetDef.qualname;
               matchCall.detail = `VS Code Reference provider -> ${targetDef.file}:L${targetDef.line}`;
               syncCallableCalls(conv);
-              providerRefUpgrades += 1;
               if (providerStatsByLang[rInfo.language]) providerStatsByLang[rInfo.language].refUpgrades += 1;
             }
           }
@@ -1440,31 +1381,7 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
   const resolvedImportAdj = new Map();
   for (const rel of activeJsFiles) resolvedImportAdj.set(rel, []);
 
-  const addWsBucket = (source, target, kind, status, symbol, line, detail, site = null) => {
-    if (!source || !target || source === target) return;
-    incomingByFile.get(target)?.add(source);
-    const key = `${kind}:${source}->${target}`;
-    if (!wsEdgeBuckets.has(key)) {
-      wsEdgeBuckets.set(key, {
-        id: `ws:js:${kind}:${source}->${target}`,
-        source,
-        target,
-        kind,
-        status,
-        symbols: [],
-        lines: [],
-        detail,
-      });
-    }
-    const b = wsEdgeBuckets.get(key);
-    if (symbol && !b.symbols.includes(symbol)) b.symbols.push(symbol);
-    if (Number.isInteger(line) && !b.lines.includes(line)) b.lines.push(line);
-    if (site) {
-      if (!b.sites) b.sites = [];
-      if (!b.sites.some(s => s.line === site.line && s.column === site.column && s.ownerId === site.ownerId))
-        b.sites.push(site);
-    }
-  };
+  const addWsBucket = createWsBucketAdder(wsEdgeBuckets, incomingByFile, "ws:js");
 
   for (const rel of activeJsFiles) {
     const info = fileInfos.get(rel);
@@ -1503,18 +1420,6 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
   const definitionsOut = [];
   const entrySeeds = [];
 
-  const stripInternalStepRefs = (list) =>
-    (list || []).map((s) => {
-      if (s.kind === "branch") {
-        return { ...s, branches: (s.branches || []).map((a) => ({ ...a, steps: stripInternalStepRefs(a.steps) })) };
-      }
-      if (s.kind === "callback") {
-        return { ...s, steps: stripInternalStepRefs(s.steps) };
-      }
-      const { _rawCall, _hStepRef, ...clean } = s;
-      return clean;
-    });
-
   const collectCallsFromSteps = (stepList, out = [], inDeferred = false) => {
     for (const s of stepList || []) {
       if (s.kind === "branch") {
@@ -1527,6 +1432,19 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
     }
     return out;
   };
+
+  // Precompute verified exported DOM selector helpers (e.g. qs/qsa wrappers)
+  const domHelpersByFile = new Map();
+  for (const [rel, info] of fileInfos.entries()) {
+    const helpers = Array.isArray(info.parsed?.domSelectorHelpers) ? info.parsed.domSelectorHelpers : [];
+    if (helpers.length > 0) {
+      const m = new Map();
+      for (const h of helpers) {
+        if (h.exported) m.set(h.name, h);
+      }
+      if (m.size > 0) domHelpersByFile.set(rel, m);
+    }
+  }
 
   for (const rel of activeJsFiles) {
     const info = fileInfos.get(rel);
@@ -1629,6 +1547,47 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
       });
     }
 
+    // Internal & workspace edges for resolved calls inside one definition
+    const linkDefCalls = (def, calls) => {
+      for (const c of calls) {
+        if (c.status === "resolved" && c.targetFile) {
+          if (c.targetFile !== rel) {
+            addWsBucket(rel, c.targetFile, "call", "resolved", c.targetName || c.label, c.line, `Calls ${c.targetName || c.label} in ${c.targetFile}`,
+              { line: c.line, column: c.column || 1, ownerId: def.id });
+            // Connect to matching import input if available
+            const matchImp = info.resolvedImports.find((i) => i.status === "resolved" && i.targetFile === c.targetFile);
+            if (matchImp) {
+              pushInternalEdge({
+                source: matchImp.id,
+                target: def.parentId || def.id,
+                kind: "import",
+                label: c.targetName || c.label,
+                status: "resolved",
+                line: c.line,
+                detail: `Uses ${c.targetName || c.label} from ${c.targetFile}`,
+              });
+            }
+          } else if (c.targetDefId) {
+            const srcChip = def.parentId || def.id;
+            const tgtDef = parsed.defsById.get(c.targetDefId);
+            const tgtChip = tgtDef?.parentId || c.targetDefId;
+            if (srcChip !== tgtChip) {
+              pushInternalEdge({
+                source: srcChip,
+                target: tgtChip,
+                kind: "call",
+                label: c.targetName || c.label,
+                status: "resolved",
+                line: c.line,
+                column: c.column || 1,
+                detail: `Calls ${c.targetName || c.label}`,
+              });
+            }
+          }
+        }
+      }
+    };
+
     // Add classes, interfaces, type aliases, enums, declarations, functions, methods, nested functions
     for (const def of parsed.defs) {
       if (def.kind === "interface" || def.kind === "type_alias" || def.kind === "declaration" || (def.kind === "enum" && def.isTypeDeclaration)) {
@@ -1716,8 +1675,9 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
           endLine: def.endLine,
           selectionColumn: def.selectionColumn,
           isDeclaration: Boolean(def.isDeclaration),
-          steps: [],
+          steps: stripInternalStepRefs(resolvedStepsByDefId.get(def.id)?.hierSteps),
         });
+        linkDefCalls(def, collectCallsFromSteps(resolvedStepsByDefId.get(def.id)?.hierSteps));
         continue;
       }
 
@@ -1788,44 +1748,7 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
         steps: cleanHier,
       });
 
-      // Internal & workspace edges for resolved calls inside this def
-      for (const c of calls) {
-        if (c.status === "resolved" && c.targetFile) {
-          if (c.targetFile !== rel) {
-            addWsBucket(rel, c.targetFile, "call", "resolved", c.targetName || c.label, c.line, `Calls ${c.targetName || c.label} in ${c.targetFile}`,
-              { line: c.line, column: c.column || 1, ownerId: def.id });
-            // Connect to matching import input if available
-            const matchImp = info.resolvedImports.find((i) => i.status === "resolved" && i.targetFile === c.targetFile);
-            if (matchImp) {
-              pushInternalEdge({
-                source: matchImp.id,
-                target: def.parentId || def.id,
-                kind: "import",
-                label: c.targetName || c.label,
-                status: "resolved",
-                line: c.line,
-                detail: `Uses ${c.targetName || c.label} from ${c.targetFile}`,
-              });
-            }
-          } else if (c.targetDefId) {
-            const srcChip = def.parentId || def.id;
-            const tgtDef = parsed.defsById.get(c.targetDefId);
-            const tgtChip = tgtDef?.parentId || c.targetDefId;
-            if (srcChip !== tgtChip) {
-              pushInternalEdge({
-                source: srcChip,
-                target: tgtChip,
-                kind: "call",
-                label: c.targetName || c.label,
-                status: "resolved",
-                line: c.line,
-                column: c.column || 1,
-                detail: `Calls ${c.targetName || c.label}`,
-              });
-            }
-          }
-        }
-      }
+      linkDefCalls(def, calls);
     }
 
     // Top-level calls -> workspace & internal edges
@@ -1923,7 +1846,7 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
       harvestUnknownFromOwner(topConv.hierSteps, entryId, info.name);
     }
     for (const def of parsed.defs) {
-      if (def.kind === "class" || def.kind === "interface" || def.kind === "type_alias" || def.kind === "enum" || def.isTypeDeclaration || def.isDeclaration) continue;
+      if (def.kind === "interface" || def.kind === "type_alias" || def.kind === "enum" || def.isTypeDeclaration || def.isDeclaration) continue;
       const conv = resolvedStepsByDefId.get(def.id);
       if (conv) {
         harvestUnknownFromOwner(conv.hierSteps, def.parentId || def.id, def.qualname);
@@ -2013,6 +1936,50 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
       diagnostics: [],
       unknownCalls,
       webNavRefs: parsed.webNavRefs || [],
+      domEvents: (parsed.domEvents || [])
+        .map((ev) => {
+          if (ev.verifiedDirect && ev.selector) {
+            return {
+              selector: ev.selector,
+              eventName: ev.eventName,
+              line: ev.line,
+              column: ev.column,
+              ownerId: ev.ownerId,
+              ownerName: ev.ownerName,
+              queryText: ev.queryText,
+            };
+          }
+          const imp = ev.importId
+            ? info.importById.get(ev.importId)
+            : ev.importSpec
+            ? info.resolvedImports.find((x) => x.rawSpec === ev.importSpec && (!ev.importLine || x.line === ev.importLine))
+            : null;
+          if (imp) {
+            if (imp.status !== "resolved" || !imp.targetFile) return null;
+            const lookupName = ev.importedName === "*" ? "default" : ev.importedName;
+            const helper = domHelpersByFile.get(imp.targetFile)?.get(lookupName);
+            if (!helper) return null;
+            const raw = String(ev.rawSelector || "").trim();
+            if (!raw) return null;
+            const selector =
+              helper.kind === "id_lookup"
+                ? (/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(raw) ? `#${raw}` : null)
+                : raw;
+            if (!selector) return null;
+            return {
+              selector,
+              eventName: ev.eventName,
+              line: ev.line,
+              column: ev.column,
+              ownerId: ev.ownerId,
+              ownerName: ev.ownerName,
+              queryText: ev.queryText,
+              viaHelper: `${imp.targetFile}:${lookupName}`,
+            };
+          }
+          return null;
+        })
+        .filter(Boolean),
       integrationRefs: parsed.integrationRefs || null,
       incomingFiles: Array.from(incomingByFile.get(rel) || []).sort(),
       entryInfo: {
@@ -2191,6 +2158,8 @@ async function analyzeJsTsWorkspace(workspaceRoot, fileGroups = {}, options = {}
     files: filesOutput,
     workspaceEdges,
     servedMounts: collectedServedMounts,
+    staticReadRoots,
+    fieldRootServers: Array.from(fileInfos).filter(([, info]) => info.parsed.servesFilesFromField).map(([rel]) => rel),
     hierarchy: {
       definitions: definitionsOut,
       entrySeeds,

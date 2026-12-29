@@ -21,10 +21,17 @@ from python_type_helpers import (
     AMBIGUOUS_TYPE,
     UNTYPED_FIELD,
     attr_chain as _helper_attr_chain,
+    clip_text,
     collect_class_field_info,
+    collect_fn_container_elem_chains,
     collect_fn_return_chains,
+    collect_module_binding_returns,
+    extract_container_elem_chain,
+    extract_optional_import_try,
     extract_type_chain,
+    has_store_target,
     merge_var_type_maps,
+    unparse_clip,
 )
 
 BUILTINS_SET = set(dir(builtins)) | {"super", "__build_class__", "__import__"}
@@ -62,32 +69,16 @@ MAX_DIAGNOSTICS_PER_FILE = 200
 
 
 def _clip(text: str | None, limit: int = 80) -> str:
-    cleaned = " ".join((text or "").split())
-    if len(cleaned) <= limit:
-        return cleaned
-    return cleaned[: limit - 3] + "..."
+    return clip_text(text, limit)
 
 
 def _safe_unparse(node: ast.AST | None, limit: int = 80) -> str:
-    if node is None:
-        return ""
-    try:
-        return _clip(ast.unparse(node), limit)
-    except Exception:
-        return ""
+    return unparse_clip(node, limit)
 
 
 def _get_attr_chain(node: ast.AST) -> list[str] | None:
-    parts: list[str] = []
-    cur = node
-    while isinstance(cur, ast.Attribute):
-        parts.append(cur.attr)
-        cur = cur.value
-    if isinstance(cur, ast.Name):
-        parts.append(cur.id)
-        parts.reverse()
-        return parts
-    return None
+    ch = _helper_attr_chain(node)
+    return list(ch) if ch else None
 
 
 def _humanize_name(name: str) -> str:
@@ -462,7 +453,7 @@ class _ScopeFrame:
         origin_line: int,
         local_names: set[str] | None = None,
         bindings: dict[str, dict[str, Any]] | None = None,
-        var_types: dict[str, str] | None = None,
+        var_types: dict[str, Any] | None = None,
         foreign_handles: set[str] | None = None,
     ) -> None:
         self.kind = kind
@@ -474,7 +465,7 @@ class _ScopeFrame:
         self.origin_line = origin_line
         self.local_names: set[str] = set(local_names or ())
         self.bindings: dict[str, dict[str, Any]] = dict(bindings or {})
-        self.var_types: dict[str, str] = dict(var_types or {})
+        self.var_types: dict[str, Any] = dict(var_types or {})
         self.foreign_handles: set[str] = set(foreign_handles or ())
         self.broken_names: set[str] = set()
         self.has_star_import = False
@@ -546,69 +537,71 @@ class _FileReferenceAnalyzer:
 
     def _compute_fn_return_bindings(self, tree: ast.Module | None) -> dict[str, dict[str, Any]]:
         """
-        Identify pure helper functions that import (or reference) a single unambiguous module/symbol
-        binding and consistently return that binding. Dynamic or multi-target returns are excluded.
+        Identify pure helper functions and methods that import or return a single unambiguous
+        module/symbol binding. Supports local aliases and bounded helper chains; rejects branches/cycles.
         """
-        out: dict[str, dict[str, Any]] = {}
         if tree is None:
-            return out
+            return {}
         mod_bindings = self.file_info.get("bindings", {})
+        out = collect_module_binding_returns(tree, mod_bindings)
+        # Support pure local imports inside direct non-control-flow function bodies
         for st in tree.body:
-            if not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) or st.name in out:
                 continue
-            local_binds: dict[str, dict[str, Any]] = dict(mod_bindings)
-            ambiguous: set[str] = set()
-            has_cf_imp = False
-            returns: list[ast.expr | None] = []
-            for sub in ast.walk(st):
-                if isinstance(sub, ast.Return):
-                    returns.append(sub.value)
-                elif isinstance(sub, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                    tnames: set[str] = set()
-                    if isinstance(sub, ast.Assign):
-                        for t in sub.targets:
-                            _collect_target_names(t, tnames)
-                    else:
-                        _collect_target_names(sub.target, tnames)
-                    for nm in tnames:
-                        ambiguous.add(nm)
-            if not returns or any(r is None or not isinstance(r, ast.Name) for r in returns):
-                continue
-            # Scan direct non-TYPE_CHECKING body statements for safe local imports
+            fn_local_binds: dict[str, dict[str, Any]] = {}
             for bstmt in st.body:
                 if isinstance(bstmt, (ast.Import, ast.ImportFrom)):
                     for alias in bstmt.names:
                         if alias.name == "*":
                             continue
                         lname = alias.asname or (alias.name.split(".")[0] if isinstance(bstmt, ast.Import) else alias.name)
-                        if lname in local_binds and bstmt.lineno != local_binds[lname].get("line"):
-                            # Different binding reusing name or shadowing: allow straight-line only if not ambiguous
-                            pass
-                        rec = self._make_import_binding(bstmt, alias)
-                        local_binds[lname] = rec
-                elif isinstance(bstmt, (ast.If, ast.Try, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
-                    for sub in ast.walk(bstmt):
-                        if isinstance(sub, (ast.Import, ast.ImportFrom)):
-                            has_cf_imp = True
-                            for alias in sub.names:
-                                lname = alias.asname or (alias.name.split(".")[0] if isinstance(sub, ast.Import) else alias.name)
-                                ambiguous.add(lname)
-            if has_cf_imp:
-                # Still reject any local var modified or imported conditionally
-                pass
-            returned_recs: list[dict[str, Any]] = []
-            ok = True
-            for r in returns:
-                assert isinstance(r, ast.Name)
-                if r.id in ambiguous or r.id not in local_binds:
-                    ok = False
-                    break
-                returned_recs.append(local_binds[r.id])
-            if ok and returned_recs:
-                first_id = returned_recs[0]["id"]
-                if all(rec["id"] == first_id for rec in returned_recs):
-                    out[st.name] = returned_recs[0]
+                        fn_local_binds[lname] = self._make_import_binding(bstmt, alias)
+            if fn_local_binds:
+                fn_mod = ast.Module(body=[st], type_ignores=[])
+                sub = collect_module_binding_returns(fn_mod, {**mod_bindings, **fn_local_binds})
+                if st.name in sub:
+                    out[st.name] = sub[st.name]
         return out
+
+    def _resolve_rhs_module_binding(self, rhs: ast.AST | None) -> dict[str, Any] | None:
+        """Resolve straight-line RHS expressions that unambiguously evaluate to an imported module/symbol binding."""
+        if rhs is None:
+            return None
+        if isinstance(rhs, ast.Name):
+            lk, lv = self._lookup_name(rhs.id)
+            if lk == "binding" and isinstance(lv, dict):
+                return lv
+            return None
+        if isinstance(rhs, ast.Attribute) and isinstance(rhs.value, ast.Name) and rhs.value.id == "self":
+            return self._lookup_self_binding(rhs.attr)
+        if isinstance(rhs, ast.Call):
+            if isinstance(rhs.func, ast.Name):
+                callee_id = rhs.func.id
+                lk, _ = self._lookup_name(callee_id)
+                if lk == "local_fn" and callee_id in self.fn_return_bindings:
+                    return self.fn_return_bindings[callee_id]
+            elif isinstance(rhs.func, ast.Attribute) and isinstance(rhs.func.value, ast.Name):
+                recv = rhs.func.value.id
+                meth = rhs.func.attr
+                if recv in ("self", "cls"):
+                    owner_cls = self._find_enclosing_class_name()
+                    if owner_cls and f"{owner_cls}.{meth}" in self.fn_return_bindings:
+                        return self.fn_return_bindings[f"{owner_cls}.{meth}"]
+                else:
+                    lk, lv = self._lookup_name(recv)
+                    if lk == "local_cls" and isinstance(lv, dict):
+                        cls_key = f"{lv.get('name', recv)}.{meth}"
+                        if cls_key in self.fn_return_bindings:
+                            return self.fn_return_bindings[cls_key]
+                    else:
+                        vt = self._lookup_var_type(recv)
+                        if vt and vt != AMBIGUOUS_TYPE:
+                            tgt = self._resolve_type_token(vt)
+                            if tgt and tgt[0] == "workspace_cls" and tgt[1] == self.rel:
+                                cls_key = f"{tgt[2]}.{meth}"
+                                if cls_key in self.fn_return_bindings:
+                                    return self.fn_return_bindings[cls_key]
+        return None
 
     def _lookup_self_binding(self, attr_name: str) -> dict[str, Any] | None:
         for sc in reversed(self.scopes):
@@ -1105,6 +1098,8 @@ class _FileReferenceAnalyzer:
 
     def _resolve_type_token(self, token: tuple[str, ...] | str | None) -> tuple[str, Any, str] | None:
         if not token or token in (AMBIGUOUS_TYPE, UNTYPED_FIELD):
+            return None
+        if isinstance(token, tuple) and len(token) == 2 and token[0] == "elem":
             return None
         if isinstance(token, tuple) and len(token) == 3 and token[0] in ("ws", "ext", "unres"):
             tag, a, b = token
@@ -2248,10 +2243,28 @@ class _FileReferenceAnalyzer:
 
         if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             comp_locals: set[str] = set()
+            comp_var_types: dict[str, Any] = {}
+            walrus_names = {
+                sub.target.id for sub in ast.walk(expr)
+                if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name)
+            }
             for idx, gen in enumerate(expr.generators):
                 if idx == 0:
                     self._handle_expr(gen.iter, in_try_name_attr, in_type_checking)
-                _collect_target_names(gen.target, comp_locals)
+                gen_names: set[str] = set()
+                _collect_target_names(gen.target, gen_names)
+                comp_locals.update(gen_names)
+                if isinstance(gen.target, ast.Name) and gen.target.id not in walrus_names and isinstance(gen.iter, ast.Name):
+                    raw_vt = comp_var_types.get(gen.iter.id) if idx > 0 and gen.iter.id in comp_locals else self._lookup_var_type(gen.iter.id)
+                    if isinstance(raw_vt, tuple) and len(raw_vt) == 2 and raw_vt[0] == "elem":
+                        comp_var_types[gen.target.id] = raw_vt[1]
+                    else:
+                        comp_var_types.pop(gen.target.id, None)
+                else:
+                    for nm in gen_names:
+                        comp_var_types.pop(nm, None)
+            for nm in walrus_names:
+                comp_var_types.pop(nm, None)
             cur = self._cur()
             comp_scope = _ScopeFrame(
                 kind="comprehension",
@@ -2262,6 +2275,7 @@ class _FileReferenceAnalyzer:
                 origin_name=cur.origin_name,
                 origin_line=cur.origin_line,
                 local_names=comp_locals,
+                var_types=comp_var_types,
             )
             self.scopes.append(comp_scope)
             try:
@@ -2363,6 +2377,23 @@ class _FileReferenceAnalyzer:
         for child in ast.iter_child_nodes(expr):
             self._handle_expr(child, in_try_name_attr, in_type_checking)
 
+    @staticmethod
+    def _merge_branch_bindings(
+        base_bindings: dict[str, dict[str, Any]],
+        branch_bindings: list[dict[str, dict[str, Any]]],
+    ) -> dict[str, dict[str, Any]]:
+        if not branch_bindings:
+            return base_bindings
+        merged: dict[str, dict[str, Any]] = {}
+        common_keys = set(branch_bindings[0].keys())
+        for bm in branch_bindings[1:]:
+            common_keys &= bm.keys()
+        for k in common_keys:
+            first = branch_bindings[0][k]
+            if all(bm[k].get("id") == first.get("id") for bm in branch_bindings[1:]):
+                merged[k] = first
+        return merged
+
     def _visit_stmts(
         self,
         stmts: list[ast.AST],
@@ -2370,6 +2401,7 @@ class _FileReferenceAnalyzer:
         in_optional_import: bool = False,
         in_type_checking: bool = False,
         in_try_name_attr: bool = False,
+        optional_fallback_names: set[str] | None = None,
     ) -> None:
         cur = self._cur()
         for stmt in stmts:
@@ -2477,7 +2509,7 @@ class _FileReferenceAnalyzer:
                     origin_id = f"nested:{self.rel}:{origin_name}@{stmt.lineno}"
 
                 fn_locals = _collect_function_locals(stmt)
-                var_types: dict[str, tuple[str, ...] | str] = {}
+                var_types: dict[str, Any] = {}
                 for arg in stmt.args.posonlyargs + stmt.args.args + stmt.args.kwonlyargs:
                     if arg.arg in ("self", "cls"):
                         continue
@@ -2488,6 +2520,14 @@ class _FileReferenceAnalyzer:
                         )
                         if tok:
                             var_types[arg.arg] = tok
+                    else:
+                        ec = extract_container_elem_chain(arg.annotation)
+                        if ec:
+                            etok = self._canonical_type_token(
+                                self._resolve_type_chain_target(self.rel, ec, allow_local_lookup=False)
+                            )
+                            if etok:
+                                var_types[arg.arg] = ("elem", etok)
 
                 fn_frame = _ScopeFrame(
                     kind="function",
@@ -2516,23 +2556,36 @@ class _FileReferenceAnalyzer:
                 self._handle_expr(stmt.test, in_try_name_attr, in_type_checking)
                 tc = in_type_checking or _is_type_checking_guard(stmt.test)
                 base_vt = dict(cur.var_types)
+                base_b = dict(cur.bindings)
                 branch_vts: list[dict[str, tuple[str, ...] | str]] = []
+                branch_bs: list[dict[str, dict[str, Any]]] = []
                 cur.var_types = dict(base_vt)
+                cur.bindings = dict(base_b)
                 self._visit_stmts(stmt.body, in_optional_import=in_optional_import, in_type_checking=tc, in_try_name_attr=in_try_name_attr)
                 branch_vts.append(dict(cur.var_types))
+                branch_bs.append(dict(cur.bindings))
                 if stmt.orelse:
                     cur.var_types = dict(base_vt)
+                    cur.bindings = dict(base_b)
                     self._visit_stmts(stmt.orelse, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
                     branch_vts.append(dict(cur.var_types))
+                    branch_bs.append(dict(cur.bindings))
+                else:
+                    branch_bs.append(dict(base_b))
                 cur.var_types = merge_var_type_maps(base_vt, branch_vts)
+                cur.bindings = self._merge_branch_bindings(base_b, branch_bs)
                 continue
 
             if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
                 catches_imp = any(_handler_catches(h, {"ImportError", "ModuleNotFoundError"}) for h in stmt.handlers)
                 catches_name = any(_handler_catches(h, {"NameError", "AttributeError"}) for h in stmt.handlers)
+                _, opt_fallbacks = extract_optional_import_try(stmt)
                 base_vt = dict(cur.var_types)
+                base_b = dict(cur.bindings)
                 branch_vts = []
+                branch_bs = []
                 cur.var_types = dict(base_vt)
+                cur.bindings = dict(base_b)
                 self._visit_stmts(
                     stmt.body,
                     in_optional_import=in_optional_import or catches_imp,
@@ -2540,16 +2593,30 @@ class _FileReferenceAnalyzer:
                     in_try_name_attr=in_try_name_attr or catches_name,
                 )
                 branch_vts.append(dict(cur.var_types))
+                post_try_b = dict(cur.bindings)
+                branch_bs.append(post_try_b)
                 for h in stmt.handlers:
                     self._handle_expr(h.type, in_try_name_attr, in_type_checking)
                     cur.var_types = dict(base_vt)
-                    self._visit_stmts(h.body, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
+                    cur.bindings = dict(base_b)
+                    self._visit_stmts(
+                        h.body,
+                        in_optional_import=in_optional_import,
+                        in_type_checking=in_type_checking,
+                        in_try_name_attr=in_try_name_attr,
+                        optional_fallback_names=opt_fallbacks or None,
+                    )
                     branch_vts.append(dict(cur.var_types))
+                    if not (opt_fallbacks and _handler_catches(h, {"ImportError", "ModuleNotFoundError"})):
+                        branch_bs.append(dict(cur.bindings))
                 if stmt.orelse:
                     cur.var_types = dict(base_vt)
+                    cur.bindings = dict(post_try_b)
                     self._visit_stmts(stmt.orelse, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
                     branch_vts.append(dict(cur.var_types))
+                    branch_bs.append(dict(cur.bindings))
                 cur.var_types = merge_var_type_maps(base_vt, branch_vts)
+                cur.bindings = post_try_b if opt_fallbacks else self._merge_branch_bindings(base_b, branch_bs)
                 if stmt.finalbody:
                     self._visit_stmts(stmt.finalbody, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
                 continue
@@ -2559,6 +2626,14 @@ class _FileReferenceAnalyzer:
                 base_vt = dict(cur.var_types)
                 branch_vts = []
                 cur.var_types = dict(base_vt)
+                if isinstance(stmt.target, ast.Name):
+                    raw_vt = self._lookup_var_type(stmt.iter.id) if isinstance(stmt.iter, ast.Name) else None
+                    cur.var_types[stmt.target.id] = (
+                        raw_vt[1]
+                        if isinstance(raw_vt, tuple) and len(raw_vt) == 2 and raw_vt[0] == "elem"
+                        and not has_store_target(stmt.body, stmt.target.id)
+                        else AMBIGUOUS_TYPE
+                    )
                 self._visit_stmts(stmt.body, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
                 branch_vts.append(dict(cur.var_types))
                 if stmt.orelse:
@@ -2566,6 +2641,8 @@ class _FileReferenceAnalyzer:
                     self._visit_stmts(stmt.orelse, in_optional_import=in_optional_import, in_type_checking=in_type_checking, in_try_name_attr=in_try_name_attr)
                     branch_vts.append(dict(cur.var_types))
                 cur.var_types = merge_var_type_maps(base_vt, branch_vts)
+                if isinstance(stmt.target, ast.Name):
+                    cur.var_types[stmt.target.id] = AMBIGUOUS_TYPE
                 continue
 
             if isinstance(stmt, ast.While):
@@ -2603,26 +2680,24 @@ class _FileReferenceAnalyzer:
             if isinstance(stmt, ast.Assign):
                 self._handle_expr(stmt.value, in_try_name_attr, in_type_checking)
                 inferred_tok = self._infer_expr_type_token(stmt.value) if len(stmt.targets) == 1 else None
+                bound_mod = self._resolve_rhs_module_binding(stmt.value) if len(stmt.targets) == 1 else None
                 for t in stmt.targets:
                     if isinstance(t, ast.Name):
+                        if (
+                            optional_fallback_names
+                            and t.id in optional_fallback_names
+                            and isinstance(stmt.value, ast.Constant)
+                            and stmt.value.value is None
+                        ):
+                            continue
                         if _is_foreign_loader_expr(stmt.value):
                             cur.foreign_handles.add(t.id)
                             cur.var_types[t.id] = AMBIGUOUS_TYPE
                             cur.bindings.pop(t.id, None)
-                        elif isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name):
-                            callee_id = stmt.value.func.id
-                            lk, _ = self._lookup_name(callee_id)
-                            if lk == "local_fn" and callee_id in self.fn_return_bindings:
-                                cur.bindings[t.id] = self.fn_return_bindings[callee_id]
-                                cur.local_names.add(t.id)
-                                cur.var_types[t.id] = AMBIGUOUS_TYPE
-                            else:
-                                cur.bindings.pop(t.id, None)
-                                prev = cur.var_types.get(t.id)
-                                if inferred_tok and (prev is None or prev == inferred_tok):
-                                    cur.var_types[t.id] = inferred_tok
-                                else:
-                                    cur.var_types[t.id] = AMBIGUOUS_TYPE
+                        elif bound_mod is not None:
+                            cur.bindings[t.id] = bound_mod
+                            cur.local_names.add(t.id)
+                            cur.var_types[t.id] = AMBIGUOUS_TYPE
                         else:
                             cur.bindings.pop(t.id, None)
                             prev = cur.var_types.get(t.id)
@@ -2638,6 +2713,19 @@ class _FileReferenceAnalyzer:
                 if stmt.value is not None:
                     self._handle_expr(stmt.value, in_try_name_attr, in_type_checking)
                 if isinstance(stmt.target, ast.Name):
+                    if (
+                        optional_fallback_names
+                        and stmt.target.id in optional_fallback_names
+                        and isinstance(stmt.value, ast.Constant)
+                        and stmt.value.value is None
+                    ):
+                        continue
+                    bound_mod = self._resolve_rhs_module_binding(stmt.value)
+                    if bound_mod is not None and not _is_foreign_loader_expr(stmt.value):
+                        cur.bindings[stmt.target.id] = bound_mod
+                        cur.local_names.add(stmt.target.id)
+                        cur.var_types[stmt.target.id] = AMBIGUOUS_TYPE
+                        continue
                     cur.bindings.pop(stmt.target.id, None)
                     if _is_foreign_loader_expr(stmt.value):
                         cur.foreign_handles.add(stmt.target.id)
@@ -2651,11 +2739,28 @@ class _FileReferenceAnalyzer:
                             if tc
                             else None
                         )
+                        ec = extract_container_elem_chain(stmt.annotation)
+                        etok = (
+                            self._canonical_type_token(
+                                self._resolve_type_chain_target(self.rel, ec, allow_local_lookup=True)
+                            )
+                            if ec
+                            else None
+                        )
+                        cand_tok = ann_tok or (("elem", etok) if etok else None)
                         prev = cur.var_types.get(stmt.target.id)
-                        if ann_tok and (prev is None or prev == ann_tok):
-                            cur.var_types[stmt.target.id] = ann_tok
+                        if cand_tok and (prev is None or prev == cand_tok):
+                            cur.var_types[stmt.target.id] = cand_tok
                         else:
                             cur.var_types[stmt.target.id] = AMBIGUOUS_TYPE
+                continue
+
+            if isinstance(stmt, ast.AugAssign):
+                self._handle_expr(stmt.value, in_try_name_attr, in_type_checking)
+                if isinstance(stmt.target, ast.Name):
+                    cur.var_types[stmt.target.id] = AMBIGUOUS_TYPE
+                else:
+                    self._handle_expr(stmt.target, in_try_name_attr, in_type_checking)
                 continue
 
             for child in ast.iter_child_nodes(stmt):

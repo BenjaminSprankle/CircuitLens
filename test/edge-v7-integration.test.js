@@ -508,18 +508,19 @@ test(
               var expectedFiles = rec.fullGraphMsg.graph.files.length;
               await waitUntil(function() { return svg.querySelectorAll(".chip-group").length === expectedFiles; }, "workspace file chips");
 
-              // Turn Flow motion ON to inspect real animated pulses + computed wire/marker colors
-              clickEl(document.getElementById("btn-flow"));
+              // Flow is on by default. Inspect real animated pulses + computed wire/marker colors
               await sleep(20);
               var wsComputedSimple = verifyComputedSimpleWires(svg);
               var wsLegendHidden = getComputedStyle(document.querySelector(".legend")).display === "none";
 
-              // Hover + zoom check in Simple mode
+              // Click + zoom check in Simple mode. The highlight stays until the inspector closes.
               var mainWsChip0 = Array.from(svg.querySelectorAll(".chip-group")).find(function(c) { return c.getAttribute("data-node-id") === "main.py"; });
-              mainWsChip0.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+              clickEl(mainWsChip0);
               clickEl(document.getElementById("btn-zoom-in"));
-              var wsComputedHoverZoom = verifyComputedSimpleWires(svg);
-              mainWsChip0.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
+              var wsComputedClickZoom = verifyComputedSimpleWires(svg);
+              wsComputedClickZoom.lit = svg.querySelectorAll(".wire-group.reachable-wire").length;
+              clickEl(document.getElementById("btn-inspector-close"));
+              wsComputedClickZoom.litAfterClose = svg.querySelectorAll(".reachable-wire, .reachable-node, .chip-group.dimmed").length;
               clickEl(document.getElementById("btn-fit"));
 
               var fileSimpleWireColors = Array.from(svg.querySelectorAll(".wire-group"))
@@ -531,7 +532,7 @@ test(
                 coloredWires: fileSimpleWireColors,
                 chipDots: fileSimpleChipDots,
                 computed: wsComputedSimple,
-                hoverZoomComputed: wsComputedHoverZoom,
+                clickZoomComputed: wsComputedClickZoom,
                 legendHidden: wsLegendHidden
               };
 
@@ -632,7 +633,7 @@ test(
               var detailHiddenInitially = getComputedStyle(hierDetailEl).display === "none";
               var libRootCardInit = document.querySelector("#hierarchy-tree [data-path-key='__sec:library']");
               var libraryInitiallyCollapsed = !document.getElementById("btn-hier-library") && !document.getElementById("hierarchy-status") && !!libRootCardInit && libRootCardInit.getAttribute("aria-expanded") === "false";
-              var hierViewportBg = getComputedStyle(document.getElementById("hierarchy-tree-scroll")).backgroundImage;
+              var hierViewportBg = getComputedStyle(document.getElementById("hierarchy-tree-scroll"), "::before").backgroundImage;
 
               function findHierRow(pred) {
                 return Array.from(hierTree.querySelectorAll("[role='treeitem']")).find(pred);
@@ -852,7 +853,7 @@ test(
               var leafCleared = !findHierRow(function(el) { return el.getAttribute("data-def-id") === "fn:shared/leaf.py:finish"; })
                 .classList.contains("hier-has-error");
               report.diagnosticsCleared = {
-                alphaChipRestored: alphaChipCleared.getAttribute("data-source-color") !== "#ef4444",
+                alphaChipRestored: alphaChipCleared.getAttribute("data-source-color") !== "#ea7676",
                 danglingAfterClear: danglingAfterClear,
                 issuesHiddenAfterClear: issuesHiddenAfterClear,
                 stepACleared: stepACleared,
@@ -1042,7 +1043,9 @@ test(
       assert.equal(report.fileScaleSimple.legendHidden, true);
       assert.deepEqual(report.fileScaleSimple.computed.mismatches, []);
       assert.ok(report.fileScaleSimple.computed.pulseActiveCount >= 1);
-      assert.deepEqual(report.fileScaleSimple.hoverZoomComputed.mismatches, []);
+      assert.deepEqual(report.fileScaleSimple.clickZoomComputed.mismatches, []);
+      assert.ok(report.fileScaleSimple.clickZoomComputed.lit >= 1, "A clicked block keeps its wires lit after a zoom");
+      assert.equal(report.fileScaleSimple.clickZoomComputed.litAfterClose, 0);
       assert.equal(report.fileScaleDetailed.coloredWires, 0);
       assert.equal(report.fileScaleDetailed.chipDots, 0);
       assert.equal(report.fileScaleDetailed.legendVisible, true);
@@ -1087,9 +1090,9 @@ test(
       assert.equal(report.hierarchyStyles.detailHiddenAfterClose, true);
       assert.equal(report.hierarchyStyles.focusedAfterArrow, "lib-file:ops/__init__.py");
       assert.notEqual(report.hierarchyStyles.fileBg, "rgba(0, 0, 0, 0)");
-      assert.equal(report.hierarchyStyles.errBorderColor, "rgb(239, 68, 68)");
+      assert.equal(report.hierarchyStyles.errBorderColor, "rgb(234, 118, 118)");
       assert.notEqual(report.hierarchyStyles.errBg, report.hierarchyStyles.fileBg);
-      assert.equal(report.hierarchyStyles.errLabelColor, "rgb(254, 202, 202)");
+      assert.equal(report.hierarchyStyles.errLabelColor, "rgb(242, 176, 174)");
       assert.ok(report.hierarchyStyles.autoNarrowZoom >= 85, `Expected auto-fit >= 85%, got ${report.hierarchyStyles.autoNarrowZoom}`);
       assert.ok(report.hierarchyStyles.explicitFitZoom > 0 && report.hierarchyStyles.explicitFitZoom <= report.hierarchyStyles.autoNarrowZoom);
       assert.equal(report.hierarchyStyles.explicitFitContained, true, "Explicit Fit must contain the entire hierarchy");
@@ -1108,8 +1111,8 @@ test(
       assert.deepEqual(report.diagnosticsActive.jump1, { type: "openSource", filePath: "ops/alpha.py", line: 4, column: 11 });
       assert.deepEqual(report.diagnosticsActive.jump2, { type: "openSource", filePath: "shared/leaf.py", line: 2, column: 5 });
       assert.equal(report.diagnosticsActive.zoomPreserved, true);
-      assert.equal(report.diagnosticsActive.alphaChipColor, "#ef4444");
-      assert.notEqual(report.diagnosticsActive.utilsChipColor, "#ef4444");
+      assert.equal(report.diagnosticsActive.alphaChipColor, "#ea7676");
+      assert.notEqual(report.diagnosticsActive.utilsChipColor, "#ea7676");
       assert.ok(report.diagnosticsActive.danglingCount >= 2);
 
       assert.equal(report.diagnosticsCleared.alphaChipRestored, true);

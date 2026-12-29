@@ -285,11 +285,11 @@ test("v0.8.1 color engine: full 360 OKLCH bisection on actual assigned first 8, 
     for (const id of ids) {
       const hex = res.colorById.get(id);
       assert.match(hex, /^#[0-9a-f]{6}$/);
-      assert.notEqual(hex, "#ef4444");
-      assert.notEqual(hex, "#f59e0b");
+      assert.notEqual(hex, "#ea7676");
+      assert.notEqual(hex, "#e0ae52");
       hexSet.add(hex);
-      assert.ok(okLabDist(hex, "#ef4444") >= 0.20, `Color ${hex} too close to diagnostic red`);
-      assert.ok(okLabDist(hex, "#f59e0b") >= 0.13, `Color ${hex} too close to diagnostic amber`);
+      assert.ok(okLabDist(hex, "#ea7676") >= 0.20, `Color ${hex} too close to diagnostic red`);
+      assert.ok(okLabDist(hex, "#e0ae52") >= 0.13, `Color ${hex} too close to diagnostic amber`);
     }
     assert.equal(hexSet.size, n, `Expected ${n}/${n} unique sRGB colors without collisions`);
 
@@ -318,14 +318,14 @@ test("v0.8.1 color engine: full 360 OKLCH bisection on actual assigned first 8, 
     const hex = res20k.colorById.get(id);
     assert.match(hex, /^#[0-9a-f]{6}$/);
     hex20k.add(hex);
-    assert.ok(okLabDist(hex, "#ef4444") >= 0.19, `20k color ${hex} too close to diagnostic red`);
-    assert.ok(okLabDist(hex, "#f59e0b") >= 0.12, `20k color ${hex} too close to diagnostic amber`);
+    assert.ok(okLabDist(hex, "#ea7676") >= 0.19, `20k color ${hex} too close to diagnostic red`);
+    assert.ok(okLabDist(hex, "#e0ae52") >= 0.12, `20k color ${hex} too close to diagnostic amber`);
   }
   assert.equal(hex20k.size, 20000, "All 20,000 in-memory source IDs must receive unique sRGB colors");
 });
 
 test(
-  "v0.8.1 real headless Edge: 24-file & 250-file Simple colors (line/pulse/arrow/dot/bar, hover/zoom, both scales, Detailed), Walkthrough tab hiding, and Hierarchy Explode/Collapse sequences",
+  "v0.8.1 real headless Edge: 24-file & 250-file Simple colors (line/pulse/arrow/dot/bar, click/zoom, both scales, Detailed), Walkthrough tab hiding, and Hierarchy Explode/Collapse sequences",
   { skip: !fs.existsSync(EDGE_PATH) ? "Microsoft Edge not installed" : false },
   async () => {
     const tmpProject = fs.mkdtempSync(path.join(os.tmpdir(), "cl-v081-proj-"));
@@ -522,18 +522,18 @@ test(
 
           var report = { ok: false, errors: [] };
           try {
-            // 1. Load 24-file project, enable Flow motion, inspect all computed Simple SVG colors
+            // 1. Load 24-file project with Flow on by default, inspect all computed Simple SVG colors
             window.dispatchEvent(new MessageEvent("message", { data: ${escJson(initPayload)} }));
-            clickEl(document.getElementById("btn-flow"));
             var svg = document.getElementById("circuit-svg");
             var wsRes = verifyComputedSimple(svg);
 
-            // Hover & Zoom in Simple mode at file scale
+            // Click & Zoom in Simple mode at file scale
             var firstChip = svg.querySelector(".chip-group[data-node-id='core/engine.py']");
-            firstChip.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+            clickEl(firstChip);
             clickEl(document.getElementById("btn-zoom-in"));
-            var wsHoverZoomRes = verifyComputedSimple(svg);
-            firstChip.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
+            var wsClickZoomRes = verifyComputedSimple(svg);
+            var wsClickZoomLit = svg.querySelectorAll(".wire-group.reachable-wire").length;
+            clickEl(document.getElementById("btn-inspector-close"));
 
             // Filter toggle preserves colors
             var filterCb = document.querySelector("[data-filter='external']");
@@ -558,14 +558,14 @@ test(
             var detailedColoredWires = svg.querySelectorAll(".wire-group[data-source-color]").length;
             clickEl(document.getElementById("btn-wire-mode"));
 
-            // Internal block scale Simple colors + hover + zoom
+            // Internal block scale Simple colors + click + zoom
             window.dispatchEvent(new MessageEvent("message", { data: ${escJson(fileNavPayload)} }));
             var blkRes = verifyComputedSimple(svg);
-            var dispatchChip = svg.querySelector(".chip-group[data-node-id='fn:core/engine.py:route_job']");
-            if (dispatchChip) dispatchChip.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+            clickEl(svg.querySelector(".chip-group[data-node-id='fn:core/engine.py:route_job']"));
             clickEl(document.getElementById("btn-zoom-in"));
-            var blkHoverZoomRes = verifyComputedSimple(svg);
-            if (dispatchChip) dispatchChip.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
+            var blkClickZoomRes = verifyComputedSimple(svg);
+            var blkClickZoomLit = svg.querySelectorAll(".wire-group.reachable-wire").length;
+            clickEl(document.getElementById("btn-inspector-close"));
             window.dispatchEvent(new MessageEvent("message", { data: ${escJson(wsNavPayload)} }));
 
             var tabHier=document.getElementById("tab-hierarchy");
@@ -707,7 +707,8 @@ test(
               pulseCount: wsRes.pulseCount,
               matchedChipCount: wsRes.matchedChipCount,
               mismatches: wsRes.mismatches,
-              hoverZoomMismatches: wsHoverZoomRes.mismatches,
+              clickZoomMismatches: wsClickZoomRes.mismatches,
+              clickZoomLit: wsClickZoomLit,
               filteredMismatches: wsFilteredRes.mismatches,
               reorderMatches: reorderMatches,
               tabSwitchColorsPreserved: tabSwitchColorsPreserved,
@@ -721,7 +722,8 @@ test(
               pulseCount: blkRes.pulseCount,
               matchedChipCount: blkRes.matchedChipCount,
               mismatches: blkRes.mismatches,
-              hoverZoomMismatches: blkHoverZoomRes.mismatches,
+              clickZoomMismatches: blkClickZoomRes.mismatches,
+              clickZoomLit: blkClickZoomLit,
             };
             report.noTourControls=noTourControls;
             report.hier = {
@@ -810,7 +812,7 @@ test(
       );
       assert.equal(report.ok, true, `Edge v0.8.1 errors: ${JSON.stringify(report.errors)}`);
 
-      // 1. Simple colors (workspace 24+ files & internal block scale, hover, zoom, filter, reorder, Detailed)
+      // 1. Simple colors (workspace 24+ files & internal block scale, click, zoom, filter, reorder, Detailed)
       assert.ok(report.ws.chipCount >= 24);
       assert.equal(report.ws.uniqueChipColors, report.ws.chipCount, "All 24+ workspace chips must compute unique RGB colors");
       assert.equal(report.ws.first8ComputedRgb.length, 8);
@@ -831,7 +833,8 @@ test(
       assert.ok(report.ws.pulseCount >= 20);
       assert.equal(report.ws.matchedChipCount, report.ws.wireCount);
       assert.deepEqual(report.ws.mismatches, []);
-      assert.deepEqual(report.ws.hoverZoomMismatches, []);
+      assert.deepEqual(report.ws.clickZoomMismatches, []);
+      assert.ok(report.ws.clickZoomLit >= 1, "A clicked file keeps its wires lit after a zoom");
       assert.deepEqual(report.ws.filteredMismatches, []);
       assert.equal(report.ws.reorderMatches, true);
       assert.equal(report.ws.tabSwitchColorsPreserved, true);
@@ -843,7 +846,8 @@ test(
       assert.ok(report.blk.wireCount >= 4);
       assert.equal(report.blk.matchedChipCount, report.blk.wireCount);
       assert.deepEqual(report.blk.mismatches, []);
-      assert.deepEqual(report.blk.hoverZoomMismatches, []);
+      assert.deepEqual(report.blk.clickZoomMismatches, []);
+      assert.ok(report.blk.clickZoomLit >= 1, "A clicked block keeps its wires lit after a zoom");
 
       // 2. Walkthrough tab visibility
 

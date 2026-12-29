@@ -116,7 +116,7 @@ test("rendered code wires have distinct routes, semantic colors, filters and tar
   assert.ok(report.crossSeparation > 5, `cross-file routes overlap: ${report.crossSeparation}`);
   assert.deepEqual(report.crossSimple, report.crossSources);
   assert.deepEqual(report.crossSimpleMarkers, report.crossSources);
-  assert.deepEqual(report.crossDetailed, Array(2).fill("rgb(255, 77, 240)"));
+  assert.deepEqual(report.crossDetailed, Array(2).fill("rgb(207, 142, 174)"));
   assert.deepEqual(report.crossDetailedMarkers, report.crossDetailed);
   assert.equal(report.filtered, 0);
   assert.equal(report.crossOpen.filePath, "lib.py"); assert.ok([1,2].includes(report.crossOpen.line));
@@ -124,9 +124,9 @@ test("rendered code wires have distinct routes, semantic colors, filters and tar
   assert.ok(report.localSeparation > 5, `local routes overlap: ${report.localSeparation}`);
   assert.deepEqual(report.localSimple, report.localSources);
   assert.deepEqual(report.localSimpleMarkers, report.localSources);
-  assert.deepEqual(report.localDetailed, Array(2).fill("rgb(255, 77, 240)"));
+  assert.deepEqual(report.localDetailed, Array(2).fill("rgb(207, 142, 174)"));
   assert.ok(report.directSimple.length);
-  assert.ok(report.directDetailed.includes("rgb(74, 222, 128)"));
+  assert.ok(report.directDetailed.includes("rgb(159, 186, 114)"));
   assert.equal(report.localOpen.filePath, "app.py"); assert.ok([2,3].includes(report.localOpen.line));
   assert.equal(report.hierarchySymbol,true);
   assert.equal(report.hierarchyNative,true);

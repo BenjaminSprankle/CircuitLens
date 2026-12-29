@@ -2,6 +2,9 @@ const { matchProviderSymbol, selectPreparedSymbol, sameProviderSite, providerSit
 const fs = require("fs");
 const path = require("path");
 const { toPosixRel, uriToFsPath } = require("./languageRouter");
+const { groupProviderCallRanges } = require("./providerCallRanges");
+const { execWithWait, makePos, makeUri, safeExec } = require("./providerRuntime");
+const { trackFileQueue } = require("./scanProgress");
 const { stripCppLex, isAnonymousNsSegment, stripAnonNsSegments } = require("./crossLangBindings");
 
 const HEADER_EXTS = new Set([".hpp", ".hh", ".hxx", ".h"]);
@@ -320,37 +323,6 @@ function extractSymbolsFromProvider(rawSyms, fileId, lines, vscode) {
   return records;
 }
 
-const makePos = (vscode, l, c) => (vscode?.Position ? new vscode.Position(l, c) : { line: l, character: c });
-const makeUri = (vscode, fsPath) => (vscode?.Uri?.file ? vscode.Uri.file(fsPath) : { scheme: "file", fsPath, path: fsPath.replace(/\\/g, "/") });
-
-async function safeExec(vscode, command, ...args) {
-  const optArg = args.length > 0 && args[args.length - 1] && args[args.length - 1].__providerRuntime
-    ? args.pop()
-    : null;
-  const runtime = optArg ? optArg.__providerRuntime : null;
-  const skipCache = Boolean(optArg && optArg.skipCache);
-  if (runtime) {
-    if (command === "vscode.executeDocumentSymbolProvider" && args[0]) {
-      return runtime.getDocumentSymbols(uriToFsPath(args[0]), { uri: args[0], skipCache });
-    }
-    if (command === "vscode.executeDefinitionProvider" && args[0] && args[1]) {
-      return runtime.getDefinitionLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
-    }
-    if (command === "vscode.prepareCallHierarchy" && args[0] && args[1]) {
-      return runtime.prepareCallHierarchy(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0] });
-    }
-    if (command === "vscode.provideOutgoingCalls" && args[0]) {
-      return runtime.provideOutgoingCalls(args[0]);
-    }
-  }
-  if (!vscode?.commands?.executeCommand) return { ok: false, result: null };
-  try {
-    return { ok: true, result: await vscode.commands.executeCommand(command, ...args) };
-  } catch (err) {
-    return { ok: false, result: null, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
 function normalizeParamSig(sig) {
   return String(sig || "").replace(/\s+/g, " ").replace(/\s*([(),*&<>])\s*/g, "$1").trim();
 }
@@ -460,15 +432,12 @@ async function linkDeclarations(vscode, root, fileInfos, defsByFile, allDefsById
     if (shouldCancel()) throw new Error("Scan cancelled");
     if (!def.isDeclaration || def.kind === "class") continue;
     if (queries++ >= defBudget) break;
-    let res = await safeExec(vscode, "vscode.executeDefinitionProvider", fileInfos.get(def.file).uri, makePos(vscode, def.selectionLine - 1, def.selectionColumn - 1), { __providerRuntime: runtime });
-    if (!checkedDeclWait && res.ok && (!res.result || (Array.isArray(res.result) && res.result.length === 0)) && providerWaitMs > 0) {
-      const deadline = Date.now() + Math.min(providerWaitMs, 2000);
-      while (Date.now() < deadline && !shouldCancel()) {
-        await new Promise((r) => setTimeout(r, 250));
-        res = await safeExec(vscode, "vscode.executeDefinitionProvider", fileInfos.get(def.file).uri, makePos(vscode, def.selectionLine - 1, def.selectionColumn - 1), { __providerRuntime: runtime, skipCache: true });
-        if (res.ok && ((Array.isArray(res.result) && res.result.length > 0) || (!Array.isArray(res.result) && res.result))) break;
-      }
-    }
+    let res = await execWithWait(
+      !checkedDeclWait ? Math.min(providerWaitMs, 2000) : 0,
+      shouldCancel,
+      (skip) => safeExec(vscode, "vscode.executeDefinitionProvider", fileInfos.get(def.file).uri, makePos(vscode, def.selectionLine - 1, def.selectionColumn - 1), { __providerRuntime: runtime, skipCache: skip }),
+      (r) => Boolean(r.result && (!Array.isArray(r.result) || r.result.length > 0))
+    );
     checkedDeclWait = true;
     if (!res.ok || !res.result) continue;
     const locs = Array.isArray(res.result) ? res.result : [res.result];
@@ -671,22 +640,26 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
     return d.isDeclaration && /\bvirtual\b/.test(line) && /=\s*0\s*;/.test(line);
   }).map(d => d.shortName));
   let virtualQueries = 0;
+  // Files that need the definition fallback below finish there instead.
+  const fileQueue = trackFileQueue(
+    options.onFilesDone && ((files) => options.onFilesDone(files.filter((rel) => !fallbackDefsByFile.has(rel)))),
+    defsByFile.keys(),
+    queue.slice(0, callHierarchyBudget).map((d) => d.file)
+  );
   for (const def of queue.slice(0, callHierarchyBudget)) {
     if (shouldCancel()) throw new Error("Scan cancelled");
+    fileQueue.start(def.file);
     attempted += 1;
     const fStat = fileStats.get(def.file);
     if (fStat) fStat.attempted += 1;
     const info = fileInfos.get(def.file);
     const pos = makePos(vscode, def.selectionLine - 1, def.selectionColumn - 1);
-    let prep = await safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, pos, { __providerRuntime: runtime });
-    if (attempted === 1 && (!prep.ok || !Array.isArray(prep.result) || prep.result.length === 0) && providerWaitMs > 0) {
-      const deadline = Date.now() + Math.min(providerWaitMs, 2500);
-      while (Date.now() < deadline && !shouldCancel()) {
-        await new Promise((r) => setTimeout(r, 250));
-        prep = await safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, pos, { __providerRuntime: runtime });
-        if (prep.ok && Array.isArray(prep.result) && prep.result.length > 0) break;
-      }
-    }
+    let prep = await execWithWait(
+      attempted === 1 ? Math.min(providerWaitMs, 2500) : 0,
+      shouldCancel,
+      () => safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, pos, { __providerRuntime: runtime }),
+      (r) => Array.isArray(r.result) && r.result.length > 0
+    );
     if (!prep.ok || !Array.isArray(prep.result) || prep.result.length === 0) {
       if (fStat) fStat.prepFailed += 1;
       const bodyScan = scanCppBodyCallCandidates(info, def);
@@ -737,19 +710,7 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
     const steps = [];
     // Multiple provider targets for the exact same source range are alternatives.
     // Calls on the same line with different ranges remain separate calls.
-    const rangeGroups = new Map();
-    const rangeKey = r => r?.start && r?.end
-      ? `${r.start.line}:${r.start.character}:${r.end.line}:${r.end.character}` : null;
-    for (const oc of outRes.result) {
-      if (!oc?.to) continue;
-      for (const r of oc.fromRanges || []) {
-        const key = rangeKey(r);
-        if (!key) continue;
-        if (!rangeGroups.has(key)) rangeGroups.set(key, new Map());
-        const to = oc.to;
-        rangeGroups.get(key).set(JSON.stringify([uriToFsPath(to.uri), to.selectionRange?.start, to.name]), to);
-      }
-    }
+    const { groups: rangeGroups, keyFor: rangeKey } = groupProviderCallRanges(outRes.result, uriToFsPath);
     const handledRanges = new Set();
     for (const oc of outRes.result) {
       if (!oc?.to) continue;
@@ -860,6 +821,7 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
     }
     stepsByDefId.set(def.id, steps);
   }
+  fileQueue.finish();
 
   // Bounded DefinitionProvider fallback ONLY for function bodies with visible calls whose Call Hierarchy was missing or empty.
   // Prioritize candidates whose shortName exists in workspace definitions (`O(V)` index lookup) so early external APIs never starve workspace targets.
@@ -1008,6 +970,7 @@ async function queryCallHierarchy(vscode, root, fileInfos, defsByFile, allDefsBy
       }
       if (steps.length > 0) stepsByDefId.set(def.id, steps);
     }
+    options.onFilesDone?.([rel]);
   }
 
   return {
@@ -1067,15 +1030,12 @@ async function analyzeCppWorkspace(workspaceRoot, cppFiles, options = {}) {
   for (const rel of orderedCppFiles) {
     if (shouldCancel()) throw new Error("Scan cancelled");
     const info = fileInfos.get(rel);
-    let res = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime });
-    if (!providerChecked && res.ok && (!Array.isArray(res.result) || res.result.length === 0) && providerWaitMs > 0 && info.lineCount > 0) {
-      const deadline = Date.now() + providerWaitMs;
-      while (Date.now() < deadline && !shouldCancel()) {
-        await new Promise((r) => setTimeout(r, 250));
-        res = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime, skipCache: true });
-        if (res.ok && Array.isArray(res.result) && res.result.length > 0) break;
-      }
-    }
+    let res = await execWithWait(
+      !providerChecked && info.lineCount > 0 ? providerWaitMs : 0,
+      shouldCancel,
+      (skip) => safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime, skipCache: skip }),
+      (r) => Array.isArray(r.result) && r.result.length > 0
+    );
     providerChecked = true;
     const extracted = res.ok && Array.isArray(res.result) && res.result.length > 0
       ? extractSymbolsFromProvider(res.result, rel, info.lines, vscode)

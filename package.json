@@ -1,8 +1,15 @@
 {
   "name": "circuitlens",
-  "displayName": "CircuitLens",
+  "displayName": "CircuitLens (Beta)",
   "description": "Map files, trace calls, and explore relationships across Python, C++, JavaScript, TypeScript, Java, HTML, and CSS in VS Code.",
-  "version": "1.8.0",
+  "version": "2.0.0",
+  "preview": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BenjaminSprankle/CircuitLens.git"
+  },
+  "bugs": { "url": "https://github.com/BenjaminSprankle/CircuitLens/issues" },
+  "homepage": "https://github.com/BenjaminSprankle/CircuitLens#readme",
   "publisher": "circuitlens-local",
   "license": "MIT",
   "engines": {

@@ -34,15 +34,31 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
   <link rel="stylesheet" href="${styleUri}" />
 </head>
 <body>
-  <div id="app" class="app-shell">
+  <div id="scan-status" class="scan-status">
+    <div class="scan-card">
+      <div class="scan-title">Scanning workspace...</div>
+      <div class="scan-bar-row">
+        <div id="scan-bar" class="scan-bar indeterminate" role="progressbar" aria-labelledby="scan-phase" aria-valuemin="0" aria-valuemax="100">
+          <div id="scan-fill" class="scan-fill"></div>
+          <div class="scan-highlight"></div>
+        </div>
+        <span id="scan-percent" class="scan-percent" aria-hidden="true"></span>
+      </div>
+      <div class="scan-detail">
+        <span id="scan-phase" role="status">Starting scan</span>
+        <span id="scan-count"></span>
+      </div>
+    </div>
+  </div>
+  <div id="app" class="app-shell" inert aria-busy="true">
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand">
           <svg class="brand-mark" width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
             <rect x="1.5" y="1.5" width="15" height="15" rx="4" stroke="currentColor" stroke-opacity="0.35" stroke-width="1.2"/>
-            <path d="M5 6H9.5V12H13" stroke="#5eead4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-            <circle cx="5" cy="6" r="1.7" fill="#5eead4"/>
-            <circle cx="13" cy="12" r="1.7" fill="#a78bfa"/>
+            <path d="M5 6H9.5V12H13" stroke="#9fba72" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="5" cy="6" r="1.7" fill="#9fba72"/>
+            <circle cx="13" cy="12" r="1.7" fill="#72a7bd"/>
           </svg>
           <span class="brand-name">CircuitLens</span>
         </div>
@@ -71,12 +87,6 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
       </div>
 
       <div class="topbar-right">
-        <div id="level-switch" class="level-switch" role="radiogroup" aria-label="Experience level">
-          <button type="button" class="level-btn active" role="radio" aria-checked="true" data-level="beginner" tabindex="0" title="Plain everyday language with hidden code details">Beginner</button>
-          <button type="button" class="level-btn" role="radio" aria-checked="false" data-level="developer" tabindex="-1" title="Inputs, outputs, collaborators, and edit jumps">Developer</button>
-          <button type="button" class="level-btn" role="radio" aria-checked="false" data-level="expert" tabindex="-1" title="Scoped IDs, bindings, certainty, and static limits">Expert</button>
-        </div>
-
         <div class="search-box">
           <input
             id="search-input"
@@ -89,6 +99,19 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
           <div id="search-results" class="search-results hidden" role="listbox"></div>
         </div>
 
+        <div class="view-menu-wrap">
+          <button id="btn-level" class="btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="level-popover" title="Choose how much code detail explanations show">
+            Detail: <span id="level-current">Beginner</span> <span aria-hidden="true">&#9662;</span>
+          </button>
+          <div id="level-popover" class="view-popover hidden" role="dialog" aria-label="Explanation detail">
+            <div class="popover-heading">Explanation detail</div>
+            <div id="level-switch" class="level-switch" role="radiogroup" aria-label="Experience level">
+              <button type="button" class="level-btn active" role="radio" aria-checked="true" data-level="beginner" tabindex="0" title="Plain everyday language with hidden code details">Beginner</button>
+              <button type="button" class="level-btn" role="radio" aria-checked="false" data-level="developer" tabindex="-1" title="Inputs, outputs, collaborators, and edit jumps">Developer</button>
+              <button type="button" class="level-btn" role="radio" aria-checked="false" data-level="expert" tabindex="-1" title="Scoped IDs, bindings, certainty, and static limits">Expert</button>
+            </div>
+          </div>
+        </div>
 
         <div class="view-menu-wrap">
           <button
@@ -98,13 +121,13 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
             aria-haspopup="true"
             aria-expanded="false"
             aria-controls="view-popover"
-            title="Filters, wires, flow, and minimap"
+            title="Choose which links the map shows"
           >
-            View &#9662;
+            Link filters <span aria-hidden="true">&#9662;</span>
           </button>
-          <div id="view-popover" class="view-popover hidden" role="dialog" aria-label="View settings">
+          <div id="view-popover" class="view-popover hidden" role="dialog" aria-label="Link filters">
             <div class="popover-section">
-              <div class="popover-heading">Link Confidence</div>
+              <div class="popover-heading">Show links</div>
               <div class="filter-bar" role="group" aria-label="Link confidence filters">
                 <label class="filter-chip resolved"><input type="checkbox" data-filter="resolved" checked /><span>Known</span></label>
                 <label class="filter-chip external"><input type="checkbox" data-filter="external" checked /><span>Built-in</span></label>
@@ -114,23 +137,22 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
                 <label class="filter-chip broken"><input type="checkbox" data-filter="broken" checked /><span>Problems</span></label>
               </div>
             </div>
-            <div class="popover-divider"></div>
-            <div class="popover-section">
-              <div class="popover-heading">Canvas</div>
-              <button id="btn-wire-mode" class="popover-toggle" type="button" title="Switch between Simple (source-colored) and Detailed (relationship-colored) wires">
-                <span>Wires</span>
-                <span class="toggle-pill" data-role="value">Simple</span>
-              </button>
-              <button id="btn-flow" class="popover-toggle" type="button" title="Toggle signal motion along resolved wires">
-                <span>Flow Motion</span>
-                <span class="toggle-pill" data-role="value">Off</span>
-              </button>
-              <button id="btn-minimap" class="popover-toggle" type="button" title="Toggle corner minimap">
-                <span>Minimap</span>
-                <span class="toggle-pill" data-role="value">Off</span>
-              </button>
-            </div>
           </div>
+        </div>
+
+        <div class="toggle-group" role="group" aria-label="Map display">
+          <button id="btn-wire-mode" class="popover-toggle active" type="button" title="Switch between Detailed (relationship-colored) and Simple (source-colored) wires">
+            <span>Wires</span>
+            <span class="toggle-pill" data-role="value">Detailed</span>
+          </button>
+          <button id="btn-flow" class="popover-toggle active" type="button" aria-pressed="true" title="Toggle signal motion along resolved wires">
+            <span>Flow</span>
+            <span class="toggle-pill" data-role="value">On</span>
+          </button>
+          <button id="btn-minimap" class="popover-toggle" type="button" aria-pressed="false" title="Toggle corner minimap">
+            <span>Minimap</span>
+            <span class="toggle-pill" data-role="value">Off</span>
+          </button>
         </div>
 
         <button id="btn-refresh" class="btn btn-primary" type="button" title="Re-scan workspace">
@@ -171,7 +193,8 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
 
     <main class="stage-layout">
       <div id="panel-circuit-map" class="tab-panel active" role="tabpanel" aria-labelledby="tab-circuit-map">
-      <section class="board-viewport flow-disabled" id="board-viewport" aria-label="Circuit canvas">
+      <div class="map-column">
+      <section class="board-viewport wire-mode-detailed" id="board-viewport" aria-label="Circuit canvas">
         <div id="zoom-layer" class="zoom-layer">
           <svg id="circuit-svg" class="circuit-svg" xmlns="http://www.w3.org/2000/svg"></svg>
         </div>
@@ -181,6 +204,7 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
         <div id="zoom-controls" class="zoom-controls" aria-label="Zoom and fit controls">
           <button id="btn-zoom-out" class="zoom-btn" type="button" title="Zoom out">&minus;</button>
           <span id="zoom-readout" class="zoom-readout">100%</span>
+          <span id="zoom-state" class="zoom-state hidden">Overview</span>
           <button id="btn-zoom-in" class="zoom-btn" type="button" title="Zoom in">+</button>
           <span class="zoom-divider" aria-hidden="true"></span>
           <button id="btn-fit" class="zoom-btn zoom-fit-btn" type="button" title="Center and fit diagram">Fit</button>
@@ -196,29 +220,36 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
           <div class="minimap-header">MINIMAP</div>
           <svg id="minimap-svg" class="minimap-svg" xmlns="http://www.w3.org/2000/svg"></svg>
         </div>
+      </section>
 
         <div class="board-hud-bottom">
           <div class="legend" aria-label="Wire legend">
-            <span class="legend-item"><i class="wire-swatch import"></i>Import</span>
             <span class="legend-item"><i class="wire-swatch call"></i>Direct call</span>
-            <span class="legend-item"><i class="wire-swatch data"></i>Data transfer</span>
-            <span class="legend-item legend-web"><i class="wire-swatch stylesheet"></i>Stylesheet</span>
-            <span class="legend-item legend-web"><i class="wire-swatch navigation"></i>Nav</span>
-            <span class="legend-item legend-web"><i class="wire-swatch style-match"></i>Style Match</span>
+            <span class="legend-item"><i class="wire-swatch import"></i>Import</span>
+            <span class="legend-item"><i class="wire-swatch type-import"></i>Type import</span>
+            <span class="legend-item"><i class="wire-swatch export"></i>Export</span>
+            <span class="legend-item"><i class="wire-swatch resource"></i>Resource</span>
             <span class="legend-item legend-web"><i class="wire-swatch script-ref"></i>Script</span>
-            <span class="legend-item legend-web"><i class="wire-swatch resource"></i>Resource</span>
+            <span class="legend-item"><i class="wire-swatch data"></i>Data transfer</span>
+            <span class="legend-item"><i class="wire-swatch inherits"></i>Inherits</span>
+            <span class="legend-item legend-web"><i class="wire-swatch stylesheet"></i>Stylesheet</span>
+            <span class="legend-item legend-web"><i class="wire-swatch css-import"></i>CSS import</span>
+            <span class="legend-item legend-web"><i class="wire-swatch style-match"></i>Style Match</span>
+            <span class="legend-item legend-web"><i class="wire-swatch navigation"></i>Nav</span>
             <span class="legend-item legend-integration"><i class="wire-swatch http-endpoint"></i>HTTP</span>
             <span class="legend-item legend-integration"><i class="wire-swatch sse-stream"></i>SSE</span>
             <span class="legend-item legend-integration"><i class="wire-swatch subprocess"></i>Subprocess</span>
             <span class="legend-item legend-integration"><i class="wire-swatch native-lib"></i>Native Lib</span>
+            <span class="legend-item"><i class="wire-swatch external"></i>Built-in</span>
+            <span class="legend-item"><i class="wire-swatch dynamic-candidate"></i>Possible call</span>
             <span class="legend-item"><i class="wire-swatch unresolved"></i>Unresolved</span>
-            <span class="legend-item"><i class="wire-swatch dynamic-candidate"></i>Dynamic candidate</span>
             <span class="legend-item legend-unknown-call"><i class="wire-swatch unknown-call">?</i>Unknown Call</span>
-            <span class="legend-item"><i class="wire-swatch broken"></i>Error</span>
-            <span class="legend-item"><i class="wire-swatch warning"></i>Warning</span>
+            <span class="legend-item"><i class="wire-mark error" aria-hidden="true">&#10005;</i>Error</span>
+            <span class="legend-item"><i class="wire-mark warning" aria-hidden="true">&#9650;</i>Warning</span>
           </div>
           <div id="status-summary" class="status-summary">Scanning workspace...</div>
         </div>
+      </div>
 
         <aside class="inspector closed" id="inspector" aria-label="Node and wire details">
           <div class="inspector-header">
@@ -235,14 +266,13 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
             <strong>Static Analysis Notice:</strong> CircuitLens reads static syntax and installed VS Code language providers without running your code. Unknown or runtime-only links are labeled separately instead of guessed.
           </footer>
         </aside>
-      </section>
       </div>
 
       <section id="panel-hierarchy" class="tab-panel hierarchy-panel hidden" role="tabpanel" aria-labelledby="tab-hierarchy" aria-label="Choose Your Path Hierarchy" hidden>
         <div class="hierarchy-toolbar">
           <div class="hierarchy-toolbar-left">
             <button id="btn-hier-back" class="btn btn-back hidden" type="button" title="Back to previous hierarchy focus">&larr; Back</button>
-            <span class="hierarchy-title">CHOOSE YOUR PATH</span>
+            <span class="hierarchy-title">Choose Your Path</span>
             <span id="hierarchy-breadcrumbs" class="hierarchy-breadcrumbs"></span>
           </div>
           <div class="hierarchy-toolbar-right">
@@ -259,6 +289,7 @@ function buildWebviewHtml({ cspSource, styleUri, layoutUri, traceUri, presentati
             <div id="hierarchy-zoom-controls" class="zoom-controls" aria-label="Hierarchy zoom and fit controls">
               <button id="btn-hier-zoom-out" class="zoom-btn" type="button" title="Zoom out">&minus;</button>
               <span id="hier-zoom-readout" class="zoom-readout">100%</span>
+              <span id="hier-zoom-state" class="zoom-state hidden">Overview</span>
               <button id="btn-hier-zoom-in" class="zoom-btn" type="button" title="Zoom in">+</button>
               <span class="zoom-divider" aria-hidden="true"></span>
               <button id="btn-hier-fit" class="zoom-btn zoom-fit-btn" type="button" title="Center and fit hierarchy diagram">Fit</button>

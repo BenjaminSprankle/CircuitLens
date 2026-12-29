@@ -1,6 +1,9 @@
 const fs = require("fs");
 const path = require("path");
 const { resolveWebReference } = require("./webAnalyzer");
+const { buildJsModuleResolver } = require("./jsParser");
+const { createCandidateEdges, exactRootRelativePath, isFileInsideDir, resolveWebPathWithRoots } = require("./webRootResolver");
+const { parseComplexSelector, matchParsedSelectorToHtml } = require("./cssAnalyzer");
 
 const MAX_BINDING_READ_BYTES = 2 * 1024 * 1024;
 
@@ -317,7 +320,74 @@ function parseExplicitCppFnPtrArg(argCodeOnly) {
   return null;
 }
 
-function extractPybindDefCalls(body, bodyCodeOnly, modVar) {
+function analyzeInlinePybindLambda(argCode, argCodeOnly, modName, rel, pySym, defLine, enclosingNs, defsByQualBase, defsByFile) {
+  const trimmed = String(argCodeOnly || "").trim();
+  if (!trimmed.startsWith("[")) return null;
+  const openBrace = trimmed.indexOf("{");
+  if (openBrace === -1) return null;
+  const span = extractBraceSpan(trimmed, openBrace);
+  if (!span) return null;
+  const bodyCodeOnly = trimmed.slice(span.start, span.end);
+
+  const hasRuntimeDispatch =
+    /\b[A-Za-z_][A-Za-z0-9_]*\s*->\s*[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(bodyCodeOnly) ||
+    /\b[A-Za-z_][A-Za-z0-9_:]*Factory\s*::\s*create\b/.test(bodyCodeOnly) ||
+    /\bif\s*\(/.test(bodyCodeOnly) ||
+    /\bswitch\s*\(/.test(bodyCodeOnly);
+
+  const innerStaticTargets = [];
+  const seenIds = new Set();
+  const qualCallRe = /\b([A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)+)\s*\(/g;
+  let qm;
+  while ((qm = qualCallRe.exec(bodyCodeOnly)) !== null) {
+    const expr = qm[1].replace(/\s+/g, "");
+    const tdef = resolveUniqueCppTargetDef(expr, rel, enclosingNs, defsByQualBase, defsByFile);
+    if (tdef && !seenIds.has(tdef.id)) {
+      seenIds.add(tdef.id);
+      innerStaticTargets.push({
+        id: tdef.id,
+        qualname: tdef.qualname,
+        file: tdef.file,
+        line: tdef.line,
+      });
+    }
+  }
+
+  return {
+    id: `pybind_lambda:${rel}:L${defLine}:${pySym}`,
+    name: pySym,
+    qualname: `${pySym} [inline pybind11 lambda]`,
+    file: rel,
+    line: defLine,
+    bindingKind: "pybind11_lambda",
+    modName,
+    hasRuntimeDispatch,
+    innerStaticTargets,
+  };
+}
+
+function extractPybindClassDefs(body, bodyCodeOnly, modVar) {
+  const classes = [];
+  const clsRe = new RegExp(
+    `\\b(?:py|pybind11)\\s*::\\s*class_\\s*<\\s*([A-Za-z_][A-Za-z0-9_:]*(?:\\s*::\\s*[A-Za-z_][A-Za-z0-9_]*)*)\\s*>\\s*\\(\\s*${modVar}\\s*,`,
+    "g"
+  );
+  let cm;
+  while ((cm = clsRe.exec(bodyCodeOnly)) !== null) {
+    const tail = body.slice(cm.index + cm[0].length, cm.index + cm[0].length + 64);
+    const nameMatch = tail.match(/^\s*"([A-Za-z_][A-Za-z0-9_]*)"/);
+    if (nameMatch) {
+      classes.push({
+        cppClassExpr: cm[1].replace(/\s+/g, ""),
+        pyClassSym: nameMatch[1],
+        bodyOffset: cm.index,
+      });
+    }
+  }
+  return classes;
+}
+
+function extractPybindDefCalls(body, bodyCodeOnly, modVar, bodyBaseLine = 1) {
   const calls = [];
   const startRe = new RegExp(`\\b${modVar}\\s*\\.\\s*def\\s*\\(`, "g");
   const seenOpenParens = new Set();
@@ -332,7 +402,21 @@ function extractPybindDefCalls(body, bodyCodeOnly, modVar) {
       const symMatch = args[0].raw.trim().match(/^"([A-Za-z_][A-Za-z0-9_]*)"$/);
       if (symMatch && !args[0].codeOnly.trim()) {
         const cppExpr = parseExplicitCppFnPtrArg(args[1].codeOnly);
-        calls.push({ pySym: symMatch[1], cppExpr });
+        const callLine = bodyBaseLine + lineNumberAt(bodyCodeOnly, openParenIdx) - 1;
+        if (cppExpr) {
+          calls.push({ pySym: symMatch[1], cppExpr, bindingKind: "direct_fn_ptr", line: callLine });
+        } else if (args[1].codeOnly.trim().startsWith("[")) {
+          calls.push({
+            pySym: symMatch[1],
+            cppExpr: null,
+            bindingKind: "pybind11_lambda",
+            line: callLine,
+            lambdaRaw: args[1].raw,
+            lambdaCodeOnly: args[1].codeOnly,
+          });
+        } else {
+          calls.push({ pySym: symMatch[1], cppExpr: null, bindingKind: "direct_fn_ptr", line: callLine });
+        }
       }
     }
     return argSpan.end;
@@ -358,9 +442,10 @@ function extractPybindDefCalls(body, bodyCodeOnly, modVar) {
  */
 function extractCppPythonBindings(workspaceRoot, cppFiles, cppDefs) {
   const defsByQualBase = new Map();
+  const classDefsByQualBase = new Map();
   const defsByFile = new Map();
   for (const d of cppDefs || []) {
-    if (!d || d.kind === "class") continue;
+    if (!d) continue;
     const rawQb = d.qualBase || (d.qualname ? d.qualname.split("(")[0] : d.name);
     const { clean: qb, hasAnonymous } = stripAnonNsSegments(rawQb);
     const normDef = hasAnonymous && !d.inAnonymousNamespace
@@ -368,6 +453,13 @@ function extractCppPythonBindings(workspaceRoot, cppFiles, cppDefs) {
       : qb !== rawQb
       ? { ...d, qualBase: qb }
       : d;
+    if (d.kind === "class") {
+      if (qb) {
+        if (!classDefsByQualBase.has(qb)) classDefsByQualBase.set(qb, []);
+        classDefsByQualBase.get(qb).push(normDef);
+      }
+      continue;
+    }
     if (qb) {
       if (!defsByQualBase.has(qb)) defsByQualBase.set(qb, []);
       defsByQualBase.get(qb).push(normDef);
@@ -403,6 +495,7 @@ function extractCppPythonBindings(workspaceRoot, cppFiles, cppDefs) {
       const line = lineNumberAt(codeOnly, pm.index);
       const enclosingNs = getEnclosingNamespacesAtOffset(codeOnly, pm.index);
       const braceIdx = pm.index + pm[0].length - 1;
+      const bodyBaseLine = lineNumberAt(codeOnly, braceIdx + 1);
       const span = extractBraceSpan(codeOnly, braceIdx);
       const body = span ? code.slice(span.start, span.end) : "";
       const bodyCodeOnly = span ? codeOnly.slice(span.start, span.end) : "";
@@ -415,11 +508,39 @@ function extractCppPythonBindings(workspaceRoot, cppFiles, cppDefs) {
       if (ambiguousModules.has(modName)) continue;
 
       const symbolTargets = new Map();
-      for (const { pySym, cppExpr } of extractPybindDefCalls(body, bodyCodeOnly, modVar)) {
-        const targetDef = cppExpr
-          ? resolveUniqueCppTargetDef(cppExpr, rel, enclosingNs, defsByQualBase, defsByFile)
-          : null;
-        recordSymbolTarget(symbolTargets, pySym, targetDef);
+      const lambdaTargets = new Map();
+      for (const defCall of extractPybindDefCalls(body, bodyCodeOnly, modVar, bodyBaseLine)) {
+        if (defCall.bindingKind === "pybind11_lambda") {
+          const lamDef = analyzeInlinePybindLambda(
+            defCall.lambdaRaw,
+            defCall.lambdaCodeOnly,
+            modName,
+            rel,
+            defCall.pySym,
+            defCall.line,
+            enclosingNs,
+            defsByQualBase,
+            defsByFile
+          );
+          if (lamDef) {
+            recordSymbolTarget(lambdaTargets, defCall.pySym, lamDef);
+          }
+        } else {
+          const rawTargetDef = defCall.cppExpr
+            ? resolveUniqueCppTargetDef(defCall.cppExpr, rel, enclosingNs, defsByQualBase, defsByFile)
+            : null;
+          const targetDef = rawTargetDef ? { ...rawTargetDef, bindingKind: "direct_fn_ptr" } : null;
+          recordSymbolTarget(symbolTargets, defCall.pySym, targetDef);
+        }
+      }
+      for (const clsDefCall of extractPybindClassDefs(body, bodyCodeOnly, modVar)) {
+        const clsMatches = (classDefsByQualBase.get(clsDefCall.cppClassExpr) || []).filter(
+          (c) => !c.inAnonymousNamespace
+        );
+        const clsTarget = clsMatches.length === 1 ? { ...clsMatches[0], bindingKind: "pybind11_class" } : null;
+        if (clsTarget) {
+          recordSymbolTarget(symbolTargets, clsDefCall.pyClassSym, clsTarget);
+        }
       }
 
       bindingsByModule.set(modName, {
@@ -428,6 +549,7 @@ function extractCppPythonBindings(workspaceRoot, cppFiles, cppDefs) {
         line,
         kind: "pybind11",
         symbols: symbolTargets,
+        lambdas: lambdaTargets,
       });
     }
 
@@ -540,7 +662,14 @@ function reconcileCallableStepsAndLimits(pyFile, resolvedSites) {
           st.call.targetLine = def.line;
           st.call.targetName = def.qualname;
           st.call.isCrossLanguage = true;
-          st.call.detail = `Explicit C++ binding to ${def.qualname} (${def.file}:L${def.line}; native body not traced)`;
+          st.call.bindingKind = def.bindingKind || "direct_fn_ptr";
+          if (def.bindingKind === "pybind11_lambda") {
+            st.call.hasRuntimeDispatch = Boolean(def.hasRuntimeDispatch);
+            if (def.hasRuntimeDispatch) st.call.uncertainty = "runtime_dispatch";
+            st.call.detail = `Inline pybind11 lambda binding '${matchedSite.boundSymName || def.name}' in ${def.file}:L${def.line}${def.hasRuntimeDispatch ? " (runtime dispatch inside lambda retained as uncertain)" : " (lambda body not traced)"}`;
+          } else {
+            st.call.detail = `Explicit C++ binding to ${def.qualname} (${def.file}:L${def.line}; native body not traced)`;
+          }
           if (st.op === "unresolved_call") st.op = "call";
           reconciledCount += 1;
         }
@@ -580,13 +709,20 @@ function reconcileDataFlowSites(pyGraph, resolvedSitesByFile) {
 
     const def = matched.resolvedDef;
     n.kind = "call_result";
-    n.certainty = "inferred";
+    n.certainty = def.bindingKind === "pybind11_lambda" && def.hasRuntimeDispatch ? "uncertain" : "inferred";
     delete n.boundaryKind;
     n.targetFile = def.file;
     n.targetCallableId = def.id;
     n.targetLine = def.line;
     n.isCrossLanguage = true;
-    n.evidence = `explicit cross-language call to ${def.qualname} (${def.file}:L${def.line}; native body not traced)`;
+    n.bindingKind = def.bindingKind || "direct_fn_ptr";
+    if (def.bindingKind === "pybind11_lambda" && def.hasRuntimeDispatch) {
+      n.uncertainty = "runtime_dispatch";
+    }
+    n.evidence =
+      def.bindingKind === "pybind11_lambda"
+        ? `inline pybind11 lambda binding ${def.qualname} (${def.file}:L${def.line}${def.hasRuntimeDispatch ? "; runtime dispatch inside lambda uncertain" : ""})`
+        : `explicit cross-language call to ${def.qualname} (${def.file}:L${def.line}; native body not traced)`;
     upgradedNodes.set(n.id, { node: n, site: matched });
   }
 
@@ -642,7 +778,14 @@ function reconcileHierarchyDefinitions(pyGraph, resolvedSitesByFile) {
         st.targetLine = def.line;
         st.targetName = def.qualname;
         st.isCrossLanguage = true;
-        st.detail = `Explicit C++ binding to ${def.qualname} (${def.file}:L${def.line}; native body not traced)`;
+        st.bindingKind = def.bindingKind || "direct_fn_ptr";
+        if (def.bindingKind === "pybind11_lambda") {
+          st.hasRuntimeDispatch = Boolean(def.hasRuntimeDispatch);
+          if (def.hasRuntimeDispatch) st.uncertainty = "runtime_dispatch";
+          st.detail = `Inline pybind11 lambda binding '${matched.boundSymName || def.name}' in ${def.file}:L${def.line}${def.hasRuntimeDispatch ? " (runtime dispatch inside lambda retained as uncertain)" : ""}`;
+        } else {
+          st.detail = `Explicit C++ binding to ${def.qualname} (${def.file}:L${def.line}; native body not traced)`;
+        }
       }
     };
 
@@ -670,7 +813,7 @@ function linkExplicitCrossLanguageBindings(pyGraph, cppGraph, workspaceRoot) {
   let linkedImportCount = 0;
   let linkedCallCount = 0;
 
-  const recordEdge = (src, dst, kind, sym, line, detail) => {
+  const recordEdge = (src, dst, kind, sym, line, detail, bindingKind = null) => {
     const key = `${src}->${dst}:${kind}`;
     if (!wsBuckets.has(key)) {
       wsBuckets.set(key, {
@@ -681,12 +824,14 @@ function linkExplicitCrossLanguageBindings(pyGraph, cppGraph, workspaceRoot) {
         status: "resolved",
         symbols: [],
         lines: [],
+        bindingKinds: [],
         detail,
         isCrossLanguage: true,
       });
     }
     const b = wsBuckets.get(key);
     if (sym && !b.symbols.includes(sym)) b.symbols.push(sym);
+    if (bindingKind && !b.bindingKinds.includes(bindingKind)) b.bindingKinds.push(bindingKind);
     if (Number.isInteger(line) && !b.lines.includes(line)) b.lines.push(line);
   };
 
@@ -748,6 +893,33 @@ function linkExplicitCrossLanguageBindings(pyGraph, cppGraph, workspaceRoot) {
     // Only upgrade actual unresolved Python call sites with matching active import binding identity
     const remainingUnknown = [];
     const resolvedSitesForFile = [];
+    const annotateLambdaStep = (ucObj, lamTarget, symKey) => {
+      ucObj.bindingKind = "pybind11_lambda";
+      ucObj.pybindFile = lamTarget.file;
+      ucObj.pybindLine = lamTarget.line;
+      ucObj.hasRuntimeDispatch = Boolean(lamTarget.hasRuntimeDispatch);
+      if (lamTarget.innerStaticTargets?.length) ucObj.innerStaticTargets = lamTarget.innerStaticTargets;
+      ucObj.reason = `Inline pybind11 lambda binding '${symKey}' in ${lamTarget.file}:L${lamTarget.line}${lamTarget.hasRuntimeDispatch ? " (polymorphic/runtime dispatch inside lambda retained as uncertain)" : " (lambda body not traced)"}`;
+      for (const d of pyGraph?.hierarchy?.definitions || []) {
+        if (!d || d.file !== pyFile.id) continue;
+        const walk = (arr) => {
+          for (const st of arr || []) {
+            if (!st) continue;
+            if (st.kind === "branch") {
+              for (const br of st.branches || []) walk(br.steps);
+            } else if (st.kind === "call" && st.status === "unresolved" && st.line === ucObj.line) {
+              st.bindingKind = "pybind11_lambda";
+              st.pybindFile = lamTarget.file;
+              st.pybindLine = lamTarget.line;
+              st.hasRuntimeDispatch = Boolean(lamTarget.hasRuntimeDispatch);
+              st.detail = ucObj.reason;
+            }
+          }
+        };
+        walk(d.steps);
+      }
+    };
+
     for (const uc of pyFile.unknownCalls || []) {
       const targetText = normalizeCallTarget(uc.target);
       const parts = targetText.split(".");
@@ -755,6 +927,7 @@ function linkExplicitCrossLanguageBindings(pyGraph, cppGraph, workspaceRoot) {
         ? (uc.bindingId ? matchedInputsById.get(uc.bindingId) : matchedInputsByLocal.get(parts[0]))
         : null;
       let resolvedDef = null;
+      let lambdaDef = null;
       let boundSymName = null;
 
       if (entry && entry.inp) {
@@ -764,13 +937,17 @@ function linkExplicitCrossLanguageBindings(pyGraph, cppGraph, workspaceRoot) {
         if (hasVerifiedBindingId) {
           if (parts.length === 1 && entry.sym) {
             resolvedDef = entry.modBinding.symbols.get(entry.sym) || null;
+            lambdaDef = !resolvedDef ? entry.modBinding.lambdas?.get(entry.sym) || null : null;
             boundSymName = entry.sym;
           } else if (
             !entry.sym &&
-            (parts.length === 2 || (parts.length > 2 && parts.slice(0, -1).join(".") === entry.inp.module))
+            (parts.length === 2 ||
+              (uc.bindingId && uc.bindingId === entry.inp.id && parts.length >= 2) ||
+              (parts.length > 2 && parts.slice(0, -1).join(".") === entry.inp.module))
           ) {
             const symKey = parts[parts.length - 1];
             resolvedDef = entry.modBinding.symbols.get(symKey) || null;
+            lambdaDef = !resolvedDef ? entry.modBinding.lambdas?.get(symKey) || null : null;
             boundSymName = symKey;
           }
         }
@@ -778,13 +955,15 @@ function linkExplicitCrossLanguageBindings(pyGraph, cppGraph, workspaceRoot) {
 
       if (resolvedDef) {
         linkedCallCount += 1;
+        const callDetail = `Explicit C++ binding (${pyFile.id}:L${uc.line} -> ${resolvedDef.file}:L${resolvedDef.line})`;
         recordEdge(
           pyFile.id,
           resolvedDef.file,
           "call",
           `${boundSymName} -> ${resolvedDef.qualname}`,
           uc.line,
-          `Explicit cross-language call (${pyFile.id}:L${uc.line} -> ${resolvedDef.file}:L${resolvedDef.line})`
+          callDetail,
+          resolvedDef.bindingKind || "direct_fn_ptr"
         );
         const cf = cppFileMap.get(resolvedDef.file);
         if (cf) {
@@ -814,6 +993,9 @@ function linkExplicitCrossLanguageBindings(pyGraph, cppGraph, workspaceRoot) {
           inputId: entry.inp.id,
         });
       } else {
+        if (lambdaDef && boundSymName) {
+          annotateLambdaStep(uc, lambdaDef, boundSymName);
+        }
         remainingUnknown.push(uc);
       }
     }
@@ -1022,17 +1204,55 @@ function linkPythonWebResourceRefs(pyGraph, webGraph) {
   return { extraEdges, linkedResourceCount };
 }
 
+function checkCompiledScriptOnDisk(workspaceRoot, htmlFileId, rawSrc, servedRootContext) {
+  if (!workspaceRoot || !rawSrc || /^(?:https?:|\/\/|data:|blob:)/i.test(String(rawSrc))) {
+    return { exists: false, relPath: null };
+  }
+  const root = path.resolve(workspaceRoot);
+  const existsCustomMatch = (cand) => {
+    const abs = path.resolve(root, cand);
+    const rel = path.relative(root, abs);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+    try {
+      return fs.statSync(abs).isFile() ? cand : null;
+    } catch (_) {
+      return null;
+    }
+  };
+  if (servedRootContext && Array.isArray(servedRootContext.roots) && servedRootContext.roots.length > 0) {
+    const r = resolveWebPathWithRoots(htmlFileId, rawSrc, new Set(), new Map(), servedRootContext, {
+      customMatch: existsCustomMatch,
+    });
+    if (r.status === "resolved" && r.targetFile) {
+      return { exists: true, relPath: r.targetFile };
+    }
+    return { exists: false, relPath: null };
+  }
+  const clean = String(rawSrc).split(/[?#]/)[0].replace(/\\/g, "/");
+  if (!clean.startsWith("/")) {
+    const dir = path.posix.dirname(htmlFileId);
+    const cand = path.posix.normalize(dir === "." ? clean : path.posix.join(dir, clean));
+    const hit = existsCustomMatch(cand);
+    return { exists: Boolean(hit), relPath: hit };
+  }
+  return { exists: false, relPath: null };
+}
+
 /**
  * Link explicit HTML <script src="..."> references to scanned local JS/JSX/MJS/CJS/TS/TSX/MTS/CTS files.
+ * Supports direct script targets AND tsconfig rootDir/outDir source recovery with missing-build distinction.
  * Uses safe relative path resolution (no basename guesses, no external URLs, no runtime execution).
  */
-function linkHtmlScriptRefs(webGraph, jsGraph, servedRootContext = null) {
+function linkHtmlScriptRefs(webGraph, jsGraph, servedRootContext = null, workspaceRoot = null) {
   const jsFiles = jsGraph?.files || [];
   if (jsFiles.length === 0) return { extraEdges: [], linkedScriptCount: 0 };
 
   const jsFileMap = new Map(jsFiles.map((f) => [f.id, f]));
   const jsFileSet = new Set(jsFiles.map((f) => f.id));
   const lowerJsMap = new Map(jsFiles.map((f) => [f.id.toLowerCase(), f.id]));
+  const tsconfigResolver = workspaceRoot
+    ? buildJsModuleResolver(workspaceRoot, jsFiles.map((f) => f.id), { servedRootContext })
+    : null;
   const jsDefsByFile = new Map();
   for (const d of jsGraph?.hierarchy?.definitions || []) {
     if (!d || !d.file) continue;
@@ -1055,7 +1275,38 @@ function linkHtmlScriptRefs(webGraph, jsGraph, servedRootContext = null) {
 
     for (const inp of inputs) {
       if (!inp || inp.webKind !== "script_ref") continue;
-      const res = resolveWebReference(htmlFile.id, inp.module, jsFileSet, lowerJsMap, servedRootContext);
+      let res = resolveWebReference(htmlFile.id, inp.module, jsFileSet, lowerJsMap, servedRootContext);
+      let viaTsConfig = false;
+      let buildMissing = false;
+      let builtTargetPath = null;
+
+      if (
+        res.status !== "resolved" &&
+        !res.ambiguous &&
+        !res.escapedWorkspace &&
+        !res.escapedServedRoot &&
+        tsconfigResolver &&
+        !/^(?:https?:|\/\/|data:|blob:)/i.test(String(inp.module || ""))
+      ) {
+        const tsRes = tsconfigResolver.resolve(htmlFile.id, inp.module);
+        if (tsRes && tsRes.status === "resolved" && tsRes.targetFile) {
+          res = { status: "resolved", targetFile: tsRes.targetFile, detail: tsRes.reason };
+          viaTsConfig = true;
+          const diskOut = checkCompiledScriptOnDisk(workspaceRoot, htmlFile.id, inp.module, servedRootContext);
+          buildMissing = !diskOut.exists;
+          builtTargetPath = diskOut.relPath;
+        } else if (tsRes && (tsRes.ambiguous || tsRes.escapedWorkspace || tsRes.escapedServedRoot)) {
+          res = {
+            ...res,
+            ambiguous: Boolean(tsRes.ambiguous),
+            candidates: tsRes.candidates,
+            escapedWorkspace: Boolean(tsRes.escapedWorkspace),
+            escapedServedRoot: Boolean(tsRes.escapedServedRoot),
+            detail: tsRes.reason,
+          };
+        }
+      }
+
       if (res.status !== "resolved" || !res.targetFile) {
         if (res.ambiguous || res.escapedWorkspace || res.escapedServedRoot) {
           inp.ambiguous = Boolean(res.ambiguous);
@@ -1073,7 +1324,17 @@ function linkHtmlScriptRefs(webGraph, jsGraph, servedRootContext = null) {
       linkedScriptCount += 1;
       inp.targetFile = targetJs.id;
       inp.status = "resolved";
-      inp.detail = `HTML <script src="${inp.module}"> loads ${targetJs.id} (static reference, never executed)`;
+      if (viaTsConfig) {
+        inp.viaTsConfig = true;
+        inp.buildMissing = buildMissing;
+        if (builtTargetPath) inp.builtTargetPath = builtTargetPath;
+        inp.detail = buildMissing
+          ? `HTML <script src="${inp.module}"> maps via tsconfig rootDir/outDir to ${targetJs.id} (compiled output missing on disk)`
+          : `HTML <script src="${inp.module}"> maps via tsconfig rootDir/outDir to ${targetJs.id} (compiled output ${builtTargetPath} present)`;
+      } else {
+        inp.buildMissing = false;
+        inp.detail = `HTML <script src="${inp.module}"> loads ${targetJs.id} (static reference, never executed)`;
+      }
 
       targetJs.incomingFiles = Array.from(new Set([...(targetJs.incomingFiles || []), htmlFile.id])).sort();
       targetJs.jsMeta = targetJs.jsMeta || {};
@@ -1092,12 +1353,15 @@ function linkHtmlScriptRefs(webGraph, jsGraph, servedRootContext = null) {
           status: "resolved",
           line: inp.line || 1,
           column: inp.column || 1,
-          label: `script: ${targetJs.id}`,
+          label: buildMissing ? `script (unbuilt): ${targetJs.id}` : `script: ${targetJs.id}`,
           targetDefId: targetDef ? targetDef.id : null,
           targetFile: targetJs.id,
           targetLine: targetDef ? targetDef.line : null,
           targetColumn: targetDef ? targetDef.selectionColumn || 1 : null,
           targetName: targetJs.id,
+          viaTsConfig,
+          buildMissing,
+          ...(builtTargetPath ? { builtTargetPath } : {}),
           detail: inp.detail,
         });
       }
@@ -1112,10 +1376,16 @@ function linkHtmlScriptRefs(webGraph, jsGraph, servedRootContext = null) {
           status: "resolved",
           symbols: [],
           lines: [],
+          buildMissing: false,
+          hasPresentBuild: false,
+          viaTsConfig: false,
           isCrossLanguage: true,
         });
       }
       const b = buckets.get(key);
+      if (viaTsConfig) b.viaTsConfig = true;
+      if (buildMissing) b.buildMissing = true;
+      else b.hasPresentBuild = true;
       if (inp.module && !b.symbols.includes(inp.module)) b.symbols.push(inp.module);
       if (Number.isInteger(inp.line) && !b.lines.includes(inp.line)) b.lines.push(inp.line);
     }
@@ -1123,11 +1393,24 @@ function linkHtmlScriptRefs(webGraph, jsGraph, servedRootContext = null) {
 
   const extraEdges = Array.from(buckets.values()).map((b) => {
     const preview = b.symbols.slice(0, 2).join(", ") + (b.symbols.length > 2 ? ` +${b.symbols.length - 2}` : "");
+    const onlyUnbuilt = Boolean(b.buildMissing && !b.hasPresentBuild);
     return {
-      ...b,
-      label: preview ? `script: ${preview}` : "script",
+      id: b.id,
+      source: b.source,
+      target: b.target,
+      kind: b.kind,
+      status: b.status,
+      symbols: b.symbols,
+      label: onlyUnbuilt
+        ? (preview ? `script (unbuilt): ${preview}` : "script (unbuilt)")
+        : (preview ? `script: ${preview}` : "script"),
       lines: b.lines.sort((a, c) => a - c),
-      detail: `HTML <script src> link from ${b.source} to ${b.target}${preview ? ` (${preview})` : ""}`,
+      viaTsConfig: b.viaTsConfig,
+      buildMissing: onlyUnbuilt,
+      detail: onlyUnbuilt
+        ? `HTML <script src> -> ${b.target} via tsconfig rootDir/outDir (compiled build output missing)${preview ? ` (${preview})` : ""}`
+        : `HTML <script src> link from ${b.source} to ${b.target}${preview ? ` (${preview})` : ""}`,
+      isCrossLanguage: true,
     };
   });
 
@@ -1286,6 +1569,311 @@ function linkJsWebNavRefs(jsGraph, webGraph, servedRootContext = null) {
   return { extraEdges, linkedNavCount };
 }
 
+/**
+ * Possible targets for root-relative web paths when no web root is known.
+ * A target must end with the complete multi-segment URL path. Known roots, other
+ * packages and competing static servers rule targets out. CSS reachability, DOM
+ * matching, inputs and incoming files never use these edges.
+ */
+function linkWebCandidates(webGraph, jsGraph, servedRootContext, workspaceRoot, confirmedEdges = []) {
+  const webFiles = webGraph?.files || [];
+  const jsFiles = jsGraph?.files || [];
+  const roots = servedRootContext?.roots || [];
+  if (webFiles.length === 0) return [];
+
+  const byBasename = new Map();
+  const setByLang = { css: new Set(), html: new Set(), js: new Set() };
+  for (const [lang, list] of [["css", webFiles], ["html", webFiles], ["js", jsFiles]]) {
+    for (const f of list) {
+      if (lang !== "js" && f.language !== lang) continue;
+      setByLang[lang].add(f.id);
+      const key = `${lang}:${path.posix.basename(f.id)}`;
+      if (!byBasename.has(key)) byBasename.set(key, []);
+      byBasename.get(key).push(f.id);
+    }
+  }
+
+  const packageDirs = new Map();
+  const packageOf = (fileRel) => {
+    let dir = path.posix.dirname(fileRel);
+    while (dir !== "." && dir !== "/") {
+      if (!packageDirs.has(dir)) {
+        packageDirs.set(dir, ["package.json", "pyproject.toml", "pom.xml"].some((m) => fs.existsSync(path.join(workspaceRoot, dir, m))));
+      }
+      if (packageDirs.get(dir)) return dir;
+      dir = path.posix.dirname(dir);
+    }
+    return "";
+  };
+  // A static server with an unproven root may serve its own package from a place the scan cannot show.
+  const rootIsProven = (server) => (jsGraph?.staticReadRoots || []).some((read) =>
+    read.file === server && roots.some((r) => r.fsRoot === read.path));
+  const blockedPackages = new Set((jsGraph?.fieldRootServers || []).filter((s) => !rootIsProven(s)).map(packageOf));
+  const sameApp = (from, target) => packageOf(from) === packageOf(target) &&
+    !roots.some((r) => r.fsRoot && isFileInsideDir(target, r.fsRoot));
+
+  const resolver = workspaceRoot && jsFiles.length > 0
+    ? buildJsModuleResolver(workspaceRoot, jsFiles.map((f) => f.id), { servedRootContext })
+    : null;
+  const candidates = createCandidateEdges();
+  const consider = (from, kind, lang, raw, line, column) => {
+    const urlPath = exactRootRelativePath(raw);
+    if (!urlPath || !urlPath.includes("/") || blockedPackages.has(packageOf(from))) return;
+    if (roots.some((r) => isFileInsideDir(from, r.fsRoot) || (r.scopePrefix && isFileInsideDir(from, r.scopePrefix)))) return;
+    const res = resolveWebPathWithRoots(from, raw, setByLang[lang], null, servedRootContext);
+    if (res.status !== "unresolved" || res.ambiguous || res.escapedWorkspace || res.escapedServedRoot) return;
+    const site = { source: from, kind, label: String(raw).trim(), line, column };
+    candidates.add({
+      ...site,
+      targets: (byBasename.get(`${lang}:${path.posix.basename(urlPath)}`) || [])
+        .filter((id) => id.endsWith(`/${urlPath}`) && sameApp(from, id)),
+      reason: `No scanned evidence sets the web root for this file. The target path ends with "${urlPath}".`,
+      isCrossLanguage: kind !== "css_import",
+    });
+    if (lang !== "js" || !resolver) return;
+    for (const { source, builtPath } of resolver.compiledSources(urlPath).slice(0, 8)) {
+      if (!sameApp(from, builtPath)) continue;
+      const buildMissing = !fs.existsSync(path.join(workspaceRoot, builtPath));
+      candidates.add({
+        ...site,
+        targets: [source],
+        reason: `No scanned evidence sets the web root for this file. tsconfig compiles this source to "${builtPath}"${buildMissing ? ", which does not exist yet" : ""}.`,
+        isCrossLanguage: true,
+        viaTsConfig: true,
+        buildMissing,
+        builtTargetPath: builtPath,
+      });
+    }
+  };
+
+  for (const f of webFiles) {
+    for (const inp of f.internal?.inputs || []) {
+      if (inp.status !== "unresolved" || inp.targetFile || inp.ambiguous || inp.escapedWorkspace || inp.escapedServedRoot) continue;
+      const kind = { stylesheet: "stylesheet", css_import: "css_import", script_ref: "script_ref" }[inp.webKind];
+      if (kind) consider(f.id, kind, kind === "script_ref" ? "js" : "css", inp.module, inp.line, inp.column);
+    }
+    for (const out of f.internal?.outputs || []) {
+      if (out.kind === "output_nav" && out.status === "unresolved") consider(f.id, "navigation", "html", out.name, out.line, out.column);
+    }
+  }
+  for (const f of jsFiles) {
+    for (const nav of f.resolvedWebNavRefs || []) {
+      if (nav.status === "unresolved" && !nav.ambiguous) consider(f.id, "navigation", "html", nav.rawTarget, nav.line, nav.column);
+    }
+  }
+  return candidates.edges(confirmedEdges);
+}
+
+function buildFallbackDomIndex(htmlFile) {
+  const elements = [];
+  const byId = new Map();
+  const byClass = new Map();
+  const byTag = new Map();
+  const elementIndices = [];
+  const compByElId = new Map();
+  for (const c of htmlFile?.internal?.components || []) {
+    if (!c || c.kind !== "html_element") continue;
+    const wd = c.webDetails || {};
+    const idx = elements.length;
+    const el = {
+      tag: String(wd.tag || "").toLowerCase(),
+      id: wd.idAttr || null,
+      classes: Array.isArray(wd.classes) ? wd.classes : [],
+      attrs: Array.isArray(wd.attrs) ? wd.attrs : (wd.attrs && typeof wd.attrs === "object" ? Object.entries(wd.attrs).map(([name, value]) => ({ name, value })) : []),
+      parentIdx: -1,
+      prevElementSiblingIdx: -1,
+      line: c.line || 1,
+      column: c.column || 1,
+    };
+    elements.push(el);
+    elementIndices.push(idx);
+    compByElId.set(idx, c.id);
+    if (el.id) {
+      if (!byId.has(el.id)) byId.set(el.id, []);
+      byId.get(el.id).push(idx);
+    }
+    for (const cls of el.classes) {
+      if (!byClass.has(cls)) byClass.set(cls, []);
+      byClass.get(cls).push(idx);
+    }
+    if (el.tag) {
+      if (!byTag.has(el.tag)) byTag.set(el.tag, []);
+      byTag.get(el.tag).push(idx);
+    }
+  }
+  return { elements, byId, byClass, byTag, elementIndices, _compByElId: compByElId };
+}
+
+/**
+ * Link verified literal DOM event associations (document.querySelector/getElementById or verified selector wrappers)
+ * from reachable JS/TS modules to matched HTML elements, without emitting fake call edges.
+ */
+function linkDomEventRefs(webGraph, jsGraph) {
+  const htmlFiles = (webGraph?.files || []).filter((f) => f && f.language === "html");
+  const jsFiles = jsGraph?.files || [];
+  if (htmlFiles.length === 0 || jsFiles.length === 0) return { extraEdges: [], linkedDomEventCount: 0 };
+
+  const htmlMap = new Map(htmlFiles.map((f) => [f.id, f]));
+  const jsFileMap = new Map(jsFiles.map((f) => [f.id, f]));
+  const domIndexByFile = webGraph?._domIndexByFile instanceof Map ? webGraph._domIndexByFile : new Map();
+
+  // Build HTML -> reachable JS/TS files via <script> + ES/CJS import BFS
+  const jsImportAdj = new Map();
+  for (const jf of jsFiles) {
+    const targets = new Set();
+    for (const inp of jf.internal?.inputs || []) {
+      if (inp && inp.status === "resolved" && inp.targetFile && jsFileMap.has(inp.targetFile)) {
+        targets.add(inp.targetFile);
+      }
+    }
+    jsImportAdj.set(jf.id, Array.from(targets));
+  }
+
+  const reachableHtmlsByJs = new Map();
+  for (const hf of htmlFiles) {
+    const queue = [];
+    const seen = new Set();
+    for (const inp of hf.internal?.inputs || []) {
+      if (inp && inp.webKind === "script_ref" && inp.status === "resolved" && inp.targetFile && jsFileMap.has(inp.targetFile)) {
+        if (!seen.has(inp.targetFile)) {
+          seen.add(inp.targetFile);
+          queue.push(inp.targetFile);
+        }
+      }
+    }
+    while (queue.length > 0) {
+      const curJs = queue.shift();
+      if (!reachableHtmlsByJs.has(curJs)) reachableHtmlsByJs.set(curJs, new Set());
+      reachableHtmlsByJs.get(curJs).add(hf.id);
+      for (const nxt of jsImportAdj.get(curJs) || []) {
+        if (!seen.has(nxt)) {
+          seen.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+  }
+  for (const jf of jsFiles) {
+    for (const hid of jf.jsMeta?.linkedByHtml || []) {
+      if (htmlMap.has(hid)) {
+        if (!reachableHtmlsByJs.has(jf.id)) reachableHtmlsByJs.set(jf.id, new Set());
+        reachableHtmlsByJs.get(jf.id).add(hid);
+      }
+    }
+  }
+
+  const jsDefsById = new Map((jsGraph?.hierarchy?.definitions || []).map((d) => [d.id, d]));
+  const buckets = new Map();
+  let linkedDomEventCount = 0;
+
+  for (const jf of jsFiles) {
+    const events = Array.isArray(jf.domEvents) ? jf.domEvents : [];
+    if (events.length === 0) continue;
+    const reachableHtmlIds = reachableHtmlsByJs.get(jf.id);
+    if (!reachableHtmlIds || reachableHtmlIds.size === 0) continue;
+
+    for (const ev of events) {
+      const parsedSel = parseComplexSelector(ev.selector);
+      if (!parsedSel || parsedSel.unparsed) continue;
+
+      for (const htmlId of reachableHtmlIds) {
+        const hf = htmlMap.get(htmlId);
+        if (!hf) continue;
+        let domIdx = domIndexByFile.get(htmlId);
+        if (!domIdx) {
+          domIdx = buildFallbackDomIndex(hf);
+          domIndexByFile.set(htmlId, domIdx);
+        }
+        const matched = matchParsedSelectorToHtml(parsedSel, { id: `dom:${jf.id}:${ev.line}` }, domIdx, 16);
+        if (!matched || !Array.isArray(matched.matches) || matched.matches.length === 0) continue;
+
+        linkedDomEventCount += 1;
+        hf.incomingFiles = Array.from(new Set([...(hf.incomingFiles || []), jf.id])).sort();
+        const firstMatch = matched.matches[0];
+        const compList = hf.internal?.components || [];
+        const matchedComp =
+          compList.find((c) => c.kind === "html_element" && c.line === firstMatch.line && c.column === firstMatch.column) ||
+          compList.find((c) => c.kind === "html_element" && c.line === firstMatch.line) ||
+          null;
+
+        jf.domEventLinks = jf.domEventLinks || [];
+        jf.domEventLinks.push({
+          selector: ev.selector,
+          eventName: ev.eventName,
+          line: ev.line,
+          column: ev.column,
+          targetFile: htmlId,
+          targetElementId: matchedComp ? matchedComp.id : null,
+          targetLine: firstMatch.line,
+          matchCount: matched.matches.length,
+          ...(ev.viaHelper ? { viaHelper: ev.viaHelper } : {}),
+        });
+
+        hf.webMeta = hf.webMeta || {};
+        hf.webMeta.domEvents = hf.webMeta.domEvents || [];
+        if (hf.webMeta.domEvents.length < 128) {
+          hf.webMeta.domEvents.push({
+            sourceFile: jf.id,
+            selector: ev.selector,
+            eventName: ev.eventName,
+            line: ev.line,
+            targetLine: firstMatch.line,
+            elementTag: firstMatch.tag,
+            elementId: firstMatch.id || null,
+          });
+        }
+
+        const ownerDef = ev.ownerId ? jsDefsById.get(ev.ownerId) : null;
+        if (ownerDef && Array.isArray(ownerDef.steps)) {
+          ownerDef.steps.push({
+            kind: "dom_event",
+            status: "resolved",
+            line: ev.line,
+            column: ev.column || 1,
+            label: `${ev.selector} [${ev.eventName}]`,
+            targetDefId: matchedComp ? matchedComp.id : null,
+            targetFile: htmlId,
+            targetLine: firstMatch.line,
+            targetColumn: firstMatch.column || 1,
+            targetName: `<${firstMatch.tag}${firstMatch.id ? "#" + firstMatch.id : ""}>`,
+            detail: `Literal DOM listener '${ev.eventName}' on selector '${ev.selector}' matched ${matched.matches.length} element(s) in ${htmlId}:L${firstMatch.line}`,
+          });
+        }
+
+        const key = `${jf.id}->${htmlId}`;
+        if (!buckets.has(key)) {
+          buckets.set(key, {
+            id: `ws:web:dom_event:${key}`,
+            source: jf.id,
+            target: htmlId,
+            kind: "dom_event",
+            status: "resolved",
+            symbols: [],
+            lines: [],
+            isCrossLanguage: true,
+          });
+        }
+        const b = buckets.get(key);
+        const sym = `${ev.selector} [${ev.eventName}]`;
+        if (!b.symbols.includes(sym)) b.symbols.push(sym);
+        if (Number.isInteger(ev.line) && !b.lines.includes(ev.line)) b.lines.push(ev.line);
+      }
+    }
+  }
+
+  const extraEdges = Array.from(buckets.values()).map((b) => {
+    const preview = b.symbols.slice(0, 2).join(", ") + (b.symbols.length > 2 ? ` +${b.symbols.length - 2}` : "");
+    return {
+      ...b,
+      label: preview ? `dom: ${preview}` : "dom_event",
+      lines: b.lines.sort((a, c) => a - c),
+      detail: `Literal DOM event binding(s) from ${b.source} to ${b.target}${preview ? ` (${preview})` : ""}`,
+    };
+  });
+
+  return { extraEdges, linkedDomEventCount };
+}
+
 module.exports = {
   ANON_NS_SEGMENT_RE,
   isAnonymousNsSegment,
@@ -1297,5 +1885,7 @@ module.exports = {
   linkPythonWebResourceRefs,
   linkHtmlScriptRefs,
   linkJsWebNavRefs,
+  linkWebCandidates,
+  linkDomEventRefs,
   applyPythonFileResourceOutputs,
 };

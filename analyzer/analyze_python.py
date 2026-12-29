@@ -37,7 +37,12 @@ from hierarchy_index import (  # noqa: E402
     link_hierarchy_definitions,
 )
 from python_dataflow import PythonDataFlowAnalyzer, _is_main_guard  # noqa: E402
-from resource_refs import extract_python_resource_refs, extract_python_resource_and_mounts  # noqa: E402
+from python_type_helpers import extract_def_selection, extract_optional_import_try  # noqa: E402
+from resource_refs import (  # noqa: E402
+    extract_module_path_consts,
+    extract_python_resource_and_mounts,
+    extract_python_resource_refs,
+)
 from integration_refs import extract_python_integration_refs  # noqa: E402
 from dynamic_wires import collect_wires  # noqa: E402
 
@@ -207,8 +212,10 @@ def detect_entry_info(rel: str, tree: ast.Module | None) -> dict[str, Any]:
                 continue
             has_call_or_cf = isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.Raise))
             if not has_call_or_cf:
+                # A lambda body runs only when the lambda is called.
+                deferred = {id(n) for lam in ast.walk(stmt) if isinstance(lam, ast.Lambda) for n in ast.walk(lam.body)}
                 for sub in ast.walk(stmt):
-                    if isinstance(sub, ast.Call):
+                    if isinstance(sub, ast.Call) and id(sub) not in deferred:
                         has_call_or_cf = True
                         break
             if has_call_or_cf:
@@ -330,6 +337,7 @@ def parse_file_symbols(
         }
 
     line_count = source.count("\n") + (1 if source else 0)
+    source_lines = source.splitlines()
     try:
         tree = ast.parse(source, filename=rel)
     except SyntaxError as exc:
@@ -497,6 +505,12 @@ def parse_file_symbols(
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             _record_import_stmt(stmt, is_local=False, scope_id=None)
 
+        elif isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+            opt_imps, _ = extract_optional_import_try(stmt)
+            for opt_imp in opt_imps:
+                for _, rec in _record_import_stmt(opt_imp, is_local=False, scope_id=None):
+                    rec["optionalImport"] = True
+
         elif isinstance(stmt, ast.ClassDef):
             methods = []
             used_mids: set[str] = set()
@@ -514,30 +528,40 @@ def parse_file_symbols(
                         d == "property" or d.endswith(".property") or d == "cached_property" or d.endswith(".cached_property")
                         for d in decs
                     )
-                    methods.append({
+                    sel_line, sel_col = extract_def_selection(body_item, source_lines)
+                    m_rec = {
                         "id": mid,
                         "qualname": qual,
                         "name": body_item.name,
                         "line": body_item.lineno,
                         "endLine": getattr(body_item, "end_lineno", body_item.lineno),
+                        "selectionColumn": sel_col,
                         "args": args,
                         "returns": safe_unparse(body_item.returns),
                         "isAsync": isinstance(body_item, ast.AsyncFunctionDef),
                         "decorators": decs,
                         "isProperty": is_prop,
-                    })
-            classes[stmt.name] = {
+                    }
+                    if sel_line != body_item.lineno:
+                        m_rec["selectionLine"] = sel_line
+                    methods.append(m_rec)
+            cls_sel_line, cls_sel_col = extract_def_selection(stmt, source_lines)
+            cls_rec = {
                 "id": f"cls:{rel}:{stmt.name}",
                 "kind": "class",
                 "name": stmt.name,
                 "line": stmt.lineno,
                 "endLine": getattr(stmt, "end_lineno", stmt.lineno),
+                "selectionColumn": cls_sel_col,
                 "bases": [safe_unparse(b) for b in stmt.bases],
                 "decorators": [safe_unparse(d) for d in stmt.decorator_list],
                 "methods": methods,
                 "docstring": first_doc_line(stmt),
                 "node": stmt,
             }
+            if cls_sel_line != stmt.lineno:
+                cls_rec["selectionLine"] = cls_sel_line
+            classes[stmt.name] = cls_rec
 
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             args = [a.arg for a in stmt.args.args]
@@ -547,12 +571,14 @@ def parse_file_symbols(
                 args.append("**" + stmt.args.kwarg.arg)
             fn_id = f"fn:{rel}:{stmt.name}"
             _collect_local_imports_in_stmts(stmt.body, fn_id)
-            functions[stmt.name] = {
+            sel_line, sel_col = extract_def_selection(stmt, source_lines)
+            fn_rec = {
                 "id": fn_id,
                 "kind": "function",
                 "name": stmt.name,
                 "line": stmt.lineno,
                 "endLine": getattr(stmt, "end_lineno", stmt.lineno),
+                "selectionColumn": sel_col,
                 "args": args,
                 "returns": safe_unparse(stmt.returns),
                 "isAsync": isinstance(stmt, ast.AsyncFunctionDef),
@@ -560,6 +586,9 @@ def parse_file_symbols(
                 "docstring": first_doc_line(stmt),
                 "node": stmt,
             }
+            if sel_line != stmt.lineno:
+                fn_rec["selectionLine"] = sel_line
+            functions[stmt.name] = fn_rec
 
         elif isinstance(stmt, ast.Assign):
             for target in stmt.targets:
@@ -594,6 +623,7 @@ def parse_file_symbols(
         "docstring": first_doc_line(tree),
         "parseError": None,
         "tree": tree,
+        "sourceLines": source_lines,
         "classes": classes,
         "functions": functions,
         "constants": constants,
@@ -641,6 +671,35 @@ def analyze_workspace(
     for file_path in py_files:
         info = parse_file_symbols(root, file_path, module_index, include_static_hints=include_static_hints)
         parsed_files[info["id"]] = info
+
+    # Pass 1.5: Bounded propagation of exported __file__ PathRef constants across Python modules (up to 2 hops)
+    path_consts_by_file: dict[str, dict[str, Any]] = {}
+    for rel, info in parsed_files.items():
+        path_consts_by_file[rel] = extract_module_path_consts(rel, info.get("tree"))
+    for _ in range(2):
+        changed_consts = False
+        for rel, info in parsed_files.items():
+            imp_consts: dict[str, Any] = {}
+            for imp in info.get("imports", []):
+                if imp.get("status") == "resolved" and imp.get("targetFile") and imp.get("symbol"):
+                    target_val = path_consts_by_file.get(imp["targetFile"], {}).get(imp["symbol"])
+                    if target_val is not None:
+                        imp_consts[imp["localName"]] = target_val
+            if imp_consts:
+                updated_consts = extract_module_path_consts(rel, info.get("tree"), imported_consts=imp_consts)
+                if len(updated_consts) > len(path_consts_by_file.get(rel, {})):
+                    path_consts_by_file[rel] = updated_consts
+                    changed_consts = True
+                res_refs, served_mounts = extract_python_resource_and_mounts(
+                    rel, info.get("tree"), imported_consts=imp_consts,
+                )
+                info["resourceRefs"] = res_refs
+                info["servedMounts"] = served_mounts
+                info["integrationRefs"] = extract_python_integration_refs(
+                    rel, info.get("tree"), imported_consts=imp_consts,
+                )
+        if not changed_consts:
+            break
 
     # Pass 3.5: Build shared compact Hierarchy definitions & entry seeds
     full_summaries: dict[str, dict[str, Any]] = {}
@@ -824,33 +883,41 @@ def analyze_workspace(
 
         for cls in info["classes"].values():
             base_str = f"({', '.join(cls['bases'])})" if cls["bases"] else ""
-            components.append({
+            c_comp = {
                 "id": cls["id"],
                 "kind": "class",
                 "name": cls["name"],
                 "line": cls["line"],
                 "endLine": cls["endLine"],
+                "selectionColumn": cls.get("selectionColumn", 1),
                 "bases": cls["bases"],
                 "methods": cls["methods"],
                 "signature": f"class {cls['name']}{base_str}",
                 "docstring": cls["docstring"],
-            })
+            }
+            if cls.get("selectionLine"):
+                c_comp["selectionLine"] = cls["selectionLine"]
+            components.append(c_comp)
 
         for fn in info["functions"].values():
             prefix = "async def " if fn["isAsync"] else "def "
             ret = f" -> {fn['returns']}" if fn["returns"] else ""
-            components.append({
+            f_comp = {
                 "id": fn["id"],
                 "kind": "function",
                 "name": fn["name"],
                 "line": fn["line"],
                 "endLine": fn["endLine"],
+                "selectionColumn": fn.get("selectionColumn", 1),
                 "args": fn["args"],
                 "returns": fn["returns"],
                 "isAsync": fn["isAsync"],
                 "signature": f"{prefix}{fn['name']}({', '.join(fn['args'])}){ret}",
                 "docstring": fn["docstring"],
-            })
+            }
+            if fn.get("selectionLine"):
+                f_comp["selectionLine"] = fn["selectionLine"]
+            components.append(f_comp)
 
         needs_mod_diag_chip = any(
             d.get("origin", {}).get("chipId") == f"entry:{rel}:__module__"
@@ -1063,6 +1130,8 @@ def analyze_workspace(
 
     # Release ASTs and intermediate indexes before serializing JSON
     del dfg
+    for info in parsed_files.values():
+        info.pop("sourceLines", None)
     parsed_files.clear()
     per_file_results.clear()
     callables_by_file.clear()
@@ -1157,6 +1226,7 @@ def _build_light_file_summary(
     if tree is not None:
         info["tree"] = None
         del tree
+    info.pop("sourceLines", None)
 
     raw_imports = [
         {

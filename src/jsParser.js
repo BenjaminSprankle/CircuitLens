@@ -729,6 +729,14 @@ function buildJsModuleResolver(workspaceRoot, jsFiles, options = {}) {
     if (cfgDirHint !== undefined) {
       const remapped = tryOutDirToRootDir(clean, cfgDirHint);
       if (remapped) return { escaped: false, hit: remapped };
+      if (jsConfigsByDir.size > 0) {
+        const sortedDirs = Array.from(jsConfigsByDir.keys()).sort((a, b) => b.length - a.length);
+        for (const cdir of sortedDirs) {
+          if (cdir === cfgDirHint) continue;
+          const r2 = tryOutDirToRootDir(clean, cdir);
+          if (r2) return { escaped: false, hit: r2 };
+        }
+      }
     }
     // Check dir/package.json main/exports/types inside workspace
     if (pkgByDir.has(clean)) {
@@ -763,6 +771,26 @@ function buildJsModuleResolver(workspaceRoot, jsFiles, options = {}) {
   };
 
   return {
+    // Sources whose compiled output path would end with the complete URL path.
+    compiledSources(urlPath) {
+      const segs = String(urlPath || "").split("/");
+      const found = new Map();
+      for (const cfgDir of Array.from(jsConfigsByDir.keys()).sort()) {
+        const outDir = jsConfigsByDir.get(cfgDir)?.outDir;
+        if (!outDir) continue;
+        const out = path.posix.normalize(path.posix.join(cfgDir || ".", String(outDir).replace(/\\/g, "/"))).replace(/\/+$/, "");
+        if (out === "." || out === ".." || out.startsWith("../") || path.posix.isAbsolute(out)) continue;
+        for (let k = 0; k < segs.length; k += 1) {
+          const head = segs.slice(0, k).join("/");
+          if (head && out !== head && !out.endsWith(`/${head}`)) continue;
+          const builtPath = `${out}/${segs.slice(k).join("/")}`;
+          const source = tryOutDirToRootDir(builtPath, cfgDir);
+          if (source && !isTypeDeclarationFile(source)) found.set(`${source}|${builtPath}`, { source, builtPath });
+        }
+      }
+      return Array.from(found.values());
+    },
+
     getNearestModuleType(fileRel) {
       const found = findNearestConfig(fileRel, pkgByDir);
       return found?.cfg?.type === "module" ? "module" : "commonjs";
@@ -1691,7 +1719,20 @@ function parseJsFile(fileRel, text, options = {}) {
             parts.unshift(tokens[bk - 1].value);
             bk -= 2;
           }
-          const chainedFromCall = bk >= startIdx && tokens[bk]?.value === ")";
+          const chainedFromCall = bk > startIdx && (tokens[bk]?.value === "." || tokens[bk]?.value === "?.") && tokens[bk - 1]?.value === ")";
+          // `new C(...).run()`: the receiver class is known only for a plain constructor name.
+          let newInstance = null;
+          if (chainedFromCall && parts.length === 1) {
+            let open = bk - 1;
+            for (let depth = 0; open >= startIdx; open -= 1) {
+              if (tokens[open].value === ")") depth += 1;
+              else if (tokens[open].value === "(" && (depth -= 1) === 0) break;
+            }
+            const cls = tokAt(open - 1);
+            if (open - 2 >= startIdx && cls?.type === "ident" && tokAt(open - 2)?.value === "new") {
+              newInstance = { kind: "class_instance", classParts: [cls.value], rootBinding: resolveInScope(scope, cls.value) };
+            }
+          }
           const fullTarget = parts.join(".");
           const rootName = parts[0];
           const isDynGlobal = parts.length === 1 && DYNAMIC_CALL_GLOBALS.has(rootName);
@@ -1711,6 +1752,10 @@ function parseJsFile(fileRel, text, options = {}) {
               reason: chainedFromCall
                 ? `Chained call on dynamic return value (${fullTarget})`
                 : `Dynamic invocation via ${fullTarget}()`,
+              calleeLine: t.line,
+              calleeColumn: t.column,
+              memberToken: chainedFromCall && t.value !== "call" && t.value !== "apply",
+              ...(newInstance ? { newInstance } : {}),
             });
           } else {
             stepSink.push({
@@ -1970,7 +2015,9 @@ function parseJsFile(fileRel, text, options = {}) {
           mIdx = bodyEnd + 1;
           continue;
         }
-        scanCallAndExprTokens(fieldAfterName + 1, fEnd, scope, stepSink, nestedDepth);
+        // Instance fields run on construction, never when the module loads.
+        if (clsDef && !isStatic) scanCallAndExprTokens(fieldAfterName + 1, fEnd, makeScope(scope, clsDef, clsDef), clsDef.steps, nestedDepth + 1);
+        else scanCallAndExprTokens(fieldAfterName + 1, fEnd, scope, stepSink, nestedDepth);
         mIdx = fEnd + 1;
         continue;
       }
@@ -3739,6 +3786,373 @@ function parseJsFile(fileRel, text, options = {}) {
     }
   }
 
+  // Fallback DOM selector helpers, DOM events, and HTTP wrapper classes/calls (parallel to tsAstHelper)
+  const fbDomSelectorHelpers = new Map();
+  const fbDomEvents = [];
+  const fbHttpWrapperClasses = new Map();
+  const fbWrapperHttpCalls = [];
+
+  const skipTypeArgs = (idx) => {
+    if (tokAt(idx)?.value !== "<") return idx;
+    let d = 1;
+    let k = idx + 1;
+    while (k < n && d > 0 && k < idx + 48) {
+      if (tokens[k].value === "<") d += 1;
+      else if (tokens[k].value === ">") d -= 1;
+      k += 1;
+    }
+    return d === 0 ? k : idx;
+  };
+  const extractFbUrlPat = (openParenIdx) => {
+    const first = tokAt(openParenIdx + 1);
+    if (!first) return null;
+    if (first.type === "string" || first.type === "template_str") {
+      if (tokAt(openParenIdx + 2)?.value === ")" || tokAt(openParenIdx + 2)?.value === ",") return first.value;
+      return null;
+    }
+    if (first.type === "template_head") {
+      let out = first.value;
+      if (!out.startsWith("/") && !/^https?:\/\/[^/\s]+/i.test(out)) return null;
+      let k = openParenIdx + 2;
+      while (k < n) {
+        const tk = tokens[k];
+        if (tk.type === "template_mid" || tk.type === "template_tail") {
+          const segLit = tk.value;
+          const prevSlash = out.endsWith("/");
+          const nextOk = segLit === "" || segLit.startsWith("/") || segLit.startsWith("?");
+          if (!prevSlash || !nextOk) return null;
+          out += `{param}${segLit}`;
+          if (tk.type === "template_tail") {
+            return tokAt(k + 1)?.value === ")" || tokAt(k + 1)?.value === "," ? out : null;
+          }
+          k += 1;
+          continue;
+        }
+        if (tk.value === ";") return null;
+        k += 1;
+      }
+    }
+    return null;
+  };
+
+  // Detect exported DOM selector helpers & class HTTP wrappers from token stream
+  for (let i = 0; i < n; i += 1) {
+    const t = tokens[i];
+    if (t.type !== "ident") continue;
+    if (t.value === "function" && tokAt(i + 1)?.type === "ident" && tokAt(i + 2)?.value === "(") {
+      const fnName = tokAt(i + 1).value;
+      const isExported = tokAt(i - 1)?.value === "export" || (tokAt(i - 2)?.value === "export" && tokAt(i - 1)?.value === "default");
+      const pClose = findMatchingClose(i + 2, "(", ")");
+      const selParam = tokAt(i + 3)?.type === "ident" ? tokAt(i + 3).value : null;
+      let ptr = pClose + 1;
+      while (ptr < n && tokens[ptr].value !== "{") ptr += 1;
+      if (selParam && tokAt(ptr)?.value === "{") {
+        const bClose = findMatchingClose(ptr, "{", "}");
+        if (tokAt(ptr + 1)?.value === "return") {
+          const bodyToks = tokens.slice(ptr + 2, bClose).map((x) => x.value).filter((v) => v !== ";");
+          const joined = bodyToks.join(" ");
+          if (joined.includes(`. querySelector ( ${selParam} )`) || joined.includes(`. querySelectorAll ( ${selParam} )`)) {
+            fbDomSelectorHelpers.set(fnName, { name: fnName, kind: "css_selector", exported: isExported, line: t.line });
+          } else if (joined.includes(`. getElementById ( ${selParam} )`)) {
+            fbDomSelectorHelpers.set(fnName, { name: fnName, kind: "id_lookup", exported: isExported, line: t.line });
+          }
+        }
+      }
+    } else if (t.value === "class" && tokAt(i + 1)?.type === "ident") {
+      const clsName = tokAt(i + 1).value;
+      const isExported = tokAt(i - 1)?.value === "export" || (tokAt(i - 2)?.value === "export" && tokAt(i - 1)?.value === "default");
+      let cb = i + 2;
+      while (cb < n && tokens[cb].value !== "{") cb += 1;
+      if (tokAt(cb)?.value !== "{") continue;
+      const cClose = findMatchingClose(cb, "{", "}");
+      const fieldInstances = new Map();
+      const wrappers = new Map();
+      const ctorDefaults = new Map();
+      const methodBodies = [];
+
+      // Collect class methods & field instances inside class body
+      let ci = cb + 1;
+      while (ci < cClose) {
+        const ct = tokens[ci];
+        if (ct.value === "{") {
+          ci = findMatchingClose(ci, "{", "}") + 1;
+          continue;
+        }
+        if (ct.type === "ident" && (tokAt(ci + 1)?.value === "(" || tokAt(ci + 1)?.value === "<")) {
+          const mName = ct.value;
+          const pOpen = skipTypeArgs(ci + 1);
+          if (tokAt(pOpen)?.value !== "(") {
+            ci += 1;
+            continue;
+          }
+          const pClose = findMatchingClose(pOpen, "(", ")");
+          // Parse parameter names & string defaults
+          const paramNames = [];
+          let pk = pOpen + 1;
+          let pDepth = 0;
+          while (pk < pClose) {
+            const ptok = tokens[pk];
+            if (ptok.value === "(" || ptok.value === "<" || ptok.value === "{") pDepth += 1;
+            else if ((ptok.value === ")" || ptok.value === ">" || ptok.value === "}") && pDepth > 0) pDepth -= 1;
+            else if (pDepth === 0 && ptok.type === "ident" && (tokAt(pk - 1)?.value === "(" || tokAt(pk - 1)?.value === "," || ["public", "private", "protected", "readonly"].includes(tokAt(pk - 1)?.value))) {
+              if (!["public", "private", "protected", "readonly"].includes(ptok.value)) {
+                paramNames.push(ptok.value);
+                if (mName === "constructor") {
+                  let eqk = pk + 1;
+                  while (eqk < pClose && tokens[eqk].value !== "," && tokens[eqk].value !== "=") eqk += 1;
+                  if (tokens[eqk]?.value === "=" && tokAt(eqk + 1)?.type === "string") {
+                    ctorDefaults.set(ptok.value, tokAt(eqk + 1).value);
+                  }
+                }
+              }
+            }
+            pk += 1;
+          }
+          let mBodyOpen = pClose + 1;
+          while (mBodyOpen < cClose && tokens[mBodyOpen].value !== "{") {
+            if (tokens[mBodyOpen].value === "<") {
+              const afterType = skipTypeArgs(mBodyOpen);
+              mBodyOpen = afterType > mBodyOpen ? afterType : mBodyOpen + 1;
+            } else {
+              mBodyOpen += 1;
+            }
+          }
+          if (tokAt(mBodyOpen)?.value === "{") {
+            const mBodyClose = findMatchingClose(mBodyOpen, "{", "}");
+            if (mName === "constructor") {
+              for (let bk = mBodyOpen + 1; bk < mBodyClose; bk += 1) {
+                if (
+                  tokens[bk].value === "this" &&
+                  tokAt(bk + 1)?.value === "." &&
+                  tokAt(bk + 2)?.type === "ident" &&
+                  tokAt(bk + 3)?.value === "=" &&
+                  tokAt(bk + 4)?.value === "new" &&
+                  tokAt(bk + 5)?.type === "ident" &&
+                  tokAt(bk + 6)?.value === "("
+                ) {
+                  const fName = tokAt(bk + 2).value;
+                  const targetCls = tokAt(bk + 5).value;
+                  const aOpen = bk + 6;
+                  const aClose = findMatchingClose(aOpen, "(", ")");
+                  let bUrl = null;
+                  if (aOpen + 1 === aClose) bUrl = "";
+                  else if (tokAt(aOpen + 1)?.type === "string" && aOpen + 2 === aClose) bUrl = tokAt(aOpen + 1).value;
+                  else if (tokAt(aOpen + 1)?.type === "ident" && aOpen + 2 === aClose && ctorDefaults.has(tokAt(aOpen + 1).value)) {
+                    bUrl = ctorDefaults.get(tokAt(aOpen + 1).value);
+                  }
+                  if (bUrl !== null) {
+                    const impDet = fbImportedDetails.get(targetCls);
+                    fieldInstances.set(fName, {
+                      className: targetCls,
+                      importSpec: impDet?.rawSpec || null,
+                      importedName: impDet?.importSymbol || null,
+                      importLine: impDet?.importLine || null,
+                      baseUrl: bUrl,
+                    });
+                  }
+                }
+              }
+            } else {
+              methodBodies.push({ mName, paramNames, bOpen: mBodyOpen, bClose: mBodyClose });
+            }
+            ci = mBodyClose + 1;
+            continue;
+          }
+        }
+        ci += 1;
+      }
+
+      // Pass 1: direct fetch(...) wrappers on methods
+      for (const mb of methodBodies) {
+        for (let bk = mb.bOpen + 1; bk < mb.bClose; bk += 1) {
+          if (tokens[bk].value === "fetch" && tokAt(bk + 1)?.value === "(") {
+            const fpClose = findMatchingClose(bk + 1, "(", ")");
+            // Check pathParam inside fetch arg0 (either `path` or `this.<helper>(path, ...)`)
+            let pathParamIdx = -1;
+            if (tokAt(bk + 2)?.type === "ident" && tokAt(bk + 3)?.value === ",") {
+              pathParamIdx = mb.paramNames.indexOf(tokAt(bk + 2).value);
+            } else if (tokAt(bk + 2)?.value === "this" && tokAt(bk + 3)?.value === "." && tokAt(bk + 5)?.value === "(") {
+              const hpOpen = bk + 5;
+              if (tokAt(hpOpen + 1)?.type === "ident") pathParamIdx = mb.paramNames.indexOf(tokAt(hpOpen + 1).value);
+            }
+            if (pathParamIdx !== -1) {
+              let fixedMethod = null;
+              let methodParamIdx = -1;
+              for (let mk = bk + 2; mk < fpClose; mk += 1) {
+                if (tokens[mk].value === "method") {
+                  if (tokAt(mk + 1)?.value === ":") {
+                    if (tokAt(mk + 2)?.type === "string") fixedMethod = tokAt(mk + 2).value.toUpperCase();
+                    else if (tokAt(mk + 2)?.type === "ident") methodParamIdx = mb.paramNames.indexOf(tokAt(mk + 2).value);
+                  } else if (tokAt(mk - 1)?.value === "{" || tokAt(mk - 1)?.value === ",") {
+                    methodParamIdx = mb.paramNames.indexOf("method");
+                  }
+                }
+              }
+              if (fixedMethod || methodParamIdx !== -1) {
+                wrappers.set(mb.mName, { pathParamIdx, methodParamIdx, fixedMethod });
+                break;
+              }
+            }
+          }
+        }
+      }
+      // Pass 2: 1-hop forwarding this.request("GET", path) -> wrappers
+      for (const mb of methodBodies) {
+        if (wrappers.has(mb.mName)) continue;
+        for (let bk = mb.bOpen + 1; bk < mb.bClose; bk += 1) {
+          if (tokens[bk].value === "this" && tokAt(bk + 1)?.value === "." && tokAt(bk + 2)?.type === "ident") {
+            const tw = wrappers.get(tokAt(bk + 2).value);
+            if (!tw) continue;
+            const callOpen = skipTypeArgs(bk + 3);
+            if (tokAt(callOpen)?.value !== "(") continue;
+            const callClose = findMatchingClose(callOpen, "(", ")");
+            // Collect top-level args inside this.<tw>(...)
+            const argStarts = [callOpen + 1];
+            let ad = 0;
+            for (let ak = callOpen + 1; ak < callClose; ak += 1) {
+              const av = tokens[ak].value;
+              if (av === "(" || av === "{" || av === "[") ad += 1;
+              else if ((av === ")" || av === "}" || av === "]") && ad > 0) ad -= 1;
+              else if (av === "," && ad === 0) argStarts.push(ak + 1);
+            }
+            const pTok = tokAt(argStarts[tw.pathParamIdx]);
+            const localPathIdx = pTok?.type === "ident" ? mb.paramNames.indexOf(pTok.value) : -1;
+            let fixedMethod = tw.fixedMethod;
+            if (!fixedMethod && tw.methodParamIdx >= 0) {
+              const mTok = tokAt(argStarts[tw.methodParamIdx]);
+              if (mTok?.type === "string" && fbHttpMethods.has(mTok.value.toLowerCase())) fixedMethod = mTok.value.toUpperCase();
+            }
+            if (localPathIdx !== -1 && fixedMethod) {
+              wrappers.set(mb.mName, { pathParamIdx: localPathIdx, methodParamIdx: -1, fixedMethod });
+              break;
+            }
+          }
+        }
+      }
+      if (wrappers.size > 0) {
+        fbHttpWrapperClasses.set(clsName, {
+          name: clsName,
+          exported: isExported,
+          methods: Object.fromEntries(wrappers.entries()),
+        });
+      }
+      // Pass 3: extract this.<field>.<method>(...) calls inside class methods using fieldInstances
+      if (fieldInstances.size > 0) {
+        for (const mb of methodBodies) {
+          for (let bk = mb.bOpen + 1; bk < mb.bClose; bk += 1) {
+            if (
+              tokens[bk].value === "this" &&
+              tokAt(bk + 1)?.value === "." &&
+              tokAt(bk + 2)?.type === "ident" &&
+              tokAt(bk + 3)?.value === "." &&
+              tokAt(bk + 4)?.type === "ident"
+            ) {
+              const fi = fieldInstances.get(tokAt(bk + 2).value);
+              const cmName = tokAt(bk + 4).value;
+              const cmOpen = skipTypeArgs(bk + 5);
+              if (fi && tokAt(cmOpen)?.value === "(" && fbWrapperHttpCalls.length < 256) {
+                const pat0 = extractFbUrlPat(cmOpen);
+                if (pat0 !== null) {
+                  fbWrapperHttpCalls.push({
+                    ...fi,
+                    methodName: cmName,
+                    argPatterns: [pat0],
+                    line: tokens[bk].line,
+                    col: tokens[bk].column,
+                    ownerId: `entry:${fileRel}:__module__`,
+                    ownerName: `${clsName}.${mb.mName}`,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback literal DOM events: qs<T>("#sel")?.addEventListener("evt", ...) or const x = qs("#sel"); x?.addEventListener("evt", ...)
+  const fbDomQueryVars = new Map();
+  for (let i = 0; i < n; i += 1) {
+    const t = tokens[i];
+    if (t.type !== "ident") continue;
+    // Detect `const v = qs<T>("#sel")` or `document.querySelector("#sel")` or `document.getElementById("id")`
+    if ((t.value === "const" || t.value === "let" || t.value === "var") && tokAt(i + 1)?.type === "ident" && tokAt(i + 2)?.value === "=") {
+      const vName = tokAt(i + 1).value;
+      const rhsStart = i + 3;
+      const cal = tokAt(rhsStart);
+      if (cal?.type === "ident") {
+        if (cal.value === "document" && tokAt(rhsStart + 1)?.value === "." && (tokAt(rhsStart + 2)?.value === "querySelector" || tokAt(rhsStart + 2)?.value === "getElementById") && tokAt(rhsStart + 3)?.value === "(" && tokAt(rhsStart + 4)?.type === "string" && tokAt(rhsStart + 5)?.value === ")") {
+          const isId = tokAt(rhsStart + 2).value === "getElementById";
+          const lit = tokAt(rhsStart + 4).value.trim();
+          const sel = isId ? (/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(lit) ? `#${lit}` : null) : lit;
+          if (sel) fbDomQueryVars.set(vName, { verifiedDirect: true, selector: sel });
+        } else {
+          const pOpen = skipTypeArgs(rhsStart + 1);
+          if (tokAt(pOpen)?.value === "(" && tokAt(pOpen + 1)?.type === "string" && tokAt(pOpen + 2)?.value === ")") {
+            const det = fbImportedDetails.get(cal.value);
+            if (det) fbDomQueryVars.set(vName, { verifiedDirect: false, importSpec: det.rawSpec, importedName: det.importSymbol, importLine: det.importLine, rawSelector: tokAt(pOpen + 1).value.trim() });
+            else if (fbDomSelectorHelpers.has(cal.value)) {
+              const h = fbDomSelectorHelpers.get(cal.value);
+              const lit = tokAt(pOpen + 1).value.trim();
+              fbDomQueryVars.set(vName, { verifiedDirect: true, selector: h.kind === "id_lookup" ? `#${lit}` : lit });
+            }
+          }
+        }
+      }
+      continue;
+    }
+    // Reassignment invalidates variable DOM query tracking
+    if (tokAt(i + 1)?.value === "=" && fbDomQueryVars.has(t.value) && tokAt(i - 1)?.value !== ".") {
+      fbDomQueryVars.delete(t.value);
+      continue;
+    }
+    // `<callee>(lit)?.addEventListener("evt", ...)` or `<var>?.addEventListener("evt", ...)`
+    if (t.value === "addEventListener" && (tokAt(i - 1)?.value === "." || tokAt(i - 1)?.value === "?.") && tokAt(i + 1)?.value === "(" && tokAt(i + 2)?.type === "string" && fbDomEvents.length < 128) {
+      const evtName = tokAt(i + 2).value.trim();
+      if (!evtName || !/^[A-Za-z][A-Za-z0-9:._-]*$/.test(evtName)) continue;
+      let domQ = null;
+      if (tokAt(i - 2)?.type === "ident") {
+        domQ = fbDomQueryVars.get(tokAt(i - 2).value) || null;
+      } else if (tokAt(i - 2)?.value === ")" && tokAt(i - 3)?.type === "string" && tokAt(i - 4)?.value === "(") {
+        const rawSel = tokAt(i - 3).value.trim();
+        let calIdx = i - 5;
+        if (tokAt(calIdx)?.value === ">") {
+          let gd = 1;
+          calIdx -= 1;
+          while (calIdx >= 0 && gd > 0) {
+            if (tokens[calIdx].value === ">") gd += 1;
+            else if (tokens[calIdx].value === "<") gd -= 1;
+            calIdx -= 1;
+          }
+        }
+        const calTok = tokAt(calIdx);
+        if (calTok?.type === "ident") {
+          if (tokAt(calIdx - 1)?.value === "." && tokAt(calIdx - 2)?.value === "document" && (calTok.value === "querySelector" || calTok.value === "getElementById")) {
+            domQ = { verifiedDirect: true, selector: calTok.value === "getElementById" ? `#${rawSel}` : rawSel };
+          } else {
+            const det = fbImportedDetails.get(calTok.value);
+            if (det) domQ = { verifiedDirect: false, importSpec: det.rawSpec, importedName: det.importSymbol, importLine: det.importLine, rawSelector: rawSel };
+            else if (fbDomSelectorHelpers.has(calTok.value)) {
+              const h = fbDomSelectorHelpers.get(calTok.value);
+              domQ = { verifiedDirect: true, selector: h.kind === "id_lookup" ? `#${rawSel}` : rawSel };
+            }
+          }
+        }
+      }
+      if (domQ) {
+        fbDomEvents.push({
+          ...domQ,
+          eventName: evtName,
+          line: t.line,
+          col: t.column,
+          ownerId: `entry:${fileRel}:__module__`,
+          ownerName: "__module__",
+        });
+      }
+    }
+  }
+
   const callableDefsSorted = defs
     .filter((d) => (d.kind === "function" || d.kind === "method" || d.kind === "nested_function") && !d.isDeclaration)
     .sort((a, b) => (a.line || 0) - (b.line || 0));
@@ -3757,7 +4171,7 @@ function parseJsFile(fileRel, text, options = {}) {
       item.ownerName = best.qualname;
     }
   };
-  for (const list of [fbInt.routes, fbInt.httpRequests, fbInt.subprocesses, fbInt.nativeLoads]) {
+  for (const list of [fbInt.routes, fbInt.httpRequests, fbInt.subprocesses, fbInt.nativeLoads, fbDomEvents, fbWrapperHttpCalls]) {
     for (const item of list) assignFallbackOwner(item);
   }
 
@@ -3779,6 +4193,10 @@ function parseJsFile(fileRel, text, options = {}) {
     mainGuardLine,
     hasDynamicExports,
     webNavRefs: fallbackWebNavRefs,
+    domEvents: fbDomEvents,
+    domSelectorHelpers: Array.from(fbDomSelectorHelpers.values()),
+    httpWrapperClasses: Array.from(fbHttpWrapperClasses.values()),
+    wrapperHttpCalls: fbWrapperHttpCalls,
     servedMounts: fallbackServedMounts,
     integrationRefs: fbInt,
   };
@@ -3795,5 +4213,6 @@ module.exports = {
   NODE_BUILTINS,
   tokenizeJs,
   buildJsModuleResolver,
+  readTsConfigMerged,
   parseJsFile,
 };

@@ -2,7 +2,9 @@ const { matchProviderSymbol, selectPreparedSymbol, sameProviderSite, providerSit
 const fs = require("fs");
 const { groupProviderCallRanges } = require("./providerCallRanges");
 const path = require("path");
-const { toPosixRel, uriToFsPath, isSafeWorkspaceRegularFile } = require("./languageRouter");
+const { toPosixRel, uriToFsPath, isSafeWorkspaceRegularFile, createWsBucketAdder } = require("./languageRouter");
+const { execWithWait, flattenProviderSymbols, makePos, makeUri, safeExec, stripInternalStepRefs, syncCallableCalls } = require("./providerRuntime");
+const { trackFileQueue } = require("./scanProgress");
 const {
   MAX_JAVA_READ_BYTES,
   MAX_JAVA_TOKENS,
@@ -20,87 +22,6 @@ const DEFAULT_JAVA_PROVIDER_FILES_BUDGET = 150;
 const DEFAULT_JAVA_DEF_BUDGET = 120;
 const DEFAULT_JAVA_CH_BUDGET = 80;
 const DEFAULT_JAVA_REF_BUDGET = 40;
-
-const makePos = (vscode, l, c) => (vscode?.Position ? new vscode.Position(l, c) : { line: l, character: c });
-const makeUri = (vscode, fsPath) =>
-  vscode?.Uri?.file ? vscode.Uri.file(fsPath) : { scheme: "file", fsPath, path: fsPath.replace(/\\/g, "/") };
-
-async function safeExec(vscode, command, ...args) {
-  const optArg =
-    args.length > 0 && args[args.length - 1] && args[args.length - 1].__providerRuntime
-      ? args.pop()
-      : null;
-  const runtime = optArg ? optArg.__providerRuntime : null;
-  const skipCache = Boolean(optArg && optArg.skipCache);
-  if (runtime) {
-    if (command === "vscode.executeDocumentSymbolProvider" && args[0]) {
-      return runtime.getDocumentSymbols(uriToFsPath(args[0]), { uri: args[0], skipCache });
-    }
-    if (command === "vscode.executeDefinitionProvider" && args[0] && args[1]) {
-      return runtime.getDefinitionLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
-    }
-    if (command === "vscode.executeImplementationProvider" && args[0] && args[1]) {
-      return runtime.getImplementationLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
-    }
-    if (command === "vscode.executeReferenceProvider" && args[0] && args[1]) {
-      return runtime.getReferenceLocations(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0], skipCache });
-    }
-    if (command === "vscode.prepareCallHierarchy" && args[0] && args[1]) {
-      return runtime.prepareCallHierarchy(uriToFsPath(args[0]), args[1].line, args[1].character, { uri: args[0] });
-    }
-    if (command === "vscode.provideOutgoingCalls" && args[0]) {
-      return runtime.provideOutgoingCalls(args[0]);
-    }
-  }
-  if (!vscode?.commands?.executeCommand) return { ok: false, result: null };
-  try {
-    return { ok: true, result: await vscode.commands.executeCommand(command, ...args) };
-  } catch (err) {
-    return { ok: false, result: null, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-function flattenJavaProviderSymbols(rawSyms, vscode) {
-  const sk = (vscode && vscode.SymbolKind) || {};
-  const fnKinds = new Set([sk.Function ?? 11, sk.Method ?? 5, sk.Constructor ?? 8]);
-  const clsKinds = new Set([sk.Class ?? 4, sk.Struct ?? 22, sk.Interface ?? 10, sk.Enum ?? 9]);
-  const out = [];
-
-  function walk(list, parentName = null) {
-    if (!Array.isArray(list)) return;
-    for (const sym of list) {
-      if (!sym) continue;
-      const range = sym.range || sym.location?.range;
-      const sel = sym.selectionRange || range;
-      if (range?.start) {
-        const line = range.start.line + 1;
-        const endLine = range.end ? Math.max(line, range.end.line + 1) : line;
-        const selLine = sel?.start ? sel.start.line + 1 : line;
-        const selCol = sel?.start ? sel.start.character + 1 : 1;
-        const rawName = String(sym.name || "").trim();
-        const parenIdx = rawName.indexOf("(");
-        const baseName = (parenIdx !== -1 ? rawName.slice(0, parenIdx) : rawName).trim();
-        if (baseName && (fnKinds.has(sym.kind) || clsKinds.has(sym.kind))) {
-          out.push({
-            rawName,
-            name: baseName,
-            kind: clsKinds.has(sym.kind) ? "type" : "callable",
-            line,
-            endLine,
-            selectionLine: selLine,
-            selectionColumn: selCol,
-            containerName: parentName || sym.containerName || null,
-          });
-        }
-        if (Array.isArray(sym.children) && sym.children.length > 0) {
-          walk(sym.children, clsKinds.has(sym.kind) ? baseName : parentName);
-        }
-      }
-    }
-  }
-  walk(rawSyms, null);
-  return out;
-}
 
 function collectCallsFromSteps(stepList, out = []) {
   for (const s of stepList || []) {
@@ -772,6 +693,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
               call: {
                 target: hStep.label,
                 status: hStep.status,
+                column: hStep.column,
                 targetCallableId: hStep.targetDefId,
                 targetFile: hStep.targetFile,
                 targetLine: hStep.targetLine,
@@ -862,19 +784,16 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
     for (const rel of orderedFiles.slice(0, providerFileBudget)) {
       if (shouldCancel()) throw new Error("Scan cancelled");
       const info = fileInfos.get(rel);
-      let symRes = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime });
-      if (!checkedWait && symRes.ok && (!Array.isArray(symRes.result) || symRes.result.length === 0) && providerWaitMs > 0 && info.parsed.defs.length > 0) {
-        const deadline = Date.now() + providerWaitMs;
-        while (Date.now() < deadline && !shouldCancel()) {
-          await new Promise((r) => setTimeout(r, 250));
-          symRes = await safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime, skipCache: true });
-          if (symRes.ok && Array.isArray(symRes.result) && symRes.result.length > 0) break;
-        }
-      }
+      let symRes = await execWithWait(
+        !checkedWait && info.parsed.defs.length > 0 ? providerWaitMs : 0,
+        shouldCancel,
+        (skip) => safeExec(vscode, "vscode.executeDocumentSymbolProvider", info.uri, { __providerRuntime: runtime, skipCache: skip }),
+        (r) => Array.isArray(r.result) && r.result.length > 0
+      );
       checkedWait = true;
       if (symRes.ok && Array.isArray(symRes.result) && symRes.result.length > 0) {
         providerSymbolsFiles += 1;
-        const flat = flattenJavaProviderSymbols(symRes.result, vscode);
+        const flat = flattenProviderSymbols(symRes.result, vscode, { stripSignature: true });
         for (const ps of flat) {
           const hit = info.parsed.defs.find(
             (d) => (d.name === ps.name || d.qualname.endsWith(`.${ps.name}`)) && Math.abs(d.line - ps.line) <= 1
@@ -907,6 +826,9 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
         ) {
           const pri = (activeFileRel && rel === activeFileRel ? 0 : 10) + 3;
           enrichCandidates.push({ step: s, ownerDef, rel, pri, checkOverrideOnly: true });
+        } else if (s.kind === "call" && s.status === "resolved" && !s.ambiguous) {
+          const pri = activeFileRel && rel === activeFileRel ? 20 : 30;
+          enrichCandidates.push({ step: s, ownerDef, rel, pri, checkOverrideOnly: false });
         }
       }
     };
@@ -966,26 +888,6 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
         : abstractTarget;
       return { target, ambiguous, sawExternal, sawInterfaceOrAbstract, candidateNames,
         exactTargets: [...new Set(exactTargets)], concreteCount: concreteTargets.length };
-    };
-
-    const syncCallableCalls = (conv) => {
-      const walkSync = (list) => {
-        for (const cs of list || []) {
-          if (cs.kind === "branch") {
-            for (const arm of cs.branches || []) walkSync(arm.steps);
-          } else if (cs.kind === "callback") {
-            walkSync(cs.steps);
-          } else if (cs._hStepRef && cs.call) {
-            cs.call.status = cs._hStepRef.status;
-            cs.call.target = cs._hStepRef.targetName || cs._hStepRef.label || cs.call.target;
-            cs.call.targetCallableId = cs._hStepRef.targetDefId || null;
-            cs.call.targetFile = cs._hStepRef.targetFile || null;
-            cs.call.targetLine = cs._hStepRef.targetLine || null;
-            cs.call.targetColumn = cs._hStepRef.targetColumn || null;
-          }
-        }
-      };
-      walkSync(conv?.callableSteps);
     };
 
     let defQueries = 0;
@@ -1062,6 +964,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
 
       if (resolved.ambiguous) {
         st.ambiguous = true;
+        st.targetDefId = st.targetFile = st.targetLine = st.targetColumn = st.targetName = null;
         st.status = directDefinitionTargets.length > 1 ? "dynamic" : "unresolved";
         if (directDefinitionTargets.length > 1) {
           st.candidateDefIds = directDefinitionTargets;
@@ -1069,6 +972,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
         }
         st.detail = `Ambiguous / polymorphic target (${resolved.candidateNames.slice(0, 3).join(", ")}) — preserved without guessing`;
       } else if (resolved.target && !resolved.target.isAbstract && !resolved.target.isDeclaration) {
+        if (st.status === "resolved" && st.targetDefId === resolved.target.id) continue;
         st.status = "resolved";
         st.targetDefId = resolved.target.id;
         st.targetFile = resolved.target.file;
@@ -1080,6 +984,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
         providerDefUpgrades += 1;
       } else if (resolved.sawExternal && !resolved.target) {
         st.status = "external";
+        st.targetDefId = st.targetFile = st.targetLine = st.targetColumn = st.targetName = null;
         st.detail = "External JDK / Maven / Gradle dependency (VS Code Java provider)";
         providerDefUpgrades += 1;
       }
@@ -1092,8 +997,19 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
       )
     );
     if (callDefs.length > chBudget) providerChBudgetHit = true;
+    // The reference pass below can still resolve open calls in any file. Files that
+    // have some finish with the whole group. All others finish here.
+    const hasOpenCalls = (rel) =>
+      fileInfos.get(rel).parsed.defs.some((d) =>
+        resolvedStepsByDefId.get(d.id)?.hierSteps.some((s) => s.kind === "call" && s.status === "unresolved" && !s.ambiguous));
+    const fileQueue = trackFileQueue(
+      options.onFilesDone && ((files) => options.onFilesDone(files.filter((rel) => !hasOpenCalls(rel)))),
+      orderedFiles,
+      callDefs.slice(0, chBudget).map((d) => d.file)
+    );
     for (const def of callDefs.slice(0, chBudget)) {
       if (shouldCancel()) throw new Error("Scan cancelled");
+      fileQueue.start(def.file);
       const info = fileInfos.get(def.file);
       const prep = await safeExec(vscode, "vscode.prepareCallHierarchy", info.uri, makePos(vscode, def.line - 1, (def.selectionColumn || 1) - 1), { __providerRuntime: runtime });
       if (!prep.ok || !Array.isArray(prep.result) || prep.result.length === 0) continue;
@@ -1152,55 +1068,24 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
             }
             continue;
           }
-          const hasAmbiguousAtLine = conv.hierSteps.some(
-            (s) => s.kind === "call" && s.ambiguous && sameProviderSite(s, r, info.lines)
+          const siteStep = conv.hierSteps.find(
+            (s) => s.kind === "call" && sameProviderSite(s, r, info.lines)
           );
-          if (hasAmbiguousAtLine) continue;
-          const already = conv.hierSteps.some(
-            (s) => s.kind === "call" && s.status === "resolved" && s.targetDefId === targetDef.id && sameProviderSite(s, r, info.lines)
-          );
-          if (!already) {
-            // Upgrade superclass target to concrete subclass override on same line if Call Hierarchy proves the override
-            const baseStepMatch = conv.hierSteps.find((s) => {
-              if (s.kind !== "call" || s.status !== "resolved" || (s.line || 0) !== callLine || !s.targetDefId) return false;
-              const prevMember = memberById.get(s.targetDefId);
-              return Boolean(
-                prevMember &&
-                targetDef.parentId &&
-                prevMember.parentId &&
-                prevMember.name === targetDef.name &&
-                isAncestorType(prevMember.parentId, targetDef.parentId) &&
-                !s._rawCall?.isSuper
-              );
-            });
-            if (baseStepMatch) {
-              baseStepMatch.targetDefId = targetDef.id;
-              baseStepMatch.targetFile = targetDef.file;
-              baseStepMatch.targetLine = targetDef.line;
-              baseStepMatch.targetColumn = targetDef.selectionColumn || 1;
-              baseStepMatch.targetName = targetDef.qualname;
-              baseStepMatch.label = targetDef.qualname;
-              baseStepMatch.detail = `VS Code Java Call Hierarchy override -> ${targetDef.file}:L${targetDef.line}`;
-              providerChUpgrades += 1;
-              chMutated = true;
-              continue;
-            }
-            const unresMatch = conv.hierSteps.find(
-              (s) => s.kind === "call" && s.status === "unresolved" && !s.ambiguous && sameProviderSite(s, r, info.lines)
-            );
-            if (unresMatch) {
-              unresMatch.providerCallRange = r;
-              unresMatch.status = "resolved";
-              unresMatch.targetDefId = targetDef.id;
-              unresMatch.targetFile = targetDef.file;
-              unresMatch.targetLine = targetDef.line;
-              unresMatch.targetColumn = targetDef.selectionColumn || 1;
-              unresMatch.targetName = targetDef.qualname;
-              unresMatch.label = targetDef.qualname;
-              unresMatch.detail = `VS Code Java Call Hierarchy -> ${targetDef.file}:L${targetDef.line}`;
-              providerChUpgrades += 1;
-              chMutated = true;
-            } else if (conv.hierSteps.length < MAX_JAVA_STEPS_PER_DEF) {
+          if (siteStep) {
+            if (siteStep.ambiguous || siteStep.status === "dynamic") continue;
+            if (siteStep.status === "resolved" && siteStep.targetDefId === targetDef.id) continue;
+            siteStep.providerCallRange = r;
+            siteStep.status = "resolved";
+            siteStep.targetDefId = targetDef.id;
+            siteStep.targetFile = targetDef.file;
+            siteStep.targetLine = targetDef.line;
+            siteStep.targetColumn = targetDef.selectionColumn || 1;
+            siteStep.targetName = targetDef.qualname;
+            siteStep.label = targetDef.qualname;
+            siteStep.detail = `VS Code Java Call Hierarchy -> ${targetDef.file}:L${targetDef.line}`;
+            providerChUpgrades += 1;
+            chMutated = true;
+          } else if (conv.hierSteps.length < MAX_JAVA_STEPS_PER_DEF) {
               const addedH = {
                 kind: "call",
                 line: callLine,
@@ -1235,7 +1120,6 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
               });
               providerChUpgrades += 1;
               chMutated = true;
-            }
           }
         }
       }
@@ -1248,6 +1132,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
         );
       }
     }
+    fileQueue.finish();
 
     // 4. Bounded ReferenceProvider verification for remaining unresolved calls
     const hasRemainingUnresolved = Array.from(resolvedStepsByDefId.values()).some((conv) =>
@@ -1320,27 +1205,7 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
   // Build workspace edges, internal nodes/edges, unknownCalls, outputs, and hierarchy
   const incomingByFile = new Map();
   const wsEdgeBuckets = new Map();
-  const addWsBucket = (source, target, kind, status, sym, line, detail) => {
-    if (!source || !target || source === target) return;
-    if (!incomingByFile.has(target)) incomingByFile.set(target, new Set());
-    incomingByFile.get(target).add(source);
-    const key = `${source}->${target}:${kind}`;
-    if (!wsEdgeBuckets.has(key)) {
-      wsEdgeBuckets.set(key, {
-        id: `ws:java:${kind}:${source}->${target}`,
-        source,
-        target,
-        kind,
-        status: status || "resolved",
-        symbols: [],
-        lines: [],
-        detail: detail || `${kind} from ${source} to ${target}`,
-      });
-    }
-    const b = wsEdgeBuckets.get(key);
-    if (sym && !b.symbols.includes(sym)) b.symbols.push(sym);
-    if (Number.isInteger(line) && !b.lines.includes(line)) b.lines.push(line);
-  };
+  const addWsBucket = createWsBucketAdder(wsEdgeBuckets, incomingByFile, "ws:java");
 
   const filesOutput = [];
   const definitionsOut = [];
@@ -1398,18 +1263,6 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
       }
     }
 
-    const stripRawCalls = (list) =>
-      (list || []).map((s) => {
-        if (s.kind === "branch") {
-          return { ...s, branches: (s.branches || []).map((arm) => ({ label: arm.label, steps: stripRawCalls(arm.steps) })) };
-        }
-        if (s.kind === "callback") {
-          return { ...s, steps: stripRawCalls(s.steps) };
-        }
-        const { _rawCall, _hStepRef, ...rest } = s;
-        return rest;
-      });
-
     for (const def of info.parsed.defs) {
       if (def.kind === "class" || def.kind === "interface" || def.kind === "enum") {
         const classMethods = (membersByTypeId.get(def.id) || []).map((m) => m.name);
@@ -1465,8 +1318,8 @@ async function analyzeJavaWorkspace(workspaceRoot, javaFiles, options = {}) {
       }
 
       const conv = resolvedStepsByDefId.get(def.id) || { hierSteps: [], callableSteps: [] };
-      const cleanHier = stripRawCalls(conv.hierSteps);
-      const cleanCallable = stripRawCalls(conv.callableSteps);
+      const cleanHier = stripInternalStepRefs(conv.hierSteps);
+      const cleanCallable = stripInternalStepRefs(conv.callableSteps);
       const calls = collectCallsFromSteps(cleanHier);
 
       components.push({

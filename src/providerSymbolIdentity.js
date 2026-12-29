@@ -38,14 +38,17 @@ function selectPreparedSymbol(items, def, uriToPath, expectedPath) {
 function providerSiteNamesSymbol(lines, range, def) {
   const a = range?.start, b = range?.end;
   if (!a || !b || a.line !== b.line || !lines?.[a.line]) return false;
-  const token = lines[a.line].slice(a.character, b.character).trim().replace(/\s*\(.*$/, "").split(/::|\./).pop();
-  return token === (def.shortName || def.name);
+  const raw = lines[a.line].slice(a.character, b.character).trim().replace(/\s*\(.*$/, "");
+  const clean = /^operator\b/.test(raw) ? raw : raw.replace(/<[^<>]*>$/, "");
+  const token = clean.trim().split(/::|\./).pop();
+  const expected = def.shortName || def.name;
+  return token === expected || token.normalize("NFKC") === expected;
 }
 function callProbePosition(lines, line, column) {
   const text = lines?.[line - 1];
   if (typeof text !== "string" || !Number.isInteger(column) || column < 1) return null;
   const tail = text.slice(column - 1);
-  const match = /^(?:\s*)(?:new\s+)?(?:[A-Za-z_$][\w$]*\s*(?:\.|::)\s*)*([A-Za-z_$][\w$]*)\s*\(/.exec(tail);
+  const match = /^(?:\s*)(?:new\s+)?(?:[\p{L}_$][\p{L}\p{N}_$]*\s*(?:\.|::)\s*)*([\p{L}_$][\p{L}\p{N}_$]*)\s*\(/u.exec(tail);
   if (!match) return null;
   return { line: line - 1, character: column - 1 + match[0].lastIndexOf(match[1]) };
 }

@@ -202,7 +202,7 @@ function createHost(options = {}) {
     Error,
     require: (id) => (id === "vscode" ? vscode : id === "./src/analyzerRunner" ? analyzer : load(id)),
   });
-  mod.exports.activate({ extensionPath: path.dirname(entry), subscriptions });
+  mod.exports.activate({ extensionPath: path.dirname(entry), subscriptions, globalState: options.globalState });
 
   return {
     commands,
@@ -248,6 +248,23 @@ test("a loose Python file keeps its root on refresh and the map command exits fi
   assert.equal(messages.at(-1).navigation.view, "workspace");
 });
 
+test("wires default to Detailed and an explicit saved choice is kept", async () => {
+  const store = new Map();
+  const globalState = { get: (key) => store.get(key), update: async (key, value) => { store.set(key, value); } };
+  const open = async () => {
+    const host = createHost({ globalState });
+    host.commands["circuitlens.openWorkspaceMap"]();
+    const ready = host.panel.receive({ type: "ready" });
+    host.scans.shift()();
+    await ready;
+    return host;
+  };
+  const first = await open();
+  assert.equal(first.messages.at(-1).wireMode, "detailed");
+  await first.panel.receive({ type: "setWireMode", wireMode: "simple" });
+  assert.equal((await open()).messages.at(-1).wireMode, "simple");
+});
+
 test("typing coalesces invalidation and closing cancels the pending rescan", async () => {
   const host=createHost();
   host.commands["circuitlens.openWorkspaceMap"]();
@@ -271,9 +288,11 @@ test("typing coalesces invalidation and closing cancels the pending rescan", asy
 });
 
 test("late scans cannot overwrite a newer result or post to a disposed panel", async () => {
-  const { commands, scans, panel, messages } = createHost();
+  const { commands, scans, panel, messages, emitTextChange, makeUri, root } = createHost();
   commands["circuitlens.openWorkspaceMap"]();
   const first = panel.receive({ type: "ready" });
+  // A source edit retires the running scan. A plain Rescan during a scan is ignored.
+  emitTextChange(makeUri(path.join(root, "main.py")));
   const second = panel.receive({ type: "refresh" });
   scans[1]();
   await second;

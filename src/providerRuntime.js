@@ -760,6 +760,7 @@ class ProviderRuntime {
       if (files.length === 0) continue;
       const status = await this.evaluateLanguageReadiness(lang, files, workspaceRoot, options);
       results[lang] = status;
+      options.onLanguageChecked?.();
       if (status.ready) {
         activeLanguages.push(lang);
       } else {
@@ -771,13 +772,159 @@ class ProviderRuntime {
   }
 }
 
+const makePos = (vscode, l, c) => (vscode?.Position ? new vscode.Position(l, c) : { line: l, character: c });
+const makeUri = (vscode, fsPath) =>
+  vscode?.Uri?.file ? vscode.Uri.file(fsPath) : { scheme: "file", fsPath, path: String(fsPath).replace(/\\/g, "/") };
+
+const RUNTIME_METHOD_BY_CMD = {
+  "vscode.executeDocumentSymbolProvider": (rt, a, o) => rt.getDocumentSymbols(uriToFsPath(a[0]), { uri: a[0], skipCache: o.skipCache }),
+  "vscode.executeDefinitionProvider": (rt, a, o) => a[1] && rt.getDefinitionLocations(uriToFsPath(a[0]), a[1].line, a[1].character, { uri: a[0], skipCache: o.skipCache }),
+  "vscode.executeTypeDefinitionProvider": (rt, a, o) => a[1] && rt.getTypeDefinitionLocations(uriToFsPath(a[0]), a[1].line, a[1].character, { uri: a[0], skipCache: o.skipCache }),
+  "vscode.executeImplementationProvider": (rt, a, o) => a[1] && rt.getImplementationLocations(uriToFsPath(a[0]), a[1].line, a[1].character, { uri: a[0], skipCache: o.skipCache }),
+  "vscode.executeReferenceProvider": (rt, a, o) => a[1] && rt.getReferenceLocations(uriToFsPath(a[0]), a[1].line, a[1].character, { uri: a[0], skipCache: o.skipCache }),
+  "vscode.prepareCallHierarchy": (rt, a) => a[1] && rt.prepareCallHierarchy(uriToFsPath(a[0]), a[1].line, a[1].character, { uri: a[0] }),
+  "vscode.provideOutgoingCalls": (rt, a) => rt.provideOutgoingCalls(a[0]),
+};
+
+async function safeExec(vscode, command, ...args) {
+  const optArg = args.length > 0 && args[args.length - 1] && args[args.length - 1].__providerRuntime
+    ? args.pop()
+    : null;
+  const runtime = optArg ? optArg.__providerRuntime : null;
+  const skipCache = Boolean(optArg && optArg.skipCache);
+  const handler = runtime && args[0] ? RUNTIME_METHOD_BY_CMD[command] : null;
+  if (handler) {
+    const res = handler(runtime, args, { skipCache });
+    if (res) return res;
+  }
+  if (!vscode?.commands?.executeCommand) return { ok: false, result: null };
+  try {
+    return { ok: true, result: await vscode.commands.executeCommand(command, ...args) };
+  } catch (err) {
+    return { ok: false, result: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function flattenProviderSymbols(rawSyms, vscode, options = {}) {
+  const sk = (vscode && vscode.SymbolKind) || {};
+  const fnKinds = new Set([sk.Function ?? 11, sk.Method ?? 5, sk.Constructor ?? 8]);
+  const clsKinds = new Set([sk.Class ?? 4, sk.Struct ?? 22, sk.Interface ?? 10, sk.Enum ?? 9]);
+  const typeKinds = options.includeTypes ? new Set([sk.Interface ?? 10, sk.Enum ?? 9, sk.TypeParameter ?? 25]) : null;
+  const out = [];
+
+  function walk(list, parentName = null) {
+    if (!Array.isArray(list)) return;
+    for (const sym of list) {
+      if (!sym) continue;
+      const range = sym.range || sym.location?.range;
+      const sel = sym.selectionRange || range;
+      if (range?.start) {
+        const line = range.start.line + 1;
+        const endLine = range.end ? Math.max(line, range.end.line + 1) : line;
+        const selLine = sel?.start ? sel.start.line + 1 : line;
+        const selCol = sel?.start ? sel.start.character + 1 : 1;
+        const rawName = String(sym.name || "").trim();
+        let name = rawName;
+        if (options.stripSignature) {
+          const parenIdx = rawName.indexOf("(");
+          name = (parenIdx !== -1 ? rawName.slice(0, parenIdx) : rawName).trim();
+        } else {
+          name = rawName.replace(/\(\)$/, "").trim();
+        }
+        if (name && (fnKinds.has(sym.kind) || clsKinds.has(sym.kind) || (typeKinds && typeKinds.has(sym.kind)))) {
+          out.push({
+            rawName,
+            name,
+            kind: !options.includeTypes
+              ? (clsKinds.has(sym.kind) ? "type" : "callable")
+              : sym.kind === (sk.Interface ?? 10)
+              ? "interface"
+              : sym.kind === (sk.Enum ?? 9)
+              ? "enum"
+              : clsKinds.has(sym.kind)
+              ? "class"
+              : sym.kind === (sk.Method ?? 5) || sym.kind === (sk.Constructor ?? 8)
+              ? "method"
+              : "function",
+            line,
+            endLine,
+            selectionLine: selLine,
+            selectionColumn: selCol,
+            containerName: parentName || sym.containerName || null,
+          });
+        }
+        if (Array.isArray(sym.children) && sym.children.length > 0) {
+          walk(sym.children, clsKinds.has(sym.kind) ? name : parentName);
+        }
+      }
+    }
+  }
+  walk(rawSyms, null);
+  return out;
+}
+
+function syncCallableCalls(conv) {
+  if (!conv) return;
+  const walkSync = (list) => {
+    for (const cs of list || []) {
+      if (cs.kind === "branch") {
+        for (const arm of cs.branches || []) walkSync(arm.steps);
+      } else if (cs.kind === "callback") {
+        walkSync(cs.steps);
+      } else if (cs._hStepRef && cs.call) {
+        cs.call.status = cs._hStepRef.status;
+        cs.call.target = cs._hStepRef.targetName || cs._hStepRef.label || cs.call.target;
+        cs.call.targetCallableId = cs._hStepRef.targetDefId || null;
+        cs.call.targetFile = cs._hStepRef.targetFile || null;
+        cs.call.targetLine = cs._hStepRef.targetLine || null;
+        cs.call.targetColumn = cs._hStepRef.targetColumn || null;
+        if (Number.isInteger(cs._hStepRef.column)) cs.call.column = cs._hStepRef.column;
+      }
+    }
+  };
+  walkSync(conv.callableSteps);
+}
+
+async function execWithWait(waitMs, shouldCancel, runFn, isReadyFn) {
+  let res = await runFn(false);
+  if (waitMs > 0 && res.ok && !isReadyFn(res)) {
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline && !shouldCancel()) {
+      await new Promise((r) => setTimeout(r, 250));
+      res = await runFn(true);
+      if (isReadyFn(res)) break;
+    }
+  }
+  return res;
+}
+
+function stripInternalStepRefs(list) {
+  return (list || []).map((s) => {
+    if (s.kind === "branch") {
+      return { ...s, branches: (s.branches || []).map((a) => ({ ...a, steps: stripInternalStepRefs(a.steps) })) };
+    }
+    if (s.kind === "callback") {
+      return { ...s, steps: stripInternalStepRefs(s.steps) };
+    }
+    const { _rawCall, _hStepRef, ...clean } = s;
+    return clean;
+  });
+}
+
 module.exports = {
   DEFAULT_CALL_TIMEOUT_MS,
   DEFAULT_MAX_CACHE_ENTRIES,
   DEFAULT_PROBE_WAIT_MS,
   ProviderRuntime,
+  execWithWait,
+  flattenProviderSymbols,
   isFullVsCodeHost,
+  makePos,
+  makeUri,
   normalizeFsKey,
   readSampleHead,
+  safeExec,
+  stripInternalStepRefs,
+  syncCallableCalls,
   uriToFsPath,
 };

@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const { toPosixRel } = require("./languageRouter");
 const { uriToFsPath } = require("./providerRuntime");
+const { trackFileQueue } = require("./scanProgress");
 
 const DEFAULT_PY_SYMBOL_FILE_BUDGET = 100;
 const DEFAULT_PY_IMPORT_DEF_BUDGET = 60;
@@ -219,8 +220,13 @@ async function enrichPythonGraphWithProvider(pyGraph, workspaceRoot, options = {
   let importBudgetHit = false;
   let callBudgetHit = false;
 
-  // 1. Bounded DocumentSymbol verification (prioritizing active file)
-  for (const rel of prioritizedIds.slice(0, symbolFileBudget)) {
+  // 1. Bounded DocumentSymbol verification only for files needing enrichment or active file
+  const symTargets = prioritizedIds.filter((rel) => {
+    if (options.activeFileRel && rel === options.activeFileRel) return true;
+    const f = filesById.get(rel);
+    return (f?.metrics?.unresolvedImports || 0) > 0 || (f?.unknownCalls?.length || 0) > 0;
+  });
+  for (const rel of (symTargets.length > 0 ? symTargets : prioritizedIds.slice(0, 1)).slice(0, symbolFileBudget)) {
     if (shouldCancel()) throw new Error("Scan cancelled");
     const abs = path.join(root, rel);
     const symRes = await runtime.getDocumentSymbols(abs);
@@ -401,8 +407,10 @@ async function enrichPythonGraphWithProvider(pyGraph, workspaceRoot, options = {
     defsByFile.get(def.file).push(def);
   }
 
+  const fileQueue = trackFileQueue(options.onFilesDone, prioritizedIds, prioritizedIds);
   for (const rel of prioritizedIds) {
     if (shouldCancel()) throw new Error("Scan cancelled");
+    fileQueue.start(rel);
     const fileObj = filesById.get(rel);
     const unknowns = Array.isArray(fileObj?.unknownCalls) ? fileObj.unknownCalls : [];
     if (unknowns.length === 0) continue;
@@ -517,23 +525,23 @@ async function enrichPythonGraphWithProvider(pyGraph, workspaceRoot, options = {
           }
         }
 
-        // Reconcile matching callable steps
+        // Reconcile matching callable steps (including return/assign/nestedCalls)
+        const reconcileCallObj = (cobj) => {
+          if (!cobj || cobj.status !== "unresolved") return;
+          cobj.status = up.status;
+          if (up.status === "resolved") {
+            cobj.target = up.targetName;
+            cobj.targetCallableId = up.targetDefId;
+            cobj.targetFile = up.targetFile;
+            cobj.targetLine = up.targetLine;
+            cobj.targetColumn = up.targetColumn;
+          }
+          if (up.stubDeclaration) cobj.stubDeclaration = up.stubDeclaration;
+          cobj.providerVerified = true;
+        };
         for (const c of fileObj.callables || []) {
           findLineMatchedSteps(c.steps, uk.line, uk.target, (st) => {
-            if (st.kind === "call" && st.call && st.call.status === "unresolved") {
-              st.call.status = up.status;
-              if (up.status === "resolved") {
-                st.call.target = up.targetName;
-                st.call.targetCallableId = up.targetDefId;
-                st.call.targetFile = up.targetFile;
-                st.call.targetLine = up.targetLine;
-                st.call.targetColumn = up.targetColumn;
-              }
-              if (up.stubDeclaration) {
-                st.call.stubDeclaration = up.stubDeclaration;
-              }
-              st.call.providerVerified = true;
-            }
+            reconcileCallObj(st.call);
           });
           if (c.limits) {
             c.limits.unresolvedCount = countUnresolvedSteps(c.steps);
@@ -587,6 +595,7 @@ async function enrichPythonGraphWithProvider(pyGraph, workspaceRoot, options = {
     }
     if (callBudgetHit) break;
   }
+  fileQueue.finish();
 
   // Reconcile graph summary counts
   if (pyGraph.summary) {

@@ -2,7 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const { isSafeWorkspaceRegularFile, isIgnoredDirName } = require("./languageRouter");
 const { stripCppComments } = require("./crossLangBindings");
-const { isSafeWorkspaceDirectory, validateWorkspaceSubdir } = require("./webRootResolver");
+const { createCandidateEdges, isSafeWorkspaceDirectory, validateWorkspaceSubdir } = require("./webRootResolver");
 
 const MAX_CONFIG_READ_BYTES = 256 * 1024;
 const MAX_SCAN_DIRS = 2000;
@@ -45,6 +45,43 @@ function isFileInsideScope(fileRel, scopePrefix) {
   return f === s || f.startsWith(s + "/");
 }
 
+function canonicalRouteTemplate(rawPath) {
+  return normalizeRoutePath(rawPath).replace(/\/\{[^/]+\}(?=\/|$)/g, "/{*}");
+}
+
+// Compare a request path with a route segment by segment. Only a route parameter accepts another value.
+function routeAccepts(requestPath, routePath) {
+  const isParam = (seg) => /^(?:\{[^/]+\}|:[A-Za-z_]\w*)$/.test(seg);
+  const req = requestPath.split("/");
+  const route = routePath.split("/");
+  return req.length === route.length &&
+    route.every((seg, i) => (isParam(seg) ? req[i] !== "" : seg === req[i] && !isParam(req[i])));
+}
+
+function hostsCompatible(hostA, hostB) {
+  const a = String(hostA || "").trim().toLowerCase();
+  const b = String(hostB || "").trim().toLowerCase();
+  if (!a || !b) return true;
+  if (a === b) return true;
+  if (LOCAL_HOSTS.has(a) && LOCAL_HOSTS.has(b)) return true;
+  return false;
+}
+
+function readSafeJsonConfigSection(workspaceRoot, configRel, sectionKey) {
+  if (!isSafeWorkspaceRegularFile(workspaceRoot, configRel)) return { exists: false, valid: true, section: null };
+  const txt = readSafeSmallText(path.join(workspaceRoot, configRel), workspaceRoot);
+  if (txt === null) return { exists: false, valid: true, section: null };
+  try {
+    const parsed = JSON.parse(txt);
+    if (!parsed || typeof parsed !== "object") return { exists: true, valid: false, section: null };
+    const keys = Array.isArray(sectionKey) ? sectionKey : [sectionKey];
+    const sec = keys.reduce((value, key) => value && Object.hasOwn(value, key) ? value[key] : null, parsed);
+    return { exists: true, valid: true, section: sec && typeof sec === "object" ? sec : {} };
+  } catch (_) {
+    return { exists: true, valid: false, section: null };
+  }
+}
+
 function parseLocalHttpUrl(rawUrl) {
   const s = String(rawUrl || "").trim();
   if (!s || /\{\{|\{%|\$\{|%s|<[^>]+>/.test(s)) return null;
@@ -53,10 +90,12 @@ function parseLocalHttpUrl(rawUrl) {
       const u = new URL(s);
       const host = u.hostname.toLowerCase();
       if (!LOCAL_HOSTS.has(host)) return null;
-      const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+      const scheme = u.protocol.replace(":", "").toLowerCase();
+      const port = u.port ? Number(u.port) : scheme === "https" ? 443 : 80;
       if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
       return {
         isAbsolute: true,
+        scheme,
         host,
         port,
         routePath: normalizeRoutePath(u.pathname || "/"),
@@ -65,9 +104,10 @@ function parseLocalHttpUrl(rawUrl) {
       return null;
     }
   }
-    if (s.startsWith("/") && !s.startsWith("//")) {
+  if (s.startsWith("/") && !s.startsWith("//")) {
     return {
       isAbsolute: false,
+      scheme: null,
       host: null,
       port: null,
       routePath: normalizeRoutePath(s),
@@ -576,13 +616,97 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
 
   const { proxies, javaPorts, buildManifests } = scanWorkspaceIntegrationConfigs(workspaceRoot);
 
-  // Strict app-instance & project port ownership (order-independent; NO plain import/call propagation, NO "first one wins")
+  // Resolve Python Settings / ConfigBindings and Java RulesConfig + JSON config overrides cleanly
+  const resolvedPythonConfigFnAttr = new Map(); // `${cfgFile}::${fnName}::${attr}` -> { scheme, host, port } | "ambiguous"
+  const resolvedSettingsEndpoint = new Map(); // `${cfgFile}::${settingsClass}` -> { scheme, host, port } | "ambiguous"
+  const recordSettingsEndpoint = (map, key, epSpec) => {
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, epSpec);
+    } else if (prev !== "ambiguous") {
+      if (prev.scheme !== epSpec.scheme || prev.host !== epSpec.host || prev.port !== epSpec.port) {
+        map.set(key, "ambiguous");
+      } else if (epSpec.conditional && !prev.conditional) {
+        map.set(key, { ...prev, conditional: true });
+      }
+    }
+  };
+
+  for (const f of activeFileMap.values()) {
+    if (f.language !== "python") continue;
+    const cbs = Array.isArray(f.integrationRefs?.configBindings) ? f.integrationRefs.configBindings : [];
+    const clsList = Array.isArray(f.integrationRefs?.settingsClasses) ? f.integrationRefs.settingsClasses : [];
+    for (const cb of cbs) {
+      const defaults = cb.defaults || {};
+      let scheme = typeof defaults.scheme === "string" ? defaults.scheme.toLowerCase() : "http";
+      let host = typeof defaults.host === "string" ? defaults.host.toLowerCase() : null;
+      let port = Number.isInteger(defaults.port) ? defaults.port : null;
+      if (cb.configPath && cb.section) {
+        const jsonRes = readSafeJsonConfigSection(workspaceRoot, cb.configPath, cb.section);
+        if (!jsonRes.valid || (Array.isArray(cb.section) && !jsonRes.exists)) {
+          resolvedPythonConfigFnAttr.set(`${f.id}::${cb.configFn}::${cb.attrName}`, "ambiguous");
+          resolvedSettingsEndpoint.set(`${f.id}::${cb.settingsClass}`, "ambiguous");
+          continue;
+        }
+        if (jsonRes.section) {
+          if (cb.fieldKeys?.scheme && typeof jsonRes.section[cb.fieldKeys.scheme] === "string") {
+            scheme = jsonRes.section[cb.fieldKeys.scheme].toLowerCase();
+          }
+          if (cb.fieldKeys?.host && typeof jsonRes.section[cb.fieldKeys.host] === "string") {
+            host = jsonRes.section[cb.fieldKeys.host].toLowerCase();
+          }
+          if (cb.fieldKeys?.port && Number.isInteger(jsonRes.section[cb.fieldKeys.port])) {
+            port = jsonRes.section[cb.fieldKeys.port];
+          }
+        }
+      }
+      if (scheme && host && Number.isInteger(port) && port >= 1 && port <= 65535) {
+        const epSpec = { scheme, host, port, conditional: Boolean(cb.conditional) };
+        recordSettingsEndpoint(resolvedPythonConfigFnAttr, `${f.id}::${cb.configFn}::${cb.attrName}`, epSpec);
+        recordSettingsEndpoint(resolvedSettingsEndpoint, `${f.id}::${cb.settingsClass}`, epSpec);
+      }
+    }
+    // Dataclass settings without explicit configBindings (use defaults if unambiguous)
+    for (const sc of clsList) {
+      const key = `${f.id}::${sc.name}`;
+      if (resolvedSettingsEndpoint.has(key)) continue;
+      const fd = sc.fields || {};
+      if (typeof fd.host === "string" && Number.isInteger(fd.port) && fd.port >= 1 && fd.port <= 65535) {
+        resolvedSettingsEndpoint.set(key, {
+          scheme: typeof fd.scheme === "string" ? fd.scheme.toLowerCase() : "http",
+          host: fd.host.toLowerCase(),
+          port: fd.port,
+        });
+      }
+    }
+  }
+
+  // Collect Java configBindings (RulesConfig) across active Java files
+  const javaConfigByClass = new Map(); // className -> configBinding
+  for (const f of activeFileMap.values()) {
+    if (f.language !== "java") continue;
+    for (const cb of f.integrationRefs?.configBindings || []) {
+      if (!cb.configClass) continue;
+      if (javaConfigByClass.has(cb.configClass)) javaConfigByClass.set(cb.configClass, "ambiguous");
+      else javaConfigByClass.set(cb.configClass, cb);
+    }
+  }
+
+  // Strict app-instance & project port/endpoint ownership
   const portsByAppKey = new Map(); // `${file}::${appVar}` -> Set<port>
-  const recordAppPort = (fileId, appVar, port) => {
+  const endpointMetaByAppKey = new Map(); // `${file}::${appVar}` -> Array<{ scheme, host, port }>
+  const recordAppPort = (fileId, appVar, port, scheme = "http", host = null) => {
     const key = `${fileId}::${appVar || ""}`;
     if (!portsByAppKey.has(key)) portsByAppKey.set(key, new Set());
     portsByAppKey.get(key).add(port);
+    if (!endpointMetaByAppKey.has(key)) endpointMetaByAppKey.set(key, []);
+    endpointMetaByAppKey.get(key).push({
+      scheme: String(scheme || "http").toLowerCase(),
+      host: host ? String(host).toLowerCase() : null,
+      port,
+    });
   };
+  const javaMainListens = new Map();
 
   // Pre-collect conventional plain Java service roots so nested services stay isolated from siblings
   const extractPlainJavaSourceRoot = (fileId, sourceScope) => {
@@ -611,14 +735,65 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
     const listens = f.integrationRefs?.serverListens || [];
     for (const l of listens) {
       if (f.language === "java") {
-        recordAppPort(f.id, "__java_listen__", l.port);
+        if (l.host && Number.isInteger(l.port) && l.port >= 1 && l.port <= 65535) {
+          if (l.javaMainDefault) {
+            const key = `${f.id}::${l.appVar}::${l.serverVar}`;
+            const previous = javaMainListens.get(key);
+            const sameEndpoint = previous && previous.port === l.port && previous.host === l.host && previous.scheme === l.scheme;
+            javaMainListens.set(key, previous === undefined || sameEndpoint ? l : null);
+          } else {
+            recordAppPort(f.id, "__java_listen__", l.port, l.scheme || "http", l.host);
+          }
+        } else if (l.configClass) {
+          const jcb = javaConfigByClass.get(l.configClass);
+          if (jcb && jcb !== "ambiguous") {
+            const loaderOk = !l.loaderMethod || !jcb.loaderMethod || jcb.loaderMethod === l.loaderMethod;
+            const hostSlot = jcb.getters && l.hostGetter ? jcb.getters[l.hostGetter] : undefined;
+            const portSlot = jcb.getters && l.portGetter ? jcb.getters[l.portGetter] : undefined;
+            if (loaderOk && Number.isInteger(hostSlot) && Number.isInteger(portSlot) && hostSlot !== portSlot) {
+              const hostSpec = jcb.slots?.[hostSlot] || {};
+              const portSpec = jcb.slots?.[portSlot] || {};
+              let host = typeof hostSpec.fallback === "string" ? hostSpec.fallback : null;
+              let port = Number.isInteger(portSpec.fallback) ? portSpec.fallback : null;
+              let validCfg = !(l.hasPathArg && !l.configPathLiteral);
+              if (validCfg && l.configPathLiteral && jcb.section) {
+                const jr = readSafeJsonConfigSection(workspaceRoot, l.configPathLiteral, jcb.section);
+                if (!jr.exists || !jr.valid) {
+                  validCfg = false;
+                } else if (jr.section) {
+                  if (hostSpec.key && typeof jr.section[hostSpec.key] === "string") host = jr.section[hostSpec.key];
+                  if (portSpec.key && Number.isInteger(jr.section[portSpec.key])) port = jr.section[portSpec.key];
+                }
+              }
+              if (validCfg && typeof host === "string" && host.length > 0 && Number.isInteger(port) && port >= 1 && port <= 65535) {
+                recordAppPort(f.id, "__java_listen__", port, l.scheme || "http", host);
+              } else {
+                recordAppPort(f.id, "__java_listen__", -1);
+              }
+            }
+          }
+        }
         continue;
       }
-      if (l.appVar) {
-        recordAppPort(f.id, l.appVar, l.port);
-      } else if (l.targetRef && l.targetRef.includes(":")) {
+      if (l.configFnImportSym && l.configAttr) {
+        const cfgImp = (f.internal?.inputs || []).find(
+          (inp) => inp && inp.kind === "input_import" && inp.status === "resolved" && inp.targetFile && inp.line === l.configFnImportLine
+        );
+        if (cfgImp) {
+          const spec = resolvedPythonConfigFnAttr.get(`${cfgImp.targetFile}::${l.configFnImportSym}::${l.configAttr}`);
+          if (spec && spec !== "ambiguous") {
+            recordAppPort(f.id, l.appVar || "__py_server__", spec.port, spec.scheme, spec.host);
+          } else if (spec === "ambiguous") {
+            recordAppPort(f.id, l.appVar || "__py_server__", -1);
+          }
+        }
+        continue;
+      }
+      if (l.appVar && l.host && Number.isInteger(l.port)) {
+        recordAppPort(f.id, l.appVar, l.port, l.scheme || "http", l.host);
+      } else if (l.targetRef && l.targetRef.includes(":") && l.host && Number.isInteger(l.port)) {
         const [, symName] = l.targetRef.split(":");
-        if (symName) recordAppPort(f.id, symName.trim(), l.port);
+        if (symName) recordAppPort(f.id, symName.trim(), l.port, l.scheme || "http", l.host);
       }
     }
     if (f.language === "java" && f.javaMeta?.projectRoot !== undefined) {
@@ -739,8 +914,14 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
     const tgtAppVars = Array.from(new Set(tgtRoutes.map((r) => r.appVar).filter(Boolean)));
     const impSym = rm.importSymbol || "";
     if (impSym && impSym !== "default" && impSym !== "*") {
-      // Exact symbol name or exported router variable name
+      // Exact symbol name or exported router/handler factory name
       if (tgtAppVars.includes(impSym)) {
+        return { targetFile: tgtFileObj.id, targetAppVar: impSym };
+      }
+      const hasExportedFactory = (tgtFileObj.internal?.outputs || []).some(
+        (o) => o && (o.name === impSym || o.name?.endsWith(`.${impSym}`))
+      );
+      if (hasExportedFactory && rm.shareMounts) {
         return { targetFile: tgtFileObj.id, targetAppVar: impSym };
       }
       return null;
@@ -759,6 +940,8 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
     incomingRouterRegs.get(targetKey).push(reg);
   };
 
+  // Share served mounts on the same Python HTTP server wiring (e.g. main.py wires make_request_handler & register_all_routes)
+  const serverMountsByParent = new Map();
   for (const f of activeFileMap.values()) {
     for (const rm of f.integrationRefs?.routerMounts || []) {
       if (!rm || !rm.appVar || !rm.routerVar) continue;
@@ -770,6 +953,28 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
             parentAppVar: rm.appVar,
             prefix: rm.prefix || "",
             isCrossFile: resolvedTgt.targetFile !== f.id,
+          });
+          if (rm.shareMounts) {
+            const pKey = `${f.id}::${rm.appVar}`;
+            const childMounts = mountsByFileUnscoped.get(resolvedTgt.targetFile);
+            if (childMounts && childMounts.size > 0) {
+              if (!serverMountsByParent.has(pKey)) serverMountsByParent.set(pKey, new Set());
+              for (const m of childMounts) serverMountsByParent.get(pKey).add(m);
+            }
+          }
+        }
+      } else if (f.language === "java" && rm.routerClass) {
+        const cands = Array.from(activeFileMap.values()).filter(
+          (cand) =>
+            cand.language === "java" &&
+            (cand.integrationRefs?.routes || []).some((r) => r.appVar === rm.routerClass)
+        );
+        if (cands.length === 1) {
+          addRouterReg(`${cands[0].id}::${rm.routerClass}`, {
+            parentFile: f.id,
+            parentAppVar: "__java_listen__",
+            prefix: rm.prefix || "",
+            isCrossFile: cands[0].id !== f.id,
           });
         }
       } else {
@@ -792,6 +997,12 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
     const fObj = activeFileMap.get(fileId);
     const ownPorts = new Set(portsByAppKey.get(appKey) || []);
     const ownMounts = new Set(mountsByAppKey.get(appKey) || []);
+    if (serverMountsByParent.has(appKey)) {
+      for (const sm of serverMountsByParent.get(appKey)) ownMounts.add(sm);
+    }
+    const ownMeta = endpointMetaByAppKey.get(appKey) || [];
+    let resolvedScheme = ownMeta[0]?.scheme || "http";
+    let resolvedHost = ownMeta[0]?.host || null;
     if (fObj && ownMounts.size === 0 && mountsByFileUnscoped.has(fileId)) {
       const fileAppVars = new Set((fObj.integrationRefs?.routes || []).map((r) => r.appVar).filter(Boolean));
       for (const l of fObj.integrationRefs?.serverListens || []) {
@@ -806,12 +1017,17 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
     if (fObj?.language === "java") {
       const jProj = portsByAppKey.get(`${fileId}::__java_proj__`) || new Set();
       const jListen = portsByAppKey.get(`${fileId}::__java_listen__`) || new Set();
+      const jMeta = endpointMetaByAppKey.get(`${fileId}::__java_listen__`) || [];
+      if (jMeta[0]) {
+        resolvedScheme = jMeta[0].scheme || resolvedScheme;
+        resolvedHost = jMeta[0].host || resolvedHost;
+      }
       for (const p of jProj) ownPorts.add(p);
       for (const p of jListen) ownPorts.add(p);
     }
 
     if (stack.has(appKey)) {
-      return { port: null, ambiguousPort: ownPorts.size > 1, mounts: ownMounts, crossPrefixes: [""], prefixAmbiguous: true };
+      return { port: null, ambiguousPort: ownPorts.size > 1, scheme: resolvedScheme, host: resolvedHost, mounts: ownMounts, crossPrefixes: [""], prefixAmbiguous: true };
     }
     const nextStack = new Set(stack);
     nextStack.add(appKey);
@@ -854,6 +1070,8 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
           resolvedPort = null;
         } else {
           resolvedPort = parentInfo.port;
+          if (parentInfo.scheme) resolvedScheme = parentInfo.scheme;
+          if (parentInfo.host) resolvedHost = parentInfo.host;
         }
       }
       for (const pm of parentInfo.mounts) inheritedMounts.add(pm);
@@ -870,6 +1088,8 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
     const out = {
       port: ambiguousPort ? null : resolvedPort,
       ambiguousPort,
+      scheme: resolvedScheme,
+      host: resolvedHost,
       mounts: inheritedMounts,
       crossPrefixes: crossPrefixes.length > 0 ? crossPrefixes : [""],
       prefixAmbiguous,
@@ -880,6 +1100,7 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
 
   // Collect & index ALL HTTP / SSE endpoints keyed by `${method}|${routePath}|${sse ? 1 : 0}` for O(1) lookup
   const endpointsByKey = new Map(); // `${method}|${routePath}|${sse ? 1 : 0}` -> { byPort: Map<port, Endpoint[]>, byMountRoot: Map<fsRoot, Endpoint[]> }
+  const allEndpoints = [];
   const joinMountedRoute = (pfx, subPath) => {
     const p = String(pfx || "").trim().replace(/\/+$/, "");
     const s = normalizeRoutePath(subPath);
@@ -894,6 +1115,10 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
       const appKey = `${f.id}::${r.appVar || ""}`;
       const ownership = resolveAppOwnership(appKey);
       if (ownership.prefixAmbiguous) continue;
+      const mainListen = javaMainListens.get(`${appKey}::${r.serverVar}`);
+      const usesMainDefault = !ownership.ambiguousPort && ownership.port === null && Boolean(mainListen);
+      const overridable = new Set((f.integrationRefs?.serverListens || [])
+        .filter((l) => l.overridablePort && l.appVar === r.appVar).map((l) => l.overridablePort));
 
       const sseFlag = Boolean(r.sse);
       const method = String(r.method || "GET").toUpperCase();
@@ -912,11 +1137,17 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
           sse: sseFlag,
           framework: r.framework || f.language,
           appVar: r.appVar || "",
-          port: ownership.port,
+          scheme: usesMainDefault ? mainListen.scheme : ownership.scheme || "http",
+          host: usesMainDefault ? mainListen.host : ownership.host || null,
+          port: usesMainDefault ? mainListen.port : ownership.port,
           ambiguousPort: ownership.ambiguousPort,
+          usesMainDefault,
           servedRoots: Array.from(ownership.mounts),
+          overridablePort: overridable.size === 1 ? overridable.values().next().value : null,
         };
-        const idxKey = `${method}|${effPath}|${sseFlag ? 1 : 0}`;
+        allEndpoints.push(ep);
+        const canonPath = canonicalRouteTemplate(effPath);
+        const idxKey = `${method}|${canonPath}|${sseFlag ? 1 : 0}`;
         let bucket = endpointsByKey.get(idxKey);
         if (!bucket) {
           bucket = { byPort: new Map(), byMountRoot: new Map() };
@@ -1069,32 +1300,137 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
     if (px.pathPrefix === "/") return true;
     return routePath === px.pathPrefix || routePath.startsWith(px.pathPrefix + "/");
   };
+  const importedFileAt = (file, line) => {
+    const candidates = new Set((file.internal?.inputs || []).filter((inp) =>
+      inp?.kind === "input_import" && inp.status === "resolved" && inp.targetFile && inp.line === line
+    ).map((inp) => inp.targetFile));
+    return candidates.size === 1 ? candidates.values().next().value : null;
+  };
+  const configuredArguments = new Map();
+  for (const source of activeFileMap.values()) {
+    for (const use of source.integrationRefs?.configConstructorUses || []) {
+      const clientFile = importedFileAt(source, use.classLine);
+      if (!clientFile) continue;
+      const loader = importedFileAt(source, use.loaderLine);
+      const ep = loader && resolvedPythonConfigFnAttr.get(`${loader}::${use.loaderName}::${use.configAttr}`);
+      const key = `${clientFile}::${use.className}::${use.param ?? use.paramIndex}`;
+      if (!ep || ep === "ambiguous") configuredArguments.set(key, "ambiguous");
+      else recordSettingsEndpoint(configuredArguments, key, ep);
+    }
+  }
+
+  // Possible endpoints for a request whose origin is not known. Method, path, SSE and every
+  // known port or mount must still agree. One remaining match stays a candidate.
+  const candidates = createCandidateEdges();
+  const knownMountRoots = [...mountsByAppKey.values(), ...mountsByFileUnscoped.values()].flatMap((roots) => [...roots]);
+  const addHttpCandidates = (f, req, { method, routePath, isSse }, accept, why) => {
+    const pool = allEndpoints.filter((ep) =>
+      ep.file !== f.id && ep.sse === isSse && (ep.method === method || ep.method === "ANY") &&
+      !ep.ambiguousPort && (ep.port === null || ep.port > 0) && accept(ep));
+    const exact = pool.filter((ep) => canonicalRouteTemplate(ep.path) === canonicalRouteTemplate(routePath));
+    const matches = exact.length ? exact : pool.filter((ep) => routeAccepts(routePath, ep.path));
+    candidates.add({
+      source: f.id,
+      kind: isSse ? "sse_stream" : "http_endpoint",
+      targets: matches.map((ep) => ep.file),
+      label: isSse ? `SSE ${routePath}` : `${method} ${routePath}`,
+      line: req.line,
+      column: req.col,
+      reason: `${why} ${isSse ? "The SSE route" : "The method and path"} ${exact.length ? (isSse ? "matches" : "match") : `${isSse ? "fits" : "fit"} a parameterized route`} in the target.`,
+      isIntegration: true,
+      integrationCategory: isSse ? "sse_stream" : "http_endpoint",
+    });
+  };
 
   for (const f of activeFileMap.values()) {
     const reqs = f.integrationRefs?.httpRequests || [];
     for (const req of reqs) {
-      const parsedUrl = parseLocalHttpUrl(req.rawUrl);
+      let parsedUrl = null;
+      let originUnknown = Boolean(req.originUnknown);
+      if (req.isConfigComposed && req.settingsClass) {
+        const sImp = (f.internal?.inputs || []).find(
+          (inp) => inp && inp.kind === "input_import" && inp.status === "resolved" && inp.targetFile && inp.line === req.settingsImportLine
+        );
+        const sKey = sImp ? `${sImp.targetFile}::${req.settingsClass}` : `${f.id}::${req.settingsClass}`;
+        const schema = activeFileMap.get(sImp?.targetFile || f.id)?.integrationRefs?.settingsClasses?.find(
+          (sc) => sc.name === req.settingsClass
+        );
+        if (req.takesPath && !schema?.pathUrlMethods?.includes(req.baseUrlMethod)) continue;
+        if (req.baseUrlProperty && !schema?.baseUrlProperties?.includes(req.baseUrlMethod)) continue;
+        const byName = req.takesPath && configuredArguments.get(`${f.id}::${req.clientClass}::${req.settingsParameter}`);
+        const byIndex = req.takesPath && configuredArguments.get(`${f.id}::${req.clientClass}::${req.settingsParameterIndex}`);
+        if ((byName && byIndex) && (byName === "ambiguous" || byIndex === "ambiguous" ||
+            byName.scheme !== byIndex.scheme || byName.host !== byIndex.host || byName.port !== byIndex.port)) continue;
+        const cfgEp = byName || byIndex || (!req.takesPath && resolvedSettingsEndpoint.get(sKey));
+        if (cfgEp && cfgEp !== "ambiguous") {
+          parsedUrl = {
+            isAbsolute: true,
+            scheme: cfgEp.scheme,
+            host: cfgEp.host,
+            port: cfgEp.port,
+            routePath: normalizeRoutePath(req.rawUrl),
+            conditional: cfgEp.conditional,
+          };
+        } else if (!cfgEp && (req.takesPath || schema?.baseUrlMethods?.includes(req.baseUrlMethod))) {
+          // The settings class builds the URL, but its host or port has no static value.
+          originUnknown = true;
+          parsedUrl = parseLocalHttpUrl(req.rawUrl);
+        }
+      } else {
+        parsedUrl = parseLocalHttpUrl(req.rawUrl);
+      }
       if (!parsedUrl) continue;
 
       const isSse = Boolean(req.sse || req.kind === "sse");
       const reqMethod = String(req.method || "GET").toUpperCase();
-      const idxKey = `${reqMethod}|${parsedUrl.routePath}|${isSse ? 1 : 0}`;
-      const bucket = endpointsByKey.get(idxKey);
-      if (!bucket) continue;
+      const reqCanonPath = canonicalRouteTemplate(parsedUrl.routePath);
+      const exactBucket = endpointsByKey.get(`${reqMethod}|${reqCanonPath}|${isSse ? 1 : 0}`);
+      const anyBucket = endpointsByKey.get(`ANY|${reqCanonPath}|${isSse ? 1 : 0}`);
+      const route = { method: reqMethod, routePath: parsedUrl.routePath, isSse };
+      const scopedProxies = proxies.filter((px) => isFileInsideScope(f.id, px.scopePrefix));
+      if (originUnknown) {
+        const routed = scopedProxies.filter((px) => proxyMatchesRoute(px, parsedUrl.routePath));
+        if (parsedUrl.isAbsolute || routed.some((px) => !px.canLinkLocally)) continue;
+        addHttpCandidates(f, req, route, (ep) => !routed.length || ep.port === null || routed.some((px) => px.port === ep.port),
+          "The request base URL is set at runtime.");
+        continue;
+      }
+      const mergedByPort = (port) => {
+        const out = [];
+        const seenUid = new Set();
+        for (const b of [exactBucket, anyBucket]) {
+          for (const ep of b?.byPort.get(port) || []) {
+            if (!seenUid.has(ep.uid)) { seenUid.add(ep.uid); out.push(ep); }
+          }
+        }
+        return out;
+      };
+      const mergedMountEntries = () => {
+        const out = new Map();
+        for (const b of [exactBucket, anyBucket]) {
+          for (const [mr, eps] of b?.byMountRoot.entries() || []) {
+            if (!out.has(mr)) out.set(mr, []);
+            out.get(mr).push(...eps);
+          }
+        }
+        return out;
+      };
 
       let matches = [];
       let proofSummary = "";
 
       if (parsedUrl.isAbsolute) {
-        // O(1) index lookup by exact port, preserving duplicate ambiguity
-        const portCands = bucket.byPort.get(parsedUrl.port) || [];
-        matches = portCands.filter((ep) => ep.file !== f.id);
-        proofSummary = `origin ${parsedUrl.host}:${parsedUrl.port} + ${reqMethod} ${parsedUrl.routePath}`;
+        const portCands = mergedByPort(parsedUrl.port);
+        matches = portCands.filter((ep) => {
+          if (ep.file === f.id) return false;
+          if (ep.scheme && parsedUrl.scheme && ep.scheme !== parsedUrl.scheme) return false;
+          if (ep.host && parsedUrl.host && !hostsCompatible(ep.host, parsedUrl.host)) return false;
+          return true;
+        });
+        proofSummary = `origin ${parsedUrl.scheme}://${parsedUrl.host}:${parsedUrl.port} + ${reqMethod} ${parsedUrl.routePath}`;
       } else {
         // Root-relative: evaluate explicit matching proxies FIRST (strictest scope + longest prefix wins)
-        const matchingProxies = proxies.filter(
-          (px) => isFileInsideScope(f.id, px.scopePrefix) && proxyMatchesRoute(px, parsedUrl.routePath)
-        );
+        const matchingProxies = scopedProxies.filter((px) => proxyMatchesRoute(px, parsedUrl.routePath));
 
         if (matchingProxies.length > 0) {
           // Order-independent selection of tightest scope & highest specificity
@@ -1117,7 +1453,7 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
           const winner = winners[0];
           if (!winner.canLinkLocally) continue; // Remote, rewrite, redirect, reject, or dynamic -> never fall back to same-origin or looser proxy
 
-          const portCands = bucket.byPort.get(winner.port) || [];
+          const portCands = mergedByPort(winner.port);
           matches = portCands.filter((ep) => ep.file !== f.id);
           if (matches.length === 1) {
             proofSummary = `proxy (${winner.source} -> port ${winner.port}) + ${reqMethod} ${parsedUrl.routePath}`;
@@ -1126,7 +1462,7 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
         } else {
           // Same-origin fallback allowed ONLY when zero explicit proxies match this file & route
           const uniqueCands = new Map();
-          for (const [mountRoot, eps] of bucket.byMountRoot.entries()) {
+          for (const [mountRoot, eps] of mergedMountEntries().entries()) {
             if (!isFileInsideScope(f.id, mountRoot)) continue;
             for (const ep of eps) {
               if (ep.file !== f.id && !uniqueCands.has(ep.uid)) uniqueCands.set(ep.uid, ep);
@@ -1139,11 +1475,26 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
         }
       }
 
+      if (matches.length === 0) {
+        if (parsedUrl.isAbsolute) {
+          addHttpCandidates(f, req, route,
+            (ep) => ep.port === null && ep.overridablePort === parsedUrl.port && parsedUrl.scheme === "http",
+            `The server uses port ${parsedUrl.port} only if no launch property overrides it.`);
+        } else if (scopedProxies.length === 0 && !knownMountRoots.some((r) => isFileInsideScope(f.id, r)) &&
+            !f.integrationRefs.routes?.length && !f.integrationRefs.serverListens?.length) {
+          addHttpCandidates(f, req, route, (ep) => ep.servedRoots.length === 0,
+            "No scanned evidence shows which server delivers this page.");
+        }
+      }
+
       // Strictly require unambiguous single match
       if (matches.length !== 1) continue;
       const ep = matches[0];
+      if (ep.method === "ANY") proofSummary += " (method-unrestricted handler)";
+      if (parsedUrl.conditional) proofSummary += " (workspace configuration default; conditional on overrides)";
+      if (ep.usesMainDefault) proofSummary += " (Java main default; conditional on launch arguments)";
       const linkKind = isSse ? "sse_stream" : "http_endpoint";
-      const symLabel = isSse ? `SSE ${ep.path}` : `${ep.method} ${ep.path}`;
+      const symLabel = isSse ? `SSE ${ep.path}` : `${ep.method === "ANY" ? reqMethod : ep.method} ${ep.path}`;
       const tgtDefs = defsByFile.get(ep.file) || [];
       const tgtDef = tgtDefs.find((d) => d.id === ep.ownerId) || tgtDefs.find((d) => d.line === ep.line) || null;
 
@@ -1341,7 +1692,11 @@ function linkIntegrationBindings({ pyGraph, cppGraph, jsGraph, javaGraph, webGra
     };
   });
 
-  return { extraEdges, opaqueFiles, linkedIntegrationCount };
+  const possibleEdges = candidates.edges(extraEdges).map((e) => ({
+    ...e,
+    isCrossLanguage: activeFileMap.get(e.source).language !== activeFileMap.get(e.target).language,
+  }));
+  return { extraEdges: [...extraEdges, ...possibleEdges], opaqueFiles, linkedIntegrationCount };
 }
 
 module.exports = {

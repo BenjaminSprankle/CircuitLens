@@ -111,6 +111,9 @@ function createDomHarness(html) {
     getBoundingClientRect() {
       return { left: 0, top: 0, right: 1200, bottom: 800, width: 1200, height: 800 };
     }
+    removeAttribute(k) {
+      this._attrs.delete(k);
+    }
     setAttribute(k, v) {
       this._attrs.set(k, String(v));
       if (k === "id") elementsById.set(String(v), this);
@@ -390,6 +393,8 @@ test("webview smoke harness exercises value tracing in both directions, source o
   assert.ok(harness.document.getElementById("inspector-title").textContent.includes("readings"));
   const backSteps = inspector.querySelectorAll(".trace-step-card");
   assert.ok(backSteps.length >= 4, "Should show backward and forward trace steps for readings");
+  const lit = () => [".trace-focus", ".reachable-node"].map((sel) => harness.document.querySelectorAll(sel).length > 0);
+  assert.deepEqual(lit(), [true, false], "The trace replaces the highlight of the selected block");
 
   // Switch direction tabs (Source -> Consumers -> Both)
   const srcTab = inspector.querySelector('[data-trace-dir="backward"]');
@@ -420,6 +425,7 @@ test("webview smoke harness exercises value tracing in both directions, source o
   // Return back to file details via <- Back
   harness.document.getElementById("btn-trace-back").click();
   assert.equal(harness.document.getElementById("inspector-title").textContent, "main.py");
+  assert.deepEqual(lit(), [false, true], "Back returns to the highlight of the selected block");
 
   // 3. Test Search (/) for value `alerts`
   const searchInput = harness.document.getElementById("search-input");

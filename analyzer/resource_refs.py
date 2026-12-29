@@ -268,11 +268,14 @@ def _references_only_param_passthrough(expr: ast.AST, param: str, path_names: se
 
 
 class _Extractor:
-    def __init__(self, rel_path: str, tree: ast.Module) -> None:
+    def __init__(self, rel_path: str, tree: ast.Module, imported_consts: dict[str, PathRef] | None = None) -> None:
         self.rel_path = rel_path
         self.tree = tree
         self.file_parts = tuple(p for p in rel_path.replace("\\", "/").split("/") if p)
         self.path_names, self.pathlib_names = _resolve_pathlib_bindings(tree)
+        self.imported_consts: dict[str, PathRef] = {
+            k: v for k, v in (imported_consts or {}).items() if isinstance(v, PathRef)
+        }
         self.mod_shadowed: set[str] = set()
         self.helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
         self.classes: dict[str, ast.ClassDef] = {}
@@ -1010,6 +1013,127 @@ class _Extractor:
                                 method_depth=method_depth + 1,
                             )
 
+    def _scan_http_static_serving(
+        self,
+        fn: ast.FunctionDef | ast.AsyncFunctionDef,
+        env: dict[str, Any],
+        shadowed: set[str],
+        self_attrs: dict[str, Any] | None,
+        optional_unset_params: set[str] | None,
+        owner_id: str,
+        owner_name: str,
+    ) -> None:
+        """
+        Detect explicit HTTP static-file serving handlers joining a PathRef base dir
+        with a request URL suffix (e.g. `clean = path.lstrip("/")`; `root / clean`)
+        and guarded by filesystem checks/reads (`is_file`, `exists`, `read_bytes`, `open`, etc.).
+        Also picks up literal web resource PathRefs joined in static-file handler branches.
+        """
+        has_file_op = False
+        stripped_vars: set[str] = set()
+
+        def walk_meta(stmts_list: list[ast.stmt]) -> None:
+            nonlocal has_file_op
+            for node in stmts_list:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                for sub in ast.walk(node):
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub is not node:
+                        continue
+                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                        if sub.func.attr in PATH_USAGE_METHODS or sub.func.attr in ("send_response", "guess_type"):
+                            has_file_op = True
+                if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                    rhs = node.value
+                    if (
+                        isinstance(rhs, ast.Call)
+                        and isinstance(rhs.func, ast.Attribute)
+                        and rhs.func.attr in ("lstrip", "strip")
+                        and len(rhs.args) == 1
+                        and isinstance(rhs.args[0], ast.Constant)
+                        and rhs.args[0].value == "/"
+                    ):
+                        stripped_vars.add(node.targets[0].id)
+                    elif isinstance(rhs, ast.Name) and rhs.id in stripped_vars:
+                        stripped_vars.add(node.targets[0].id)
+                elif isinstance(node, ast.If):
+                    walk_meta(node.body)
+                    walk_meta(node.orelse)
+
+        walk_meta(fn.body)
+        if not has_file_op or not stripped_vars:
+            return
+
+        candidate_mounts: list[tuple[str, int]] = []
+        seen_cands: set[str] = set()
+
+        def inspect_stmts_for_static(stmts_list: list[ast.stmt]) -> None:
+            for node in stmts_list:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                # Check literal web targets inside branches of static file handlers
+                for sub in ast.walk(node):
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub is not node:
+                        continue
+                    if (
+                        isinstance(sub, ast.BinOp)
+                        and isinstance(sub.op, ast.Div)
+                        and isinstance(sub.right, ast.Name)
+                        and sub.right.id in stripped_vars
+                    ):
+                        base_ref, _ = self.eval_path(
+                            sub.left, env, shadowed,
+                            self_attrs=self_attrs, optional_unset_params=optional_unset_params,
+                        )
+                        if isinstance(base_ref, PathRef) and not base_ref.is_file_anchor:
+                            rel_dir = base_ref.rel_posix() or "."
+                            if rel_dir not in seen_cands:
+                                seen_cands.add(rel_dir)
+                                candidate_mounts.append((rel_dir, getattr(sub, "lineno", 1) or 1))
+                    elif (
+                        isinstance(sub, ast.BinOp)
+                        and isinstance(sub.op, ast.Div)
+                        and isinstance(sub.right, ast.Constant)
+                        and isinstance(sub.right.value, str)
+                    ):
+                        lit_ref, is_def = self.eval_path(
+                            sub, env, shadowed,
+                            self_attrs=self_attrs, optional_unset_params=optional_unset_params,
+                        )
+                        if _is_web_target(lit_ref) and lit_ref is not None:
+                            expr_txt = ast.unparse(sub) if hasattr(ast, "unparse") else lit_ref.rel_posix()
+                            self.add_ref(lit_ref, sub, "http_static", is_def, owner_id, owner_name, expr_txt)
+
+        inspect_stmts_for_static(fn.body)
+        if not candidate_mounts:
+            return
+
+        non_dot = [p for p, _ in candidate_mounts if p != "."]
+        common_scope: str | None = None
+        if len(non_dot) == len(candidate_mounts) and non_dot:
+            split_parts = [p.split("/") for p in non_dot]
+            min_len = min(len(sp) for sp in split_parts)
+            shared: list[str] = []
+            for idx in range(min_len):
+                seg = split_parts[0][idx]
+                if all(sp[idx] == seg for sp in split_parts[1:]):
+                    shared.append(seg)
+                else:
+                    break
+            if shared:
+                common_scope = "/".join(shared)
+
+        for rel_dir, m_line in candidate_mounts:
+            mount_rec: dict[str, Any] = {
+                "path": rel_dir,
+                "urlPrefix": "/",
+                "line": m_line,
+                "source": f"http.static:{self.rel_path}",
+            }
+            if common_scope:
+                mount_rec["scopePrefix"] = common_scope
+            self.served_mounts.append(mount_rec)
+
     def _scan_stmt_block(
         self,
         stmts: list[ast.stmt],
@@ -1039,6 +1163,18 @@ class _Extractor:
                     self._process_function(st, nested_id, f"{owner_name}.{st.name}", env, shadowed, optional_unset_params)
                 continue
             if isinstance(st, ast.ClassDef):
+                cls_methods = {it.name: it for it in st.body if isinstance(it, (ast.FunctionDef, ast.AsyncFunctionDef))}
+                default_self_attrs = self._eval_init_self_attrs(
+                    st, caller_env=env, caller_shadowed=shadowed,
+                )
+                for item in st.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        m_id = f"method:{self.rel_path}:{st.name}.{item.name}@L{st.lineno}"
+                        self._process_method(
+                            st, item, m_id, f"{owner_name}.{st.name}.{item.name}",
+                            cls_methods, default_self_attrs,
+                            caller_env=env, caller_shadowed=shadowed,
+                        )
                 continue
 
             # Bounded safe `for` over constant string/PathRef sequences
@@ -1176,6 +1312,9 @@ class _Extractor:
             optional_unset_params=unset_params,
             skip_default_recorded=default_recorded,
         )
+        self._scan_http_static_serving(
+            fn, local_env, local_unshadowed, None, unset_params, owner_id, owner_name,
+        )
 
     def _process_method(
         self,
@@ -1210,16 +1349,18 @@ class _Extractor:
         if fn.args.kwarg:
             param_names.add(fn.args.kwarg.arg)
 
-        fn_shadowed = set(self.mod_shadowed) | param_names | fn_all_assigned
-        local_env: dict[str, Any] = {k: v for k, v in self.module_env.items() if k not in fn_shadowed}
-        local_unshadowed = set(self.mod_shadowed) | param_names | fn_all_assigned
+        base_env = caller_env if caller_env is not None else self.module_env
+        base_shadow = caller_shadowed if caller_shadowed is not None else self.mod_shadowed
+        fn_shadowed = set(base_shadow) | param_names | fn_all_assigned
+        local_env: dict[str, Any] = {k: v for k, v in base_env.items() if k not in fn_shadowed}
+        local_unshadowed = set(base_shadow) | param_names | fn_all_assigned
         default_recorded: set[str] = set()
 
         bound, unset_params = self._bind_call_args(
             fn,
             call_node,
-            caller_env if caller_env is not None else self.module_env,
-            caller_shadowed if caller_shadowed is not None else self.mod_shadowed,
+            base_env,
+            base_shadow,
             skip_self=True,
             self_attrs=self_attrs,
             caller_unset_params=caller_unset_params,
@@ -1268,11 +1409,12 @@ class _Extractor:
             method_depth=method_depth,
             skip_default_recorded=default_recorded,
         )
+        if call_node is None and method_depth == 0:
+            self._scan_http_static_serving(
+                fn, local_env, local_unshadowed, self_attrs, unset_params, owner_id, owner_name,
+            )
 
-    def extract(self) -> list[dict[str, Any]]:
-        if not self.file_parts or (not self.path_names and not self.pathlib_names):
-            return []
-
+    def _populate_module_env(self) -> set[str]:
         mod_cf_assigned = _collect_control_flow_assigned(self.tree.body)
         mod_assigned_counts: dict[str, int] = {}
         for st in self.tree.body:
@@ -1292,12 +1434,44 @@ class _Extractor:
                     if nm == "__file__" or nm in self.path_names or nm in self.pathlib_names:
                         self.mod_shadowed.add(nm)
         if "__file__" in self.mod_shadowed:
-            return []
-
+            return mod_ambiguous
+        for k, v in self.imported_consts.items():
+            if k not in self.mod_shadowed:
+                self.module_env[k] = (v, False)
         self.helpers = _index_single_return_helpers(self.tree, self.mod_shadowed, self.path_names, self.pathlib_names)
         for st in self.tree.body:
             if isinstance(st, ast.ClassDef) and st.name not in self.mod_shadowed:
                 self.classes[st.name] = st
+        return mod_ambiguous
+
+    def extract_top_consts(self) -> dict[str, PathRef]:
+        if not self.file_parts or (not self.path_names and not self.pathlib_names and not self.imported_consts):
+            return {}
+        mod_ambiguous = self._populate_module_env()
+        if "__file__" in self.mod_shadowed:
+            return {}
+        mod_entry_id = f"entry:{self.rel_path}:__module__"
+        for st in self.tree.body:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            self._scan_stmt_block(
+                [st], self.module_env, self.mod_shadowed, mod_ambiguous, set(),
+                mod_entry_id, "__module__",
+                instances={},
+            )
+        return {
+            k: v
+            for k, (v, is_def) in self.module_env.items()
+            if isinstance(v, PathRef) and not is_def and k not in self.mod_shadowed
+        }
+
+    def extract(self) -> list[dict[str, Any]]:
+        if not self.file_parts or (not self.path_names and not self.pathlib_names and not self.imported_consts):
+            return []
+
+        mod_ambiguous = self._populate_module_env()
+        if "__file__" in self.mod_shadowed:
+            return []
 
         mod_entry_id = f"entry:{self.rel_path}:__module__"
         mod_instances: dict[str, Any] = {}
@@ -1358,23 +1532,42 @@ class _Extractor:
         return deduped
 
 
-def extract_python_resource_refs(rel_path: str, tree: ast.Module | None) -> list[dict[str, Any]]:
+def extract_module_path_consts(
+    rel_path: str,
+    tree: ast.Module | None,
+    imported_consts: dict[str, PathRef] | None = None,
+) -> dict[str, PathRef]:
+    """Extract unambiguous top-level __file__-rooted PathRef constants exported by a Python module."""
+    if tree is None or not rel_path:
+        return {}
+    return _Extractor(rel_path, tree, imported_consts=imported_consts).extract_top_consts()
+
+
+def extract_python_resource_refs(
+    rel_path: str,
+    tree: ast.Module | None,
+    imported_consts: dict[str, PathRef] | None = None,
+) -> list[dict[str, Any]]:
     """
     Extract verified static __file__-rooted pathlib references to .htm/.html/.css files.
     """
     if tree is None or not rel_path:
         return []
-    return _Extractor(rel_path, tree).extract()
+    return _Extractor(rel_path, tree, imported_consts=imported_consts).extract()
 
 
-def extract_python_resource_and_mounts(rel_path: str, tree: ast.Module | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def extract_python_resource_and_mounts(
+    rel_path: str,
+    tree: ast.Module | None,
+    imported_consts: dict[str, PathRef] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Extract verified static __file__-rooted resource references and static directory mounts
-    (e.g. FastAPI StaticFiles, Flask static_folder).
+    (e.g. FastAPI StaticFiles, Flask static_folder, BaseHTTPRequestHandler static handlers).
     """
     if tree is None or not rel_path:
         return [], []
-    ext = _Extractor(rel_path, tree)
+    ext = _Extractor(rel_path, tree, imported_consts=imported_consts)
     refs = ext.extract()
     seen_m: set[tuple[str, str, int]] = set()
     mounts: list[dict[str, Any]] = []

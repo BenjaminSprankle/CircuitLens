@@ -15,10 +15,15 @@ from typing import Any
 from python_type_helpers import (
     AMBIGUOUS_TYPE,
     UNTYPED_FIELD,
+    attr_chain as _attr_chain_tuple,
+    clip_text as _clip,
     collect_class_field_info,
     collect_fn_return_chains,
+    extract_def_selection,
     extract_type_chain,
     merge_var_type_maps,
+    unparse_clip as _unparse,
+    utf8_offset_to_utf16_col1,
 )
 
 MAX_CALLABLE_OPS = 24
@@ -33,33 +38,9 @@ DYNAMIC_MODULE_CALLS = {("importlib", "import_module"), ("importlib", "reload")}
 MUTATING_LIST_METHODS = {"append", "extend", "insert", "add", "update", "setdefault"}
 
 
-def _clip(text: str | None, limit: int = 72) -> str:
-    cleaned = " ".join((text or "").split())
-    if len(cleaned) <= limit:
-        return cleaned
-    return cleaned[: limit - 3] + "..."
-
-
-def _unparse(node: ast.AST | None, limit: int = 72) -> str:
-    if node is None:
-        return ""
-    try:
-        return _clip(ast.unparse(node), limit)
-    except Exception:
-        return ""
-
-
 def _attr_chain(node: ast.AST | None) -> list[str] | None:
-    parts: list[str] = []
-    cur = node
-    while isinstance(cur, ast.Attribute):
-        parts.append(cur.attr)
-        cur = cur.value
-    if isinstance(cur, ast.Name):
-        parts.append(cur.id)
-        parts.reverse()
-        return parts
-    return None
+    ch = _attr_chain_tuple(node)
+    return list(ch) if ch else None
 
 
 def _collect_expr_inputs(node: ast.AST | None, local_vars: set[str], file_info: dict[str, Any]) -> list[str]:
@@ -284,11 +265,15 @@ def _resolve_call_target(
     var_types: dict[str, tuple[str, ...] | str],
 ) -> dict[str, Any]:
     line = getattr(call, "lineno", 1)
+    src_lines = file_info.get("sourceLines")
+    raw_col = getattr(call, "col_offset", 0) or 0
+    col = utf8_offset_to_utf16_col1(src_lines[line - 1], raw_col) if src_lines and 1 <= line <= len(src_lines) else raw_col + 1
     func = call.func
     raw_args = [_unparse(a, 36) for a in call.args[:4]]
     raw_kwargs = [f"{kw.arg}={_unparse(kw.value, 28)}" if kw.arg else f"**{_unparse(kw.value, 28)}" for kw in call.keywords[:4]]
 
     def with_bindings(base: dict[str, Any], target_params: list[str] | None = None) -> dict[str, Any]:
+        base.setdefault("column", col)
         bindings: list[str] = []
         if target_params:
             for idx, arg in enumerate(call.args[:4]):
@@ -587,8 +572,10 @@ def _classify_expr(
         return ("lookup", expr_text, inputs, None, is_await)
     if isinstance(inner, ast.IfExp):
         nested_call = None
+        # A lambda body runs only when the lambda is called.
+        deferred = {id(n) for lam in ast.walk(inner) if isinstance(lam, ast.Lambda) for n in ast.walk(lam.body)}
         for sub in ast.walk(inner):
-            if isinstance(sub, ast.Call):
+            if isinstance(sub, ast.Call) and id(sub) not in deferred:
                 cand = _resolve_call_target(sub, file_info, all_files, local_vars, owner_class, callable_index, var_types)
                 if cand.get("status") in ("dynamic", "unresolved") or nested_call is None:
                     nested_call = cand
@@ -631,6 +618,7 @@ def _build_callable_index(all_files: dict[str, dict[str, Any]]) -> dict[tuple[st
             idx[(rel, fn_name)] = {
                 "id": fn["id"],
                 "line": fn["line"],
+                "selectionColumn": fn.get("selectionColumn", 1),
                 "paramNames": list(fn.get("args", [])),
             }
         for cls_name, cls_info in info.get("classes", {}).items():
@@ -641,6 +629,7 @@ def _build_callable_index(all_files: dict[str, dict[str, Any]]) -> dict[tuple[st
                 idx[(rel, f"{cls_name}.{m['name']}")] = {
                     "id": f"method:{rel}:{cls_name}.{m['name']}",
                     "line": m["line"],
+                    "selectionColumn": m.get("selectionColumn", 1),
                     "paramNames": m_args,
                 }
     return idx
@@ -1143,6 +1132,7 @@ def _extract_single_callable(
     if total_ops > MAX_CALLABLE_OPS:
         compact_limits["stepsTruncated"] = True
 
+    sel_line, sel_col = extract_def_selection(node, file_info.get("sourceLines"))
     rec: dict[str, Any] = {
         "id": callable_id,
         "kind": kind,
@@ -1150,11 +1140,14 @@ def _extract_single_callable(
         "qualname": qualname,
         "line": node.lineno,
         "endLine": getattr(node, "end_lineno", node.lineno) or node.lineno,
+        "selectionColumn": sel_col,
         "params": params,
         "steps": steps,
         "returnsList": returns_list,
         "limits": compact_limits,
     }
+    if sel_line != node.lineno:
+        rec["selectionLine"] = sel_line
     if isinstance(node, ast.AsyncFunctionDef):
         rec["isAsync"] = True
     if owner_class:

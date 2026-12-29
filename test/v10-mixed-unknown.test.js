@@ -768,10 +768,10 @@ window.addEventListener("load", () => setTimeout(() => {
       assert.ok(res.detailedLegendHasUnknown.includes("Unknown Call"));
       assert.deepEqual(res.detailedAnchors, ["cpp/worker.cpp", "py/app.py", "py/app.py"]);
       for (const st of res.whiteWireStyles) {
-        assert.equal(st.stroke, "rgb(255, 255, 255)");
+        assert.equal(st.stroke, "rgb(176, 176, 170)");
         assert.equal(st.markerEnd, "none");
         assert.equal(st.qText, "?");
-        assert.equal(st.qFill, "rgb(255, 255, 255)");
+        assert.equal(st.qFill, "rgb(228, 228, 223)");
       }
       assert.equal(res.wsOverlaps, 0, "White '?' badges, red diag badges, and chips must not overlap");
 

@@ -5,13 +5,14 @@ const { analyzeCppWorkspace } = require("./cppAnalyzer");
 const { analyzeJsWorkspace, analyzeTsWorkspace, analyzeJsTsWorkspace } = require("./jsAnalyzer");
 const { analyzeJavaWorkspace } = require("./javaAnalyzer");
 const { analyzeWebWorkspace, inspectSingleWebFile } = require("./webAnalyzer");
-const { discoverServedRoots } = require("./webRootResolver");
-const { linkExplicitCrossLanguageBindings, linkPythonWebResourceRefs, linkHtmlScriptRefs, linkJsWebNavRefs } = require("./crossLangBindings");
+const { discoverServedRoots, corroborateNodeServedRoots } = require("./webRootResolver");
+const { linkExplicitCrossLanguageBindings, linkPythonWebResourceRefs, linkHtmlScriptRefs, linkJsWebNavRefs, linkWebCandidates, linkDomEventRefs } = require("./crossLangBindings");
 const { linkIntegrationBindings } = require("./integrationBindings");
 const { ProviderRuntime } = require("./providerRuntime");
 const { enrichPythonGraphWithProvider } = require("./pythonProviderEnricher");
 const { formatLanguageLabel } = require("./languageAdapters");
 const { addDynamicWires } = require("./dynamicWires");
+const { createScanProgress } = require("./scanProgress");
 
 const MAX_ANALYZER_STREAM_BYTES = 512 * 1024 * 1024;
 const ANALYZER_TIMEOUT_MS = 180000;
@@ -368,12 +369,14 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
     extraEdges.push(...(resLinked.extraEdges || []));
   }
   if (webGraph && jsGraph) {
-    const scriptLinked = linkHtmlScriptRefs(webGraph, jsGraph, servedRootContext);
+    const scriptLinked = linkHtmlScriptRefs(webGraph, jsGraph, servedRootContext, workspaceRoot);
     extraEdges.push(...(scriptLinked.extraEdges || []));
   }
   if (jsGraph && webGraph) {
     const navLinked = linkJsWebNavRefs(jsGraph, webGraph, servedRootContext);
     extraEdges.push(...(navLinked.extraEdges || []));
+    const domLinked = linkDomEventRefs(webGraph, jsGraph);
+    extraEdges.push(...(domLinked.extraEdges || []));
   }
 
   const activeGraphsPre = [pyGraph, cppGraph, jsGraph, javaGraph, webGraph].filter(Boolean);
@@ -384,8 +387,10 @@ function mergeMultiLanguageGraphs(graphsBySlot, workspaceRoot, discovery, maxFil
     activeLangsPre
   );
   extraEdges.push(...(intLinked.extraEdges || []));
+  extraEdges.push(...linkWebCandidates(webGraph, jsGraph, servedRootContext, workspaceRoot,
+    [...(webGraph?.workspaceEdges || []), ...extraEdges]));
 
-  const activeGraphs = [pyGraph, cppGraph, jsGraph, javaGraph, webGraph].filter(Boolean);
+  const activeGraphs =[pyGraph, cppGraph, jsGraph, javaGraph, webGraph].filter(Boolean);
   if (activeGraphs.length === 1) {
     const single = activeGraphs[0];
     attachOpaqueIntegrationFiles(single, intLinked);
@@ -595,6 +600,10 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
     options.providerRuntime ||
     (options.vscode ? new ProviderRuntime({ vscode: options.vscode }) : null);
   const incCache = options.incrementalCache || null;
+  const progress = createScanProgress(options.onProgress);
+  progress.phase("discovering");
+  await progress.flush();
+  if (shouldCancel()) throw new Error("Scan cancelled");
   const baseServedRootContext = incCache
     ? incCache.getConfigCached(
         "servedRoots",
@@ -606,6 +615,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
   const analysisOpts = runtime
     ? { ...options, providerRuntime: runtime, servedRootContext: baseServedRootContext }
     : { ...options, servedRootContext: baseServedRootContext };
+  if (options.onProgress) analysisOpts.onFilesDone = progress.filesDone;
 
   const discovery = discoverWorkspaceFiles(workspaceRoot, {
     maxFiles,
@@ -623,7 +633,15 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
   let gatingInfo = null;
   if (runtime && runtime.isStrictReadinessEnabled(analysisOpts) && discovery.languages.length > 0) {
     const originalDiscovered = discovery.languages.slice();
-    const readiness = await runtime.evaluateAllDiscoveredLanguages(discovery, workspaceRoot, analysisOpts);
+    let checkedLanguages = 0;
+    const reportChecked = () => progress.phase("checking", {
+      completed: checkedLanguages, total: originalDiscovered.length, unit: "languages",
+    });
+    reportChecked();
+    const readiness = await runtime.evaluateAllDiscoveredLanguages(discovery, workspaceRoot, {
+      ...analysisOpts,
+      onLanguageChecked: () => { checkedLanguages += 1; reportChecked(); },
+    });
     const activeSet = new Set(readiness.activeLanguages);
     const disabledSet = new Set(readiness.disabledLanguages.map((d) => d.language));
 
@@ -707,6 +725,17 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       disabledNotices,
     };
   }
+
+  // Python summary mode can analyze more files than discovery lists. Without an
+  // exact total, the panel shows activity instead of a percentage.
+  progress.startFiles(
+    discovery.totalPython > discovery.pythonFiles.length
+      ? null
+      : [
+          ...discovery.pythonFiles, ...discovery.cppFiles, ...discovery.javascriptFiles,
+          ...discovery.typescriptFiles, ...discovery.javaFiles, ...discovery.htmlFiles, ...discovery.cssFiles,
+        ]
+  );
 
   if (discovery.mode === "mixed") {
     const tasks = [];
@@ -794,7 +823,17 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       });
     }
 
-    const settled = await Promise.allSettled(tasks.map((t) => t.promise));
+    const filesBySlot = {
+      python: discovery.pythonFiles,
+      cpp: discovery.cppFiles,
+      jsts: [...discovery.javascriptFiles, ...discovery.typescriptFiles],
+      java: discovery.javaFiles,
+      web: [...discovery.htmlFiles, ...discovery.cssFiles],
+    };
+    const settled = await Promise.allSettled(tasks.map((t) => t.promise.then((graph) => {
+      progress.filesDone(filesBySlot[t.slot]);
+      return graph;
+    })));
 
     if (shouldCancel()) {
       throw new Error("Scan cancelled");
@@ -834,9 +873,14 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       throw firstError || new Error("All workspace analyzers failed.");
     }
 
+    progress.phase("building");
+    await progress.flush();
+    if (shouldCancel()) throw new Error("Scan cancelled");
+
     const dynamicMounts = [
       ...(Array.isArray(fulfilled.python?.servedMounts) ? fulfilled.python.servedMounts : []),
       ...(Array.isArray(fulfilled.jsts?.servedMounts) ? fulfilled.jsts.servedMounts : []),
+      ...corroborateNodeServedRoots(workspaceRoot, fulfilled.web, fulfilled.jsts, baseServedRootContext.roots),
     ];
     let mergedServedContext = baseServedRootContext;
     if (dynamicMounts.length > 0) {
@@ -877,6 +921,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
 
   if (discovery.mode === "python") {
     const pyGraph = await runPythonAnalyzedAndEnriched(workspaceRoot, analysisOpts, runtime, discovery.pythonFiles);
+    progress.filesDone(discovery.pythonFiles);
     const pyInt = linkIntegrationBindings({ pyGraph }, workspaceRoot, new Set(["python"]));
     attachOpaqueIntegrationFiles(pyGraph, pyInt);
     if (pyInt.extraEdges.length > 0) {
@@ -911,6 +956,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       }),
       "cpp"
     );
+    progress.filesDone(discovery.cppFiles);
     if (discovery.truncated) {
       cppGraph.omittedFiles = discovery.omittedFiles || [];
       cppGraph.caps = {
@@ -945,6 +991,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       }),
       "javascript"
     );
+    progress.filesDone(discovery.javascriptFiles);
     const jsInt = linkIntegrationBindings({ jsGraph }, workspaceRoot, new Set(["javascript"]));
     attachOpaqueIntegrationFiles(jsGraph, jsInt);
     if (jsInt.extraEdges.length > 0) {
@@ -980,6 +1027,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       }),
       "typescript"
     );
+    progress.filesDone(discovery.typescriptFiles);
     const tsInt = linkIntegrationBindings({ jsGraph: tsGraph }, workspaceRoot, new Set(["typescript"]));
     attachOpaqueIntegrationFiles(tsGraph, tsInt);
     if (tsInt.extraEdges.length > 0) {
@@ -1015,6 +1063,7 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       }),
       "java"
     );
+    progress.filesDone(discovery.javaFiles);
     const javaInt = linkIntegrationBindings({ javaGraph }, workspaceRoot, new Set(["java"]));
     attachOpaqueIntegrationFiles(javaGraph, javaInt);
     if (javaInt.extraEdges.length > 0) {
@@ -1047,6 +1096,10 @@ async function analyzeWorkspace(workspaceRoot, options = {}) {
       truncated: discovery.truncated,
       totalDiscoveredFiles: discovery.totalDiscoveredFiles,
     });
+    webGraph.workspaceEdges = [...webGraph.workspaceEdges,
+      ...linkWebCandidates(webGraph, null, discoverServedRoots(workspaceRoot, options), workspaceRoot, webGraph.workspaceEdges)];
+    if (webGraph.summary) webGraph.summary.workspaceEdgeCount = webGraph.workspaceEdges.length;
+    progress.filesDone([...discovery.htmlFiles, ...discovery.cssFiles]);
     if (discovery.truncated) {
       webGraph.omittedFiles = discovery.omittedFiles || [];
       webGraph.caps = {
@@ -1211,6 +1264,9 @@ async function inspectWorkspaceFile(workspaceRoot, relPath, options = {}) {
 
 async function analyzeWorkspaceWithWires(workspaceRoot, options = {}) {
   const graph = await analyzeWorkspace(workspaceRoot, options);
+  const progress = createScanProgress(options.onProgress);
+  progress.phase("building");
+  await progress.flush();
   if (typeof options.shouldCancel === "function" && options.shouldCancel()) throw new Error("Scan cancelled");
   return addDynamicWires(graph, workspaceRoot, options);
 }
